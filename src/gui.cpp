@@ -113,8 +113,9 @@ HINSTANCE g_inst;
 HWND      g_main, g_tab;
 int       g_dpi = 96;
 HFONT     g_font, g_mono;
-HICON     g_icons[4];   // 0 aus (grau), 1 an (gruen), 2 Hinweis (orange), 3 Fehler (rot)
-int       g_iconDpi;
+HICON     g_icons[4];   // 0 aus (grau), 1 an (blau mit Haken), 2 Hinweis (orange), 3 Fehler (rot)
+int       g_iconDpi;     // Groesse der erzeugten Symbole in Pixel
+int       g_iconTheme;   // 1 helle, 2 dunkle Taskleiste
 NOTIFYICONDATAW g_nid;
 UINT      g_taskbarCreated;
 HANDLE    g_stateEv;
@@ -122,6 +123,7 @@ int       g_page;       // 0 Tunnel, 1 Auto-Tunneling
 HANDLE    g_mutex;      // Einzelinstanz; beim Sprachwechsel vor dem Neustart freigegeben
 UpdateInfo g_upd;       // Ergebnis der letzten Update-Pruefung
 bool      g_updChecking, g_updDownloading;
+bool      g_inMenu;     // Kontextmenue offen (Tray oder Zahnrad)
 
 int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -155,8 +157,46 @@ HWND Ctl(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, int 
 HWND Item(int id) { return GetDlgItem(g_main, id); }
 void Move(int id, int x, int y, int w, int h) { MoveWindow(Item(id), x, y, w, h, FALSE); }
 
-// Farbiger Punkt als Symbol (vorberechnet, Alpha-Kante). Kein Icon-Ressourcenfile noetig.
-HICON MakeDotIcon(COLORREF c, int size, bool innerDot) {
+// Tray-Symbol: Schild wie die Android-App (ic_stat_shield / Launcher-Symbol), gefuellt in der
+// Zustandsfarbe. Vorberechnet mit 4x4-Unterabtastung (weiche Kanten). Kein Icon-Ressourcenfile noetig.
+enum class Mark { None, Check, Cross };
+
+// Schild im 24er-Raster der Android-Vorlage: M12,3 L19,6 L19,11 C19,15.5 16,19.5 12,21 C8,19.5 5,15.5 5,11 L5,6 Z
+struct Pt { float x, y; };
+int ShieldOutline(Pt* out) {
+    int n = 0;
+    out[n++] = { 12.0f, 3.0f };
+    out[n++] = { 19.0f, 6.0f };
+    out[n++] = { 19.0f, 11.0f };
+    auto bez = [&](Pt a, Pt b, Pt c, Pt d) {   // kubische Bezierkurve als 12 Strecken
+        for (int i = 1; i <= 12; ++i) {
+            const float t = static_cast<float>(i) / 12.0f, u = 1.0f - t;
+            out[n++] = { u * u * u * a.x + 3 * u * u * t * b.x + 3 * u * t * t * c.x + t * t * t * d.x,
+                         u * u * u * a.y + 3 * u * u * t * b.y + 3 * u * t * t * c.y + t * t * t * d.y };
+        }
+    };
+    bez({ 19.0f, 11.0f }, { 19.0f, 15.5f }, { 16.0f, 19.5f }, { 12.0f, 21.0f });
+    bez({ 12.0f, 21.0f }, { 8.0f, 19.5f }, { 5.0f, 15.5f }, { 5.0f, 11.0f });
+    out[n++] = { 5.0f, 6.0f };
+    return n;
+}
+
+bool InPolygon(const Pt* p, int n, float x, float y) {
+    bool in = false;
+    for (int i = 0, j = n - 1; i < n; j = i++)
+        if ((p[i].y > y) != (p[j].y > y) && x < (p[j].x - p[i].x) * (y - p[i].y) / (p[j].y - p[i].y) + p[i].x) in = !in;
+    return in;
+}
+
+float SegDist(float x, float y, Pt a, Pt b) {
+    const float dx = b.x - a.x, dy = b.y - a.y;
+    float t = ((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy);
+    t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+    const float ex = a.x + t * dx - x, ey = a.y + t * dy - y;
+    return sqrtf(ex * ex + ey * ey);
+}
+
+HICON MakeShieldIcon(COLORREF c, int size, Mark mark) {
     BITMAPV5HEADER bi;
     ZeroMemory(&bi, sizeof bi);
     bi.bV5Size = sizeof bi;
@@ -174,22 +214,39 @@ HICON MakeDotIcon(COLORREF c, int size, bool innerDot) {
     HBITMAP color = CreateDIBSection(dc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
     ReleaseDC(nullptr, dc);
     if (!color || !bits) return nullptr;
+    Pt shield[40];
+    const int ns = ShieldOutline(shield);
+    // Haken bzw. Kreuz (aus dem Launcher-Symbol, ins 24er-Raster umgerechnet), Strichstaerke 1.6
+    const Pt check[] = { { 8.9f, 12.1f }, { 11.0f, 14.3f }, { 15.1f, 10.1f } };
+    const Pt cross[] = { { 9.6f, 9.3f }, { 14.4f, 14.1f }, { 14.4f, 9.3f }, { 9.6f, 14.1f } };
+    const float half = 0.8f;
+    // Schild (y 3..21) fuellt das Symbol: 24er-Raster 2.5..21.5 -> 0..size
+    const float scale = 19.0f / static_cast<float>(size), ox = 2.5f, oy = 2.5f;
     DWORD* px = static_cast<DWORD*>(bits);
-    const float r = static_cast<float>(size) / 2.0f - 0.5f;
-    const float inner = r * 0.38f;
     for (int y = 0; y < size; ++y) {
         for (int x = 0; x < size; ++x) {
-            const float dx = static_cast<float>(x) - r, dy = static_cast<float>(y) - r;
-            const float d = sqrtf(dx * dx + dy * dy);
-            float a = r - d + 0.5f;
-            a = a < 0.0f ? 0.0f : a > 1.0f ? 1.0f : a;
-            float w = innerDot ? inner - d + 0.5f : 0.0f;   // weisser Kern = Tunnel aktiv
-            w = w < 0.0f ? 0.0f : w > 1.0f ? 1.0f : w;
-            const float cr = (static_cast<float>(GetRValue(c)) * (1 - w) + 255.0f * w) * a;
-            const float cg = (static_cast<float>(GetGValue(c)) * (1 - w) + 255.0f * w) * a;
-            const float cb = (static_cast<float>(GetBValue(c)) * (1 - w) + 255.0f * w) * a;
-            px[y * size + x] = (static_cast<DWORD>(a * 255.0f) << 24) | (static_cast<DWORD>(cr) << 16) |
-                               (static_cast<DWORD>(cg) << 8) | static_cast<DWORD>(cb);
+            float cov = 0.0f, white = 0.0f;
+            for (int sy = 0; sy < 4; ++sy) {
+                for (int sx = 0; sx < 4; ++sx) {
+                    const float gx = ox + (static_cast<float>(x) + (static_cast<float>(sx) + 0.5f) / 4.0f) * scale;
+                    const float gy = oy + (static_cast<float>(y) + (static_cast<float>(sy) + 0.5f) / 4.0f) * scale;
+                    if (!InPolygon(shield, ns, gx, gy)) continue;
+                    cov += 1.0f / 16.0f;
+                    bool m = false;
+                    if (mark == Mark::Check)
+                        m = SegDist(gx, gy, check[0], check[1]) < half || SegDist(gx, gy, check[1], check[2]) < half;
+                    else if (mark == Mark::Cross)
+                        m = SegDist(gx, gy, cross[0], cross[1]) < half || SegDist(gx, gy, cross[2], cross[3]) < half;
+                    if (m) white += 1.0f / 16.0f;
+                }
+            }
+            // vormultipliziertes Alpha: Farbanteil (cov - white) plus weisser Anteil
+            const float base = cov - white;
+            const float cr = static_cast<float>(GetRValue(c)) * base + 255.0f * white;
+            const float cg = static_cast<float>(GetGValue(c)) * base + 255.0f * white;
+            const float cb = static_cast<float>(GetBValue(c)) * base + 255.0f * white;
+            px[y * size + x] = (static_cast<DWORD>(cov * 255.0f + 0.5f) << 24) | (static_cast<DWORD>(cr + 0.5f) << 16) |
+                               (static_cast<DWORD>(cg + 0.5f) << 8) | static_cast<DWORD>(cb + 0.5f);
         }
     }
     HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
@@ -204,15 +261,27 @@ HICON MakeDotIcon(COLORREF c, int size, bool innerDot) {
     return icon;
 }
 
+// Helle oder dunkle Taskleiste (Einstellungen › Personalisierung › Farben)
+bool TaskbarLight() {
+    DWORD v = 0, cb = sizeof v;
+    return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                        L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb) == ERROR_SUCCESS && v != 0;
+}
+
+// Farben wie die Android-App: blau = Tunnel an, grau = aus, orange = Hinweis, rot = Fehler.
+// Je Taskleisten-Design die Fassung mit genug Kontrast (helles bzw. dunkles Theme der App).
 void CreateIcons() {
     const int size = GetSystemMetricsForDpi(SM_CXSMICON, static_cast<UINT>(g_dpi));
-    if (size == g_iconDpi) return;
+    const int theme = TaskbarLight() ? 1 : 2;
+    if (size == g_iconDpi && theme == g_iconTheme) return;
     for (HICON& i : g_icons) if (i) DestroyIcon(i);
-    g_icons[0] = MakeDotIcon(RGB(0x8A, 0x8A, 0x8A), size, false);
-    g_icons[1] = MakeDotIcon(RGB(0x2E, 0x9E, 0x44), size, true);
-    g_icons[2] = MakeDotIcon(RGB(0xE0, 0x8A, 0x00), size, false);
-    g_icons[3] = MakeDotIcon(RGB(0xC6, 0x28, 0x28), size, false);
+    const bool light = theme == 1;
+    g_icons[0] = MakeShieldIcon(light ? RGB(0x6B, 0x72, 0x80) : RGB(0x8A, 0x91, 0x9C), size, Mark::None);
+    g_icons[1] = MakeShieldIcon(light ? RGB(0x1D, 0x4E, 0xD8) : RGB(0x4C, 0x8D, 0xFF), size, Mark::Check);
+    g_icons[2] = MakeShieldIcon(light ? RGB(0xC2, 0x41, 0x0C) : RGB(0xF5, 0x9E, 0x0B), size, Mark::None);
+    g_icons[3] = MakeShieldIcon(light ? RGB(0xB9, 0x1C, 0x1C) : RGB(0xF8, 0x71, 0x71), size, Mark::Cross);
     g_iconDpi = size;
+    g_iconTheme = theme;
 }
 
 // =====================================================================================
@@ -648,7 +717,9 @@ void TrayMenu(HWND owner, const POINT* at) {
     if (at) pt = *at;
     else GetCursorPos(&pt);
     SetForegroundWindow(owner);
+    g_inMenu = true;   // waehrend das Menue offen ist, nichts umordnen (sonst verschwindet es hinter dem Flyout)
     TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | (at ? TPM_RIGHTALIGN | TPM_TOPALIGN : TPM_BOTTOMALIGN), pt.x, pt.y, owner, nullptr);
+    g_inMenu = false;
     PostMessageW(owner, WM_NULL, 0, 0);
     DestroyMenu(menu);   // zerstoert auch das Untermenue
 }
@@ -2095,7 +2166,8 @@ void PlaceFlyout(int w, int h) {
         x = wa.left > mon.left ? wa.left + gap : wa.right - gap - w;
         y = clamp(cy - h / 2, wa.top + gap, wa.bottom - gap - h);
     }
-    SetWindowPos(g_flyout, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    // Z-Reihenfolge nur beim Oeffnen setzen: spaeter wuerde das Flyout ueber ein offenes Menue springen.
+    SetWindowPos(g_flyout, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | (FlyoutVisible() ? SWP_NOZORDER : 0));
 }
 
 // Anordnung und Texte aus g_fs; setzt die Fenstergroesse.
@@ -2194,7 +2266,7 @@ void FlyoutLayout() {
 }
 
 void FlyoutUpdate() {
-    if (!FlyoutVisible()) return;
+    if (!FlyoutVisible() || g_inMenu) return;
     FlyState n;
     BuildFlyState(n);
     if (memcmp(&n, &g_fs, sizeof n) == 0) return;   // nichts geaendert: nicht neu zeichnen (kein Flackern)
@@ -2501,6 +2573,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // Minimiert ist der Client-Bereich 0x0 - dann nicht neu anordnen (ergaebe negative Groessen).
         if (g_tab && wp != SIZE_MINIMIZED) Layout();
         return 0;
+    case WM_SETTINGCHANGE:   // Taskleiste hell/dunkel umgestellt: Symbolfarben anpassen
+        if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) UpdateTray(NIM_MODIFY);
+        break;
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mm = reinterpret_cast<MINMAXINFO*>(lp);
         mm->ptMinTrackSize.x = S(760);
