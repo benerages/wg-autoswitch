@@ -23,8 +23,8 @@ The user interface, command line and event log messages are available in **Engli
 
    Optionally compare the file with `SHA256SUMS.txt` (`Get-FileHash <file>.zip` in PowerShell).
 3. Unzip it, start `wgas-gui.exe` and click **Install service …** (UAC prompt). This copies both programs to `%ProgramFiles%\WgAutoSwitch\` and sets up the service, which then starts with Windows before sign-in. Exit the tray app once and start it again from `%ProgramFiles%\WgAutoSwitch\wgas-gui.exe`; the sign-in entry already points there. The unzipped folder can be deleted afterwards.
-4. On the **Tunnels** tab, choose **Import …** (a `.conf` file, e.g. from the OPNsense *Peer generator*) or **From clipboard …**.
-5. On the **Auto-Tunneling** tab, at home: **Save as trusted …**, then **Apply (admin)**.
+4. In the window (tray flyout › *Manage rules and tunnels …*), page **Tunnels**: choose **Import …** (a `.conf` file, e.g. from the OPNsense *Peer generator*) or **From clipboard …**.
+5. At home: tray flyout › **Save as trusted …** (or page **Rules** › **From current network**), then **Apply (admin)**.
 
 Until releases are code-signed, Windows SmartScreen may warn on first start (*More info › Run anyway*); see [Code signing](#code-signing). Each ZIP also contains `INSTALLATION.txt` with these steps in English and German.
 
@@ -62,10 +62,11 @@ Updating WireGuard needs no action.
 - Private keys are stored only in `%ProgramData%\WgAutoSwitch\tunnels` (SYSTEM and Administrators). After a clipboard import the clipboard is cleared, and after a file import the editor offers to securely delete the source file.
 
 **Auto-tunneling**
-- Shows the current network: type, SSID, BSSID, gateway MAC, DNS suffix, matching rule and connectivity
-- *Save as trusted* and *Assign tunnel* create a rule from the current network with one click
+- Page *Behaviour* shows the detected properties of the current network: type, SSID, BSSID, gateway MAC, DNS suffix, matching rule and connectivity
+- Window laid out like Windows 11 Settings: status tile and navigation on the left, pages *Tunnels*, *Rules* and *Behaviour*
+- Rules are edited directly in the window (list + form, no dialog); every input is checked immediately. *From current network* (or *Save as trusted …* in the flyout) creates a rule with one click. Changes take effect with *Apply (admin)*; *Discard* reverts them.
 - Ordered rule list (first match wins) and a default tunnel for unknown networks
-- Options: keep tunnel on without network, wait for captive portal login, debounce time
+- Options: keep tunnel on without network, wait for captive portal login, wait time after a network change (debounce, default 2.5 s, so roaming or docking does not toggle the tunnel)
 - Manual switching holds until the next real network change. Roaming between access points of the same Wi-Fi does not count as a change.
 - Pause for 15 minutes, 1 hour or 8 hours
 
