@@ -1563,7 +1563,7 @@ LRESULT CALLBACK HoverSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
 }
 
 void InvalidateListItem(HWND list, int i) {
-    RECT r;
+    RECT r = {};
     if (i >= 0 && SendMessageW(list, LB_GETITEMRECT, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(&r)) != LB_ERR)
         InvalidateRect(list, &r, FALSE);
 }
@@ -2685,7 +2685,7 @@ void LoadRuleFields(bool force) {
 void PositionTunActions() {
     HWND lb = Item(IDC_TUNLIST);
     const int sel = TunSel();
-    RECT ir;
+    RECT ir = {};   // MSVC C4701: wird nur bei Erfolg von LB_GETITEMRECT gelesen, aber so ist es eindeutig
     const bool show = g_page == 0 && sel >= 0 && sel < g_m.nTun &&
                       SendMessageW(lb, LB_GETITEMRECT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(&ir)) != LB_ERR;
     RECT lr;
