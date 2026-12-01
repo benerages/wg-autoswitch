@@ -9,8 +9,11 @@
 //                                   den Admin-Prozess.
 // Konfigurationsaenderungen (Regeln) laufen als "wgas.exe --gui setconfig <datei>" per UAC.
 //
-// Energie: Ist das Fenster verborgen, wartet die Oberflaeche nur auf Fensternachrichten und das
-// Signal "Global\WgAutoSwitchState" des Dienstes - kein Timer. Nur bei sichtbarem Fenster
+// Bedienung: Linksklick aufs Tray-Symbol oeffnet das Flyout (Zustand, eine Hauptaktion, Tunnel,
+// Pausieren); Rechtsklick das Menue; "Regeln und Tunnel verwalten …" das Verwaltungsfenster.
+//
+// Energie: Sind Fenster und Flyout verborgen, wartet die Oberflaeche nur auf Fensternachrichten und
+// das Signal "Global\WgAutoSwitchState" des Dienstes - kein Timer. Nur solange eines sichtbar ist,
 // aktualisiert ein 2-s-Timer die Datenzaehler.
 
 #include "common.h"
@@ -18,6 +21,8 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <dwmapi.h>
+#include <shellscalingapi.h>
 #include <stdlib.h>
 #include <math.h>
 
@@ -26,6 +31,8 @@
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "dwmapi.lib")    // abgerundete Ecken des Flyouts (Windows 11)
+#pragma comment(lib, "shcore.lib")    // GetDpiForMonitor
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using namespace wgas;
@@ -446,6 +453,8 @@ bool AnyRunning() {
 
 void UpdateUi();
 void UpdateTray(DWORD action);
+void FlyoutUpdate();
+void HideFlyout();
 
 void Refresh() {
     static wchar_t rsp[kPipeRspChars];
@@ -463,6 +472,7 @@ void Refresh() {
     else KillTimer(g_main, TIMER_RECONNECT);
     UpdateUi();
     UpdateTray(NIM_MODIFY);
+    FlyoutUpdate();
 }
 
 DWORD SendCommand(const wchar_t* req) {
@@ -511,6 +521,7 @@ void UpdateTray(DWORD action) {
 }
 
 void ShowMain() {
+    HideFlyout();
     ShowWindow(g_main, SW_SHOWNORMAL);
     SetForegroundWindow(g_main);
     Refresh();
@@ -581,7 +592,8 @@ void CheckWireGuardOnStart() {
     if (button == IDYES) OpenWireGuardDownload();
 }
 
-void TrayMenu() {
+// owner: Fenster, das die Befehle erhaelt (Hauptfenster oder Flyout); at: Position, sonst Mauszeiger.
+void TrayMenu(HWND owner, const POINT* at) {
     HMENU menu = CreatePopupMenu();
     HMENU pause = CreatePopupMenu();
     if (!WireGuardInstalled()) {
@@ -633,10 +645,11 @@ void TrayMenu() {
     SetMenuDefaultItem(menu, ID_TRAY_OPEN, FALSE);
 
     POINT pt;
-    GetCursorPos(&pt);
-    SetForegroundWindow(g_main);
-    TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, g_main, nullptr);
-    PostMessageW(g_main, WM_NULL, 0, 0);
+    if (at) pt = *at;
+    else GetCursorPos(&pt);
+    SetForegroundWindow(owner);
+    TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | (at ? TPM_RIGHTALIGN | TPM_TOPALIGN : TPM_BOTTOMALIGN), pt.x, pt.y, owner, nullptr);
+    PostMessageW(owner, WM_NULL, 0, 0);
     DestroyMenu(menu);   // zerstoert auch das Untermenue
 }
 
@@ -1813,6 +1826,671 @@ void OnTrayCommand(UINT id) {
     }
 }
 
+// =====================================================================================
+// Tray-Flyout (Layout A): kleines Fenster ueber der Taskleiste fuer den Alltag
+// =====================================================================================
+//
+// Linksklick aufs Tray-Symbol oeffnet es; es schliesst bei Fokusverlust oder Esc. Inhalt wie die
+// Status-Seite der Android-App: Status-Karte mit genau einer Hauptaktion, aktuelles Netz, Tunnel,
+// Pausieren und der Weg ins Verwaltungsfenster.
+//
+// Flaechen und Texte zeichnet WM_PAINT (doppelt gepuffert, ohne Flackern). Alles Bedienbare sind
+// echte Schaltflaechen (BS_OWNERDRAW): Tastatur (Tab, Leertaste, Enter, Esc) und Bildschirmleser
+// funktionieren damit wie bei Standardsteuerelementen.
+// Energie: Ein 2-s-Timer fuer die Datenzaehler laeuft nur, solange das Flyout sichtbar ist.
+
+constexpr wchar_t kFlyoutClass[] = L"WgAutoSwitchFlyout";
+constexpr UINT_PTR kFlyTimer = 1;
+constexpr int kFlyW = 360;          // Breite in DIP
+constexpr int kFlyMaxTun = 6;       // so viele Tunnel zeigt das Flyout, der Rest im Verwaltungsfenster
+
+enum : int {
+    IDF_GEAR = 400, IDF_MAIN, IDF_TRUST, IDF_P15, IDF_P60, IDF_P480, IDF_MANAGE,
+    IDF_TUN0 = 420,   // IDF_TUN0 .. IDF_TUN0 + kFlyMaxTun - 1
+};
+
+// Farben wie die Android-App (ui/theme/Theme.kt, helles Design)
+namespace fc {
+constexpr COLORREF Bg       = RGB(0xF3, 0xF4, 0xF6);
+constexpr COLORREF Surface  = RGB(0xFF, 0xFF, 0xFF);
+constexpr COLORREF Border   = RGB(0xD9, 0xDD, 0xE3);
+constexpr COLORREF Divider  = RGB(0xE5, 0xE7, 0xEB);
+constexpr COLORREF Text     = RGB(0x11, 0x18, 0x27);
+constexpr COLORREF Text2    = RGB(0x4B, 0x55, 0x63);   // >= 4.5:1 auf Weiss
+constexpr COLORREF Blue     = RGB(0x1D, 0x4E, 0xD8);   // an / geschuetzt
+constexpr COLORREF BlueSoft = RGB(0xDB, 0xEA, 0xFE);
+constexpr COLORREF Gray     = RGB(0x4B, 0x55, 0x63);   // aus
+constexpr COLORREF GrayDot  = RGB(0x9C, 0xA3, 0xAF);
+constexpr COLORREF Orange   = RGB(0xC2, 0x41, 0x0C);   // Hinweis / Fehler
+constexpr COLORREF Pressed  = RGB(0xE5, 0xE7, 0xEB);
+}
+
+struct FlyState {
+    COLORREF card;
+    wchar_t  head[96];
+    wchar_t  reason[200];
+    wchar_t  stats[64];          // leer = keine Zeile
+    wchar_t  action[64];
+    int      actionCmd;          // 0 keine, 1 disconnect, 2 connect, 3 resume, 4 auto, 5 Fenster
+    wchar_t  connectName[kNameLen];
+    wchar_t  netTitle[160];
+    wchar_t  netConn[48];
+    wchar_t  netSub[160];
+    bool     showTrust;
+    int      nTun;
+    int      tunIdx[kFlyMaxTun]; // Index in g_m.tun
+    int      tunState[kFlyMaxTun];
+    bool     showPause;
+};
+
+HWND      g_flyout;
+FlyState  g_fs;
+int       g_fdpi = 96;
+HFONT     g_ffNormal, g_ffSmall, g_ffBold, g_ffHead, g_ffIcon;
+ULONGLONG g_flyHiddenAt;     // Zeitpunkt des letzten Schliessens (Klick aufs Symbol bei offenem Flyout)
+POINT     g_flyClick;        // Klickpunkt als Ersatz, falls die Lage des Symbols nicht ermittelbar ist
+// Flaechen in Client-Koordinaten (von FlyoutLayout gesetzt, von WM_PAINT gezeichnet)
+RECT      g_rcCard, g_rcNet, g_rcTun, g_rcPause, g_rcFoot;
+
+int FS(int v) { return MulDiv(v, g_fdpi, 96); }
+
+bool FlyoutVisible() { return g_flyout && IsWindowVisible(g_flyout); }
+
+void CreateFlyoutFonts() {
+    HFONT* all[] = { &g_ffNormal, &g_ffSmall, &g_ffBold, &g_ffHead, &g_ffIcon };
+    for (HFONT* f : all) if (*f) { DeleteObject(*f); *f = nullptr; }
+    NONCLIENTMETRICSW ncm;
+    ZeroMemory(&ncm, sizeof ncm);
+    ncm.cbSize = sizeof ncm;
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0, static_cast<UINT>(g_fdpi));
+    LOGFONTW lf = ncm.lfMessageFont;   // Segoe UI in der Groesse der Benutzereinstellung
+    const LONG base = lf.lfHeight;     // negativ = Zeichenhoehe
+    g_ffNormal = CreateFontIndirectW(&lf);
+    lf.lfHeight = MulDiv(base, 11, 12);
+    g_ffSmall = CreateFontIndirectW(&lf);
+    lf.lfHeight = base;
+    lf.lfWeight = FW_SEMIBOLD;
+    g_ffBold = CreateFontIndirectW(&lf);
+    lf.lfHeight = MulDiv(base, 19, 12);
+    lf.lfWeight = FW_BOLD;
+    g_ffHead = CreateFontIndirectW(&lf);
+    lf.lfHeight = MulDiv(base, 16, 12);
+    lf.lfWeight = FW_NORMAL;
+    swprintf_s(lf.lfFaceName, LF_FACESIZE, L"Segoe Fluent Icons");   // Teil von Windows 11
+    g_ffIcon = CreateFontIndirectW(&lf);
+}
+
+// ---- Zeichenhilfen
+void FillRound(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
+    HBRUSH b = CreateSolidBrush(fill);
+    HPEN p = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, 2 * radius, 2 * radius);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(b);
+    DeleteObject(p);
+}
+
+void FillDot(HDC dc, int cx, int cy, int radius, COLORREF c) {
+    const RECT r = { cx - radius, cy - radius, cx + radius + 1, cy + radius + 1 };
+    FillRound(dc, r, radius, c, c);
+}
+
+void DrawTextIn(HDC dc, HFONT f, COLORREF c, RECT r, const wchar_t* s, UINT flags) {
+    HGDIOBJ of = SelectObject(dc, f);
+    SetTextColor(dc, c);
+    SetBkMode(dc, TRANSPARENT);
+    DrawTextW(dc, s, -1, &r, flags | DT_NOPREFIX);
+    SelectObject(dc, of);
+}
+
+int TextHeight(HFONT f, int width, const wchar_t* s) {
+    HDC dc = GetDC(nullptr);
+    HGDIOBJ of = SelectObject(dc, f);
+    RECT r = { 0, 0, width, 0 };
+    DrawTextW(dc, s, -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    SelectObject(dc, of);
+    ReleaseDC(nullptr, dc);
+    return r.bottom;
+}
+
+// Schild-Symbol als Umriss (Segoe-Fluent-Glyphen haben keins in passender Form)
+void DrawShield(HDC dc, int x, int y, int size, COLORREF c) {
+    auto P = [&](int px, int py) { POINT p = { x + MulDiv(px, size, 24), y + MulDiv(py, size, 24) }; return p; };
+    POINT pts[] = { P(12, 2), P(20, 5), P(20, 11), P(18, 16), P(12, 22), P(6, 16), P(4, 11), P(4, 5), P(12, 2) };
+    const int pw = MulDiv(2, size, 24);
+    HPEN p = CreatePen(PS_SOLID, pw < 2 ? 2 : pw, c);
+    HGDIOBJ op = SelectObject(dc, p);
+    Polyline(dc, pts, _countof(pts));
+    SelectObject(dc, op);
+    DeleteObject(p);
+}
+
+const TunInfo* RunningTunnel() {
+    for (int i = 0; i < g_m.nTun; ++i)
+        if (g_m.tun[i].state == static_cast<int>(TState::Running)) return &g_m.tun[i];
+    return nullptr;
+}
+
+// ---- Zustand fuer die Anzeige aus g_m ableiten (reine Logik, keine Fenster)
+void BuildFlyState(FlyState& s) {
+    ZeroBytes(&s, sizeof s);
+    if (!g_m.connected) {
+        s.card = fc::Orange;
+        StrCopy(s.head, _countof(s.head), T(L"Dienst nicht erreichbar"));
+        StrCopy(s.reason, _countof(s.reason), g_m.installed ? T(L"Dienst gestoppt? Details in der Ereignisanzeige.")
+                                                           : T(L"Der Dienst ist nicht installiert."));
+        StrCopy(s.action, _countof(s.action), T(L"Öffnen"));
+        s.actionCmd = 5;
+    } else {
+        const TunInfo* run = RunningTunnel();
+        const bool paused = StrEq(g_m.mode, L"paused");
+        const bool manual = StrEq(g_m.mode, L"manual");
+        if (run) {
+            s.card = fc::Blue;
+            swprintf_s(s.head, _countof(s.head), T(L"Geschützt – %ls"), run->name);
+            wchar_t rx[32], tx[32];
+            FormatBytes(run->rx, rx, _countof(rx));
+            FormatBytes(run->tx, tx, _countof(tx));
+            swprintf_s(s.stats, _countof(s.stats), L"↓ %ls    ↑ %ls", rx, tx);
+        } else if (g_m.captive) {
+            s.card = fc::Orange;
+            StrCopy(s.head, _countof(s.head), T(L"Wartet auf Captive Portal"));
+        } else {
+            s.card = fc::Gray;
+            StrCopy(s.head, _countof(s.head), g_m.target[0] || manual || paused ? T(L"Ungeschützt") : T(L"Kein Tunnel nötig"));
+        }
+        // Grund
+        if (paused) {
+            wchar_t t[16];
+            FormatLocalTime(g_m.pausedUntil, t, _countof(t));
+            swprintf_s(s.reason, _countof(s.reason), T(L"Automatik pausiert bis %ls"), t);
+        } else if (manual) {
+            StrCopy(s.reason, _countof(s.reason), T(L"Von dir geschaltet bis zum nächsten Netzwechsel."));
+        } else if (g_m.captive && !run) {
+            StrCopy(s.reason, _countof(s.reason), T(L"Melde dich im Browser an, danach startet der Tunnel."));
+        } else if (g_m.failsafe) {
+            StrCopy(s.reason, _countof(s.reason), T(L"Zustand unklar – Tunnel zur Sicherheit an."));
+        } else if (g_m.nIf == 0) {
+            StrCopy(s.reason, _countof(s.reason), T(L"Automatik · kein Netz verbunden"));
+        } else if (g_m.ifRule[0][0]) {
+            swprintf_s(s.reason, _countof(s.reason), T(L"Automatik · Regel «%ls»"), g_m.ifRule[0]);
+        } else {
+            StrCopy(s.reason, _countof(s.reason), T(L"Automatik · unbekanntes Netz"));
+        }
+        // Genau eine Hauptaktion, passend zum Zustand
+        if (paused) {
+            StrCopy(s.action, _countof(s.action), T(L"Automatik fortsetzen"));
+            s.actionCmd = 3;
+        } else if (manual) {
+            StrCopy(s.action, _countof(s.action), T(L"Zurück zur Automatik"));
+            s.actionCmd = 4;
+        } else if (run) {
+            StrCopy(s.action, _countof(s.action), T(L"Tunnel ausschalten"));
+            s.actionCmd = 1;
+        } else {
+            // Einschalten: Zieltunnel, sonst Standardtunnel, sonst der erste installierte
+            const wchar_t* name = g_m.target[0] ? g_m.target : nullptr;
+            if (!name && g_m.cfg.defaultTunnel >= 0) name = g_m.cfg.tunnels[g_m.cfg.defaultTunnel];
+            for (int i = 0; i < g_m.nTun && !name; ++i)
+                if (g_m.tun[i].state != static_cast<int>(TState::Missing)) name = g_m.tun[i].name;
+            if (name && name[0]) {
+                StrCopy(s.connectName, kNameLen, name);
+                StrCopy(s.action, _countof(s.action), T(L"Trotzdem einschalten"));
+                s.actionCmd = 2;
+            }
+        }
+        // Aktuelles Netz (erste Schnittstelle; weitere als Hinweis)
+        if (g_m.nIf == 0) {
+            StrCopy(s.netTitle, _countof(s.netTitle), T(L"Kein Netz verbunden"));
+        } else {
+            const IfInfo& f = g_m.ifs[0];
+            swprintf_s(s.netTitle, _countof(s.netTitle), L"%ls · %ls", KindName(f.kind), f.hasSsid ? f.ssid : f.alias);
+            if (g_m.nIf > 1) {
+                wchar_t more[32];
+                swprintf_s(more, _countof(more), T(L"+%d weitere"), g_m.nIf - 1);
+                Appendf(s.netTitle, _countof(s.netTitle), L"  %ls", more);
+            }
+            StrCopy(s.netConn, _countof(s.netConn), ConnName(static_cast<Connectivity>(g_m.conn)));
+            if (g_m.ifRule[0][0]) {
+                swprintf_s(s.netSub, _countof(s.netSub), T(L"Regel «%ls»"), g_m.ifRule[0]);
+            } else {
+                StrCopy(s.netSub, _countof(s.netSub), T(L"Unbekanntes Netz → Standardtunnel"));
+                s.showTrust = true;
+            }
+        }
+        // Tunnel
+        for (int i = 0; i < g_m.nTun && s.nTun < kFlyMaxTun; ++i)
+            if (g_m.tun[i].state != static_cast<int>(TState::Missing)) {
+                s.tunIdx[s.nTun] = i;
+                s.tunState[s.nTun++] = g_m.tun[i].state;
+            }
+        s.showPause = !paused;
+    }
+}
+
+// Position: am Tray-Symbol, innerhalb des Arbeitsbereichs, auf der Seite der Taskleiste.
+void PlaceFlyout(int w, int h) {
+    RECT icon = { g_flyClick.x, g_flyClick.y, g_flyClick.x + 1, g_flyClick.y + 1 };
+    NOTIFYICONIDENTIFIER nii;
+    ZeroMemory(&nii, sizeof nii);
+    nii.cbSize = sizeof nii;
+    nii.hWnd = g_main;
+    nii.uID = g_nid.uID;
+    RECT r;
+    if (SUCCEEDED(Shell_NotifyIconGetRect(&nii, &r)) && r.right > r.left) icon = r;
+    MONITORINFO mi;
+    ZeroMemory(&mi, sizeof mi);
+    mi.cbSize = sizeof mi;
+    GetMonitorInfoW(MonitorFromRect(&icon, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT wa = mi.rcWork, mon = mi.rcMonitor;
+    const int gap = FS(12);
+    const int cx = (icon.left + icon.right) / 2, cy = (icon.top + icon.bottom) / 2;
+    auto clamp = [](int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; };
+    int x = clamp(cx - w / 2, wa.left + gap, wa.right - gap - w);
+    int y = wa.bottom - gap - h;                                   // Taskleiste unten (Standard)
+    if (wa.top > mon.top) y = wa.top + gap;                        // oben
+    else if (wa.left > mon.left || wa.right < mon.right) {         // links oder rechts
+        x = wa.left > mon.left ? wa.left + gap : wa.right - gap - w;
+        y = clamp(cy - h / 2, wa.top + gap, wa.bottom - gap - h);
+    }
+    SetWindowPos(g_flyout, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+}
+
+// Anordnung und Texte aus g_fs; setzt die Fenstergroesse.
+void FlyoutLayout() {
+    const int W = FS(kFlyW), pad = FS(16), gap = FS(12);
+    const int inner = W - 2 * pad;
+    auto place = [](int id, int x, int y, int w, int h, bool show) {
+        HWND c = GetDlgItem(g_flyout, id);
+        SetWindowPos(c, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    };
+    int y = pad;
+    // Kopfzeile: Name links (gezeichnet), Zahnrad rechts
+    place(IDF_GEAR, W - pad - FS(32), y, FS(32), FS(32), true);
+    y += FS(32) + gap;
+
+    // Status-Karte
+    const int cp = FS(16), cw = inner - 2 * cp;
+    const int reasonH = g_fs.reason[0] ? TextHeight(g_ffNormal, cw, g_fs.reason) : 0;
+    int ch = cp + FS(30) + FS(6) + reasonH;
+    if (g_fs.stats[0]) ch += FS(8) + FS(18);
+    const int btnY = y + ch + FS(14);
+    if (g_fs.actionCmd) ch += FS(14) + FS(40);
+    ch += cp;
+    g_rcCard = { pad, y, pad + inner, y + ch };
+    place(IDF_MAIN, pad + cp, btnY, cw, FS(40), g_fs.actionCmd != 0);
+    SetDlgItemTextW(g_flyout, IDF_MAIN, g_fs.action);
+    y += ch + gap;
+
+    // Aktuelles Netz
+    if (g_m.connected) {
+        int nh = FS(12) + FS(20) + FS(4) + (g_fs.netSub[0] ? FS(18) : 0);
+        const int trustY = y + nh + FS(4);
+        if (g_fs.showTrust) nh += FS(4) + FS(26);
+        nh += FS(12);
+        g_rcNet = { pad, y, pad + inner, y + nh };
+        place(IDF_TRUST, pad + FS(8), trustY, FS(200), FS(26), g_fs.showTrust);
+        y += nh + gap;
+    } else {
+        SetRectEmpty(&g_rcNet);
+        place(IDF_TRUST, 0, 0, 0, 0, false);
+    }
+
+    // Tunnel
+    if (g_m.connected) {
+        const int head = FS(30), row = FS(40);
+        const int rows = g_fs.nTun ? g_fs.nTun : 1;
+        g_rcTun = { pad, y, pad + inner, y + head + rows * row };
+        for (int i = 0; i < kFlyMaxTun; ++i) {
+            const bool show = i < g_fs.nTun;
+            place(IDF_TUN0 + i, pad + FS(4), y + head + i * row, inner - FS(8), row - (i + 1 == g_fs.nTun ? FS(4) : 0), show);
+            if (show) {
+                const TunInfo& t = g_m.tun[g_fs.tunIdx[i]];
+                const bool on = t.state == static_cast<int>(TState::Running);
+                wchar_t label[kNameLen + 48];
+                swprintf_s(label, _countof(label), L"%ls – %ls", t.name, on ? T(L"verbunden") : StateText(t.state));
+                SetDlgItemTextW(g_flyout, IDF_TUN0 + i, label);
+            }
+        }
+        y = g_rcTun.bottom + gap;
+    } else {
+        SetRectEmpty(&g_rcTun);
+        for (int i = 0; i < kFlyMaxTun; ++i) place(IDF_TUN0 + i, 0, 0, 0, 0, false);
+    }
+
+    // Pausieren
+    const bool pause = g_m.connected && g_fs.showPause;
+    if (pause) {
+        const int ph = FS(30), pw[] = { 64, 52, 52 };
+        g_rcPause = { pad, y, pad + inner, y + ph };
+        int px = pad + inner;
+        const int ids[] = { IDF_P480, IDF_P60, IDF_P15 };
+        for (int i = 0; i < 3; ++i) {
+            px -= FS(pw[2 - i]);
+            place(ids[i], px, y, FS(pw[2 - i]), ph, true);
+            px -= FS(6);
+        }
+        y += ph + gap;
+    } else {
+        SetRectEmpty(&g_rcPause);
+        place(IDF_P15, 0, 0, 0, 0, false);
+        place(IDF_P60, 0, 0, 0, 0, false);
+        place(IDF_P480, 0, 0, 0, 0, false);
+    }
+
+    // Fusszeile
+    const int fh = FS(42);
+    g_rcFoot = { 0, y, W, y + fh };
+    place(IDF_MANAGE, 0, y + 1, W, fh - 1, true);
+    y += fh;
+
+    // Fenstertitel = Zustand (wird von Bildschirmlesern beim Oeffnen vorgelesen)
+    wchar_t title[320];
+    swprintf_s(title, _countof(title), L"%ls – %ls. %ls", kTitle, g_fs.head, g_fs.reason);
+    SetWindowTextW(g_flyout, title);
+    PlaceFlyout(W, y);
+}
+
+void FlyoutUpdate() {
+    if (!FlyoutVisible()) return;
+    FlyState n;
+    BuildFlyState(n);
+    if (memcmp(&n, &g_fs, sizeof n) == 0) return;   // nichts geaendert: nicht neu zeichnen (kein Flackern)
+    g_fs = n;
+    FlyoutLayout();
+    RedrawWindow(g_flyout, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+void HideFlyout() {
+    if (!FlyoutVisible()) return;
+    KillTimer(g_flyout, kFlyTimer);
+    ShowWindow(g_flyout, SW_HIDE);
+    g_flyHiddenAt = GetTickCount64();
+}
+
+void ShowFlyout() {
+    if (!g_flyout) return;
+    GetCursorPos(&g_flyClick);
+    // DPI des Monitors, auf dem das Flyout erscheint (kann vom Hauptfenster abweichen)
+    UINT dx = 96, dy = 96;
+    if (FAILED(GetDpiForMonitor(MonitorFromPoint(g_flyClick, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &dx, &dy))) dx = 96;
+    if (static_cast<int>(dx) != g_fdpi || !g_ffNormal) {
+        g_fdpi = static_cast<int>(dx);
+        CreateFlyoutFonts();   // die Schaltflaechen zeichnen selbst und verwenden diese Schriften direkt
+    }
+    Refresh();   // aktueller Zustand vom Dienst (ruft FlyoutUpdate nur bei sichtbarem Flyout)
+    BuildFlyState(g_fs);
+    FlyoutLayout();
+    // Tastaturhinweise erst zeigen, wenn mit der Tastatur bedient wird
+    SendMessageW(g_flyout, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS | UISF_HIDEACCEL), 0);
+    ShowWindow(g_flyout, SW_SHOW);
+    SetForegroundWindow(g_flyout);
+    SetFocus(GetDlgItem(g_flyout, g_fs.actionCmd ? IDF_MAIN : IDF_MANAGE));
+    SetTimer(g_flyout, kFlyTimer, 2000, nullptr);
+}
+
+void ToggleFlyout() {
+    if (FlyoutVisible()) { HideFlyout(); return; }
+    // Der Klick aufs Symbol hat das offene Flyout eben erst geschlossen (Fokusverlust) - nicht gleich wieder oeffnen.
+    if (GetTickCount64() - g_flyHiddenAt < 500) return;
+    ShowFlyout();
+}
+
+void OnFlyoutCommand(int id) {
+    wchar_t req[64];
+    switch (id) {
+    case IDF_GEAR: {
+        RECT r;
+        GetWindowRect(GetDlgItem(g_flyout, IDF_GEAR), &r);
+        const POINT pt = { r.right, r.bottom };
+        TrayMenu(g_flyout, &pt);
+        return;
+    }
+    case IDF_MAIN:
+        switch (g_fs.actionCmd) {
+        case 1: SendCommand(L"disconnect"); break;
+        case 2: swprintf_s(req, _countof(req), L"connect\t%ls", g_fs.connectName); SendCommand(req); break;
+        case 3: SendCommand(L"resume"); break;
+        case 4: SendCommand(L"auto"); break;
+        case 5: HideFlyout(); ShowMain(); break;
+        default: break;
+        }
+        return;
+    case IDF_TRUST:
+        HideFlyout();
+        ShowMain();
+        PostMessageW(g_main, WM_COMMAND, MAKEWPARAM(IDC_TRUST, BN_CLICKED), 0);
+        return;
+    case IDF_P15:  SendCommand(L"pause\t15"); return;
+    case IDF_P60:  SendCommand(L"pause\t60"); return;
+    case IDF_P480: SendCommand(L"pause\t480"); return;
+    case IDF_MANAGE:
+        HideFlyout();
+        ShowMain();
+        return;
+    default:
+        break;
+    }
+    if (id >= IDF_TUN0 && id < IDF_TUN0 + g_fs.nTun) {
+        const TunInfo& t = g_m.tun[g_fs.tunIdx[id - IDF_TUN0]];
+        if (t.state == static_cast<int>(TState::Running)) SendCommand(L"disconnect");
+        else { swprintf_s(req, _countof(req), L"connect\t%ls", t.name); SendCommand(req); }
+    }
+}
+
+// Selbst gezeichnete Schaltflaechen. Hintergrund = Flaeche, auf der die Schaltflaeche liegt.
+void DrawFlyButton(const DRAWITEMSTRUCT* d) {
+    HDC dc = d->hDC;
+    const RECT r = d->rcItem;
+    const int id = static_cast<int>(d->CtlID);
+    const bool pressed = (d->itemState & ODS_SELECTED) != 0;
+    const bool focus = (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT);
+    const bool onSurface = id == IDF_TRUST || (id >= IDF_TUN0 && id < IDF_TUN0 + kFlyMaxTun);
+    const COLORREF behind = id == IDF_MAIN ? g_fs.card : onSurface ? fc::Surface : fc::Bg;
+    HBRUSH bb = CreateSolidBrush(behind);
+    FillRect(dc, &r, bb);
+    DeleteObject(bb);
+    wchar_t text[160];
+    GetWindowTextW(d->hwndItem, text, _countof(text));
+    RECT tr = r;
+
+    if (id == IDF_MAIN) {
+        FillRound(dc, r, (r.bottom - r.top) / 2, pressed ? fc::Pressed : fc::Surface, pressed ? fc::Pressed : fc::Surface);
+        DrawTextIn(dc, g_ffBold, g_fs.card, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else if (id == IDF_P15 || id == IDF_P60 || id == IDF_P480) {
+        FillRound(dc, r, (r.bottom - r.top) / 2, pressed ? fc::Pressed : fc::Surface, fc::Border);
+        DrawTextIn(dc, g_ffNormal, fc::Text, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else if (id == IDF_GEAR) {
+        if (pressed) FillRound(dc, r, FS(6), fc::Pressed, fc::Pressed);
+        DrawTextIn(dc, g_ffIcon, fc::Text, tr, L"\xE713", DT_CENTER | DT_VCENTER | DT_SINGLELINE);   // Zahnrad
+    } else if (id == IDF_TRUST) {
+        if (pressed) FillRound(dc, r, FS(6), fc::BlueSoft, fc::BlueSoft);
+        tr.left += FS(6);
+        DrawTextIn(dc, g_ffBold, fc::Blue, tr, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    } else if (id == IDF_MANAGE) {
+        if (pressed) { HBRUSH pb = CreateSolidBrush(fc::Pressed); FillRect(dc, &r, pb); DeleteObject(pb); }
+        DrawTextIn(dc, g_ffBold, fc::Blue, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else if (id >= IDF_TUN0 && id < IDF_TUN0 + g_fs.nTun) {
+        const TunInfo& t = g_m.tun[g_fs.tunIdx[id - IDF_TUN0]];
+        const bool on = t.state == static_cast<int>(TState::Running);
+        if (pressed) { HBRUSH pb = CreateSolidBrush(fc::Pressed); FillRect(dc, &r, pb); DeleteObject(pb); }
+        HPEN lp = CreatePen(PS_SOLID, 1, fc::Divider);   // Trennlinie oben
+        HGDIOBJ op = SelectObject(dc, lp);
+        MoveToEx(dc, r.left, r.top, nullptr);
+        LineTo(dc, r.right, r.top);
+        SelectObject(dc, op);
+        DeleteObject(lp);
+        const int midY = (r.top + r.bottom) / 2;
+        FillDot(dc, r.left + FS(17), midY, FS(4), on ? fc::Blue : fc::GrayDot);
+        RECT nr = { r.left + FS(32), r.top, r.right - FS(110), r.bottom };
+        DrawTextIn(dc, on ? g_ffBold : g_ffNormal, fc::Text, nr, t.name, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT sr = { r.right - FS(110), r.top, r.right - FS(14), r.bottom };
+        DrawTextIn(dc, g_ffSmall, on ? fc::Blue : fc::Text2, sr, on ? T(L"verbunden") : StateText(t.state),
+                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+    if (focus) {
+        RECT fr = r;
+        InflateRect(&fr, -FS(2), -FS(2));
+        DrawFocusRect(dc, &fr);
+    }
+}
+
+void PaintFlyout(HDC dc, const RECT& client) {
+    HBRUSH bg = CreateSolidBrush(fc::Bg);
+    FillRect(dc, &client, bg);
+    DeleteObject(bg);
+    const int pad = FS(16);
+
+    // Kopfzeile
+    FillDot(dc, pad + FS(6), pad + FS(16), FS(6), g_fs.card);
+    RECT hr = { pad + FS(20), pad, client.right - pad - FS(40), pad + FS(32) };
+    DrawTextIn(dc, g_ffBold, fc::Text, hr, kTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    // Status-Karte
+    FillRound(dc, g_rcCard, FS(14), g_fs.card, g_fs.card);
+    const int cp = FS(16);
+    int y = g_rcCard.top + cp;
+    DrawShield(dc, g_rcCard.left + cp, y + FS(3), FS(24), RGB(0xFF, 0xFF, 0xFF));
+    RECT r = { g_rcCard.left + cp + FS(34), y, g_rcCard.right - cp, y + FS(30) };
+    DrawTextIn(dc, g_ffHead, RGB(0xFF, 0xFF, 0xFF), r, g_fs.head, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    y += FS(30) + FS(6);
+    if (g_fs.reason[0]) {
+        const int h = TextHeight(g_ffNormal, g_rcCard.right - g_rcCard.left - 2 * cp, g_fs.reason);
+        r = { g_rcCard.left + cp, y, g_rcCard.right - cp, y + h };
+        DrawTextIn(dc, g_ffNormal, RGB(0xFF, 0xFF, 0xFF), r, g_fs.reason, DT_LEFT | DT_WORDBREAK);
+        y += h;
+    }
+    if (g_fs.stats[0]) {
+        y += FS(8);
+        r = { g_rcCard.left + cp, y, g_rcCard.right - cp, y + FS(18) };
+        DrawTextIn(dc, g_ffSmall, RGB(0xFF, 0xFF, 0xFF), r, g_fs.stats, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // Aktuelles Netz
+    if (!IsRectEmpty(&g_rcNet)) {
+        FillRound(dc, g_rcNet, FS(10), fc::Surface, fc::Border);
+        const int np = FS(14);
+        y = g_rcNet.top + FS(12);
+        r = { g_rcNet.left + np, y, g_rcNet.right - np - FS(90), y + FS(20) };
+        DrawTextIn(dc, g_ffBold, fc::Text, r, g_fs.netTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        r = { g_rcNet.right - np - FS(90), y, g_rcNet.right - np, y + FS(20) };
+        DrawTextIn(dc, g_ffSmall, fc::Text2, r, g_fs.netConn, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (g_fs.netSub[0]) {
+            y += FS(24);
+            r = { g_rcNet.left + np, y, g_rcNet.right - np, y + FS(18) };
+            DrawTextIn(dc, g_ffNormal, fc::Text2, r, g_fs.netSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+    }
+
+    // Tunnel
+    if (!IsRectEmpty(&g_rcTun)) {
+        FillRound(dc, g_rcTun, FS(10), fc::Surface, fc::Border);
+        r = { g_rcTun.left + FS(14), g_rcTun.top, g_rcTun.right - FS(14), g_rcTun.top + FS(30) };
+        DrawTextIn(dc, g_ffSmall, fc::Text2, r, T(L"Tunnel"), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if (g_fs.nTun == 0) {
+            r = { g_rcTun.left + FS(14), g_rcTun.top + FS(30), g_rcTun.right - FS(14), g_rcTun.bottom };
+            DrawTextIn(dc, g_ffNormal, fc::Text2, r, T(L"Noch kein Tunnel – im Verwaltungsfenster importieren."),
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+    }
+
+    // Pausieren
+    if (!IsRectEmpty(&g_rcPause)) {
+        r = { g_rcPause.left, g_rcPause.top, g_rcPause.left + FS(150), g_rcPause.bottom };
+        DrawTextIn(dc, g_ffNormal, fc::Text2, r, T(L"Automatik pausieren"), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    // Trennlinie ueber der Fusszeile
+    RECT line = { 0, g_rcFoot.top, client.right, g_rcFoot.top + 1 };
+    HBRUSH lb = CreateSolidBrush(fc::Border);
+    FillRect(dc, &line, lb);
+    DeleteObject(lb);
+}
+
+LRESULT CALLBACK FlyoutProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) { HideFlyout(); return 0; }   // Klick daneben oder anderes Fenster
+        break;
+    case WM_ERASEBKGND:
+        return 1;   // WM_PAINT deckt alles ab
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        // Doppelt gepuffert: erst in ein Speicherbild, dann in einem Schritt auf den Schirm
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        HGDIOBJ ob = SelectObject(mem, bmp);
+        PaintFlyout(mem, rc);
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, ob);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_DRAWITEM:
+        DrawFlyButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+        return TRUE;
+    case WM_COMMAND:
+        if (lp == 0 && HIWORD(wp) == 0 && LOWORD(wp) >= ID_TRAY_OPEN) {   // Menue des Zahnrads
+            HideFlyout();
+            OnTrayCommand(LOWORD(wp));
+            return 0;
+        }
+        if (LOWORD(wp) == IDCANCEL) { HideFlyout(); return 0; }          // Esc
+        if (LOWORD(wp) == IDOK) {                                         // Enter: fokussierte Schaltflaeche
+            HWND f = GetFocus();
+            if (f && IsChild(hwnd, f)) SendMessageW(f, BM_CLICK, 0, 0);
+            return 0;
+        }
+        if (HIWORD(wp) == BN_CLICKED) OnFlyoutCommand(LOWORD(wp));
+        return 0;
+    case WM_TIMER:
+        if (wp == kFlyTimer) Refresh();
+        return 0;
+    case WM_DPICHANGED:
+        HideFlyout();   // Monitorwechsel waehrend offen: beim naechsten Oeffnen neu berechnet
+        return 0;
+    case WM_CLOSE:
+        HideFlyout();
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+bool CreateFlyout() {
+    // Eigentuemer = Hauptfenster: kein eigener Taskleisteneintrag, wird mit ihm zerstoert.
+    g_flyout = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kFlyoutClass, kTitle, WS_POPUP | WS_CLIPCHILDREN,
+                               0, 0, 100, 100, g_main, nullptr, g_inst, nullptr);
+    if (!g_flyout) return false;
+    // Windows 11: abgerundete Ecken und feiner Rahmen (aeltere Versionen ignorieren das)
+    const DWORD corner = 2;                                  // DWMWCP_ROUND
+    DwmSetWindowAttribute(g_flyout, 33, &corner, sizeof corner);   // DWMWA_WINDOW_CORNER_PREFERENCE
+    const COLORREF border = fc::Border;
+    DwmSetWindowAttribute(g_flyout, 34, &border, sizeof border);   // DWMWA_BORDER_COLOR
+    // Erzeugungsreihenfolge = Tab-Reihenfolge = Reihenfolge auf dem Schirm
+    auto make = [](int id, const wchar_t* text) {
+        CreateWindowExW(0, WC_BUTTONW, text, WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, g_flyout,
+                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_inst, nullptr);
+    };
+    make(IDF_GEAR, T(L"Einstellungen und mehr"));
+    make(IDF_MAIN, L"");
+    make(IDF_TRUST, T(L"Als vertraut speichern …"));
+    for (int i = 0; i < kFlyMaxTun; ++i) make(IDF_TUN0 + i, L"");
+    make(IDF_P15, L"15 min");
+    make(IDF_P60, L"1 h");
+    make(IDF_P480, L"8 h");
+    make(IDF_MANAGE, T(L"Regeln und Tunnel verwalten …"));
+    return true;
+}
+
 LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g_taskbarCreated && g_taskbarCreated) {   // Explorer neu gestartet
         UpdateTray(NIM_ADD);
@@ -1887,11 +2565,12 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case NIN_SELECT:
         case NIN_KEYSELECT:
-            if (IsWindowVisible(hwnd)) HideMain(); else ShowMain();
+            ToggleFlyout();   // Verwaltungsfenster: ueber das Flyout oder Menue › Oeffnen
             break;
         case WM_CONTEXTMENU:
+            HideFlyout();
             Refresh();
-            TrayMenu();
+            TrayMenu(g_main, nullptr);
             break;
         default:
             break;
@@ -1947,6 +2626,10 @@ bool RegisterClasses() {
     wc.lpfnWndProc = FormProc;
     wc.lpszClassName = kFormClass;
     wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);   // wie Standarddialoge: Beschriftungen ohne Kanten
+    if (!RegisterClassExW(&wc)) return false;
+    wc.lpfnWndProc = FlyoutProc;
+    wc.lpszClassName = kFlyoutClass;
+    wc.hbrBackground = nullptr;   // WM_PAINT zeichnet alles
     return RegisterClassExW(&wc) != 0;
 }
 
@@ -1973,6 +2656,7 @@ int RunMain(bool startHidden) {
     SetWindowPos(g_main, nullptr, 0, 0, S(900), S(560), SWP_NOMOVE | SWP_NOZORDER);
     Layout();
     ShowPage(0);
+    CreateFlyout();   // verborgen; ohne Flyout bleiben Menue und Fenster nutzbar
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     ZeroMemory(&g_nid, sizeof g_nid);
@@ -2000,7 +2684,9 @@ int RunMain(bool startHidden) {
                 if (g_mutex) CloseHandle(g_mutex);
                 return static_cast<int>(msg.wParam);
             }
-            if (!IsDialogMessageW(g_main, &msg)) {
+            // Tastaturbedienung (Tab, Esc, Enter) fuer das Fenster, zu dem die Nachricht gehoert
+            HWND dlg = (g_flyout && (msg.hwnd == g_flyout || IsChild(g_flyout, msg.hwnd))) ? g_flyout : g_main;
+            if (!IsDialogMessageW(dlg, &msg)) {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

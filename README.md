@@ -76,7 +76,8 @@ Updating WireGuard needs no action.
 
 **Tray**
 - Coloured dot: green with white core = tunnel up, grey = no tunnel (trusted network), orange = paused/manual/captive portal, red = service not reachable
-- Menu: pick a tunnel, disconnect, resume or pause automation, language, updates, about, open, start at sign-in, exit
+- Left click opens a small flyout above the taskbar: status card with exactly one main action (switch tunnel off, switch on anyway, resume, back to automatic), current network with *Save as trusted …*, tunnels (click to connect or disconnect), pause for 15 min / 1 h / 8 h and *Manage rules and tunnels …* for the full window. It closes when it loses focus or on Esc and is fully keyboard accessible.
+- Right-click menu: pick a tunnel, disconnect, resume or pause automation, language, updates, about, open, start at sign-in, exit
 - Starts at sign-in by default (can be turned off in the tray menu)
 
 Intentionally not included: AmneziaWG and proxy mode, which would need a separate WireGuard implementation. A network cannot be trusted by type or Wi-Fi name alone (see *Decision rules*).
