@@ -1420,7 +1420,7 @@ void ApplyPalette(bool dark) {
 // Schrift auf einer Zustandsfarbe: schwarz auf hellen (dunkles Design), weiss auf dunklen Flaechen.
 COLORREF CardFg(COLORREF card) {
     const int l = (GetRValue(card) * 299 + GetGValue(card) * 587 + GetBValue(card) * 114) / 1000;
-    return l > 140 ? RGB(0x00, 0x00, 0x00) : RGB(0xFF, 0xFF, 0xFF);
+    return l > 120 ? RGB(0x00, 0x00, 0x00) : RGB(0xFF, 0xFF, 0xFF);   // dunkles Blau #4C8DFF -> schwarz (~6.6:1)
 }
 
 struct FlyState {
@@ -2616,7 +2616,7 @@ void Layout() {
     Move(IDC_DEFLBL, x + w - S(16) - S(190) - S(8) - S(120), y0 + S(22), S(120), S(20));
     // Liste und Formular nebeneinander
     const int cy = g_rcDefCard.bottom + S(12), ch = g_rcBar.top - S(12) - cy;
-    const int lw = w * 2 / 5 > S(340) ? w * 2 / 5 : S(340);
+    const int lw = w * 2 / 5 > S(380) ? w * 2 / 5 : S(380);   // Platz fuer "Aus aktuellem Netz" / "From current network"
     g_rcListCard = { x, cy, x + lw, cy + ch };
     g_rcDetail = { x + lw + S(12), cy, x + w, cy + ch };
     const int lh = S(32);   // Kopfzeile der Liste
@@ -2626,8 +2626,9 @@ void Layout() {
     Move(IDC_RDOWN, x + lw - S(10) - S(34), rbY, S(34), bh);
     Move(IDC_RUP, x + lw - S(10) - 2 * S(34) - S(6), rbY, S(34), bh);
     const int freeW = lw - S(20) - 2 * S(34) - S(6) - S(12) - gap;
-    Move(IDC_RNEW, x + S(10), rbY, freeW / 2, bh);
-    Move(IDC_TRUST, x + S(10) + freeW / 2 + gap, rbY, freeW - freeW / 2, bh);
+    const int newW = freeW * 2 / 5;   // "+ Neue Regel" ist kuerzer
+    Move(IDC_RNEW, x + S(10), rbY, newW, bh);
+    Move(IDC_TRUST, x + S(10) + newW + gap, rbY, freeW - newW, bh);
     const int dx = g_rcDetail.left + S(18), dw = g_rcDetail.right - g_rcDetail.left - S(36);
     Move(IDC_RDEL, g_rcDetail.right - S(18) - S(96), cy + S(12), S(96), bh);
     const int labels[] = { IDC_L_NAME, IDC_L_TYPE, IDC_L_SSID, IDC_L_BSSID, IDC_L_MAC, IDC_L_DNS, IDC_L_TUNNEL };
