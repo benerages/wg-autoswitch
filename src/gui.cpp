@@ -23,6 +23,8 @@
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <shellscalingapi.h>
+#include <uxtheme.h>
+#include <vssym32.h>
 #include <stdlib.h>
 #include <math.h>
 
@@ -33,6 +35,7 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "dwmapi.lib")    // abgerundete Ecken des Flyouts (Windows 11)
 #pragma comment(lib, "shcore.lib")    // GetDpiForMonitor
+#pragma comment(lib, "uxtheme.lib")   // dunkles Design der Steuerelemente, Kontrollkaestchen zeichnen
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using namespace wgas;
@@ -1353,20 +1356,44 @@ enum : int {
     IDF_TUN0 = 420,   // IDF_TUN0 .. IDF_TUN0 + kFlyMaxTun - 1
 };
 
-// Farben wie die Android-App (ui/theme/Theme.kt, helles Design)
+// Farben wie die Android-App (ui/theme/Theme.kt). Hell oder dunkel nach der Windows-Einstellung
+// "App-Modus" (Einstellungen › Personalisierung › Farben); ApplyPalette setzt die Werte.
 namespace fc {
-constexpr COLORREF Bg       = RGB(0xF3, 0xF4, 0xF6);
-constexpr COLORREF Surface  = RGB(0xFF, 0xFF, 0xFF);
-constexpr COLORREF Border   = RGB(0xD9, 0xDD, 0xE3);
-constexpr COLORREF Divider  = RGB(0xE5, 0xE7, 0xEB);
-constexpr COLORREF Text     = RGB(0x11, 0x18, 0x27);
-constexpr COLORREF Text2    = RGB(0x4B, 0x55, 0x63);   // >= 4.5:1 auf Weiss
-constexpr COLORREF Blue     = RGB(0x1D, 0x4E, 0xD8);   // an / geschuetzt
-constexpr COLORREF BlueSoft = RGB(0xDB, 0xEA, 0xFE);
-constexpr COLORREF Gray     = RGB(0x4B, 0x55, 0x63);   // aus
-constexpr COLORREF GrayDot  = RGB(0x9C, 0xA3, 0xAF);
-constexpr COLORREF Orange   = RGB(0xC2, 0x41, 0x0C);   // Hinweis / Fehler
-constexpr COLORREF Pressed  = RGB(0xE5, 0xE7, 0xEB);
+COLORREF Bg, Surface, Border, Divider, Text, Text2, Blue, BlueSoft, Gray, GrayDot, Orange, Pressed;
+}
+bool g_darkUi;
+
+// Windows-Einstellung fuer Apps: dunkel?
+bool AppsDark() {
+    DWORD v = 1, cb = sizeof v;
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
+    return v == 0;
+}
+
+void ApplyPalette(bool dark) {
+    g_darkUi = dark;
+    if (!dark) {
+        fc::Bg = RGB(0xF3, 0xF4, 0xF6);       fc::Surface = RGB(0xFF, 0xFF, 0xFF);
+        fc::Border = RGB(0xD9, 0xDD, 0xE3);   fc::Divider = RGB(0xE5, 0xE7, 0xEB);
+        fc::Text = RGB(0x11, 0x18, 0x27);     fc::Text2 = RGB(0x4B, 0x55, 0x63);    // >= 4.5:1 auf Weiss
+        fc::Blue = RGB(0x1D, 0x4E, 0xD8);     fc::BlueSoft = RGB(0xDB, 0xEA, 0xFE); // an / geschuetzt
+        fc::Gray = RGB(0x4B, 0x55, 0x63);     fc::GrayDot = RGB(0x9C, 0xA3, 0xAF);  // aus
+        fc::Orange = RGB(0xC2, 0x41, 0x0C);   fc::Pressed = RGB(0xE5, 0xE7, 0xEB);  // Hinweis / Fehler
+    } else {   // dunkles Design der App; Hintergrund Windows-Grau statt OLED-Schwarz
+        fc::Bg = RGB(0x11, 0x13, 0x17);       fc::Surface = RGB(0x1C, 0x1F, 0x24);
+        fc::Border = RGB(0x36, 0x3A, 0x42);   fc::Divider = RGB(0x2A, 0x2E, 0x35);
+        fc::Text = RGB(0xF2, 0xF4, 0xF7);     fc::Text2 = RGB(0xA3, 0xAA, 0xB5);    // ~7.5:1 auf Surface
+        fc::Blue = RGB(0x4C, 0x8D, 0xFF);     fc::BlueSoft = RGB(0x10, 0x20, 0x3F);
+        fc::Gray = RGB(0x2A, 0x2E, 0x35);     fc::GrayDot = RGB(0x8A, 0x91, 0x9C);
+        fc::Orange = RGB(0xFF, 0xB0, 0x20);   fc::Pressed = RGB(0x2A, 0x2E, 0x35);
+    }
+}
+
+// Schrift auf einer Zustandsfarbe: schwarz auf hellen (dunkles Design), weiss auf dunklen Flaechen.
+COLORREF CardFg(COLORREF card) {
+    const int l = (GetRValue(card) * 299 + GetGValue(card) * 587 + GetBValue(card) * 114) / 1000;
+    return l > 140 ? RGB(0x00, 0x00, 0x00) : RGB(0xFF, 0xFF, 0xFF);
 }
 
 struct FlyState {
@@ -1802,7 +1829,8 @@ void DrawFlyButton(const DRAWITEMSTRUCT* d) {
     RECT tr = r;
 
     if (id == IDF_MAIN) {
-        FillRound(dc, r, (r.bottom - r.top) / 2, pressed ? fc::Pressed : fc::Surface, pressed ? fc::Pressed : fc::Surface);
+        const COLORREF pill = pressed ? fc::Pressed : CardFg(g_fs.card);   // hell: weiss, dunkel: schwarz wie die App
+        FillRound(dc, r, (r.bottom - r.top) / 2, pill, pill);
         DrawTextIn(dc, g_ffBold, g_fs.card, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     } else if (id == IDF_P15 || id == IDF_P60 || id == IDF_P480) {
         FillRound(dc, r, (r.bottom - r.top) / 2, pressed ? fc::Pressed : fc::Surface, fc::Border);
@@ -1857,20 +1885,21 @@ void PaintFlyout(HDC dc, const RECT& client) {
     FillRound(dc, g_rcCard, FS(14), g_fs.card, g_fs.card);
     const int cp = FS(16);
     int y = g_rcCard.top + cp;
-    DrawShield(dc, g_rcCard.left + cp, y + FS(3), FS(24), RGB(0xFF, 0xFF, 0xFF));
+    const COLORREF fg = CardFg(g_fs.card);
+    DrawShield(dc, g_rcCard.left + cp, y + FS(3), FS(24), fg);
     RECT r = { g_rcCard.left + cp + FS(34), y, g_rcCard.right - cp, y + FS(30) };
-    DrawTextIn(dc, g_ffHead, RGB(0xFF, 0xFF, 0xFF), r, g_fs.head, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextIn(dc, g_ffHead, fg, r, g_fs.head, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     y += FS(30) + FS(6);
     if (g_fs.reason[0]) {
         const int h = TextHeight(g_ffNormal, g_rcCard.right - g_rcCard.left - 2 * cp, g_fs.reason);
         r = { g_rcCard.left + cp, y, g_rcCard.right - cp, y + h };
-        DrawTextIn(dc, g_ffNormal, RGB(0xFF, 0xFF, 0xFF), r, g_fs.reason, DT_LEFT | DT_WORDBREAK);
+        DrawTextIn(dc, g_ffNormal, fg, r, g_fs.reason, DT_LEFT | DT_WORDBREAK);
         y += h;
     }
     if (g_fs.stats[0]) {
         y += FS(8);
         r = { g_rcCard.left + cp, y, g_rcCard.right - cp, y + FS(18) };
-        DrawTextIn(dc, g_ffSmall, RGB(0xFF, 0xFF, 0xFF), r, g_fs.stats, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextIn(dc, g_ffSmall, fg, r, g_fs.stats, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
     // Aktuelles Netz
@@ -2628,11 +2657,12 @@ void PaintMain(HDC dc, const RECT& client) {
     FlyState fs;
     BuildFlyState(fs);
     FillRound(dc, g_rcTile, S(10), fs.card, fs.card);
-    DrawShield(dc, g_rcTile.left + S(12), g_rcTile.top + S(20), S(24), RGB(0xFF, 0xFF, 0xFF));
+    const COLORREF fg = CardFg(fs.card);
+    DrawShield(dc, g_rcTile.left + S(12), g_rcTile.top + S(20), S(24), fg);
     RECT r = { g_rcTile.left + S(46), g_rcTile.top + S(10), g_rcTile.right - S(10), g_rcTile.top + S(34) };
-    DrawTextIn(dc, g_fontBold, RGB(0xFF, 0xFF, 0xFF), r, fs.head, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextIn(dc, g_fontBold, fg, r, fs.head, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     r = { g_rcTile.left + S(46), g_rcTile.top + S(34), g_rcTile.right - S(10), g_rcTile.bottom - S(8) };
-    DrawTextIn(dc, g_fontSmall, RGB(0xFF, 0xFF, 0xFF), r, fs.reason, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextIn(dc, g_fontSmall, fg, r, fs.reason, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // Ueberschrift
     const wchar_t* heads[] = { T(L"Tunnel"), T(L"Regeln"), T(L"Verhalten"), T(L"Protokoll") };
@@ -2790,6 +2820,94 @@ void CreateMainControls() {
     Ctl(g_main, WC_BUTTONW, T(L"Übernehmen (Admin)"), BS_PUSHBUTTON | WS_TABSTOP, IDC_APPLY);
     SetupColumns();
     g_built = true;
+}
+
+// ---- Hell / dunkel
+
+// Steuerelemente auf das Design umstellen. Die Designnamen "DarkMode_Explorer" (Schaltflaechen,
+// Listen, Bildlaufleisten), "DarkMode_CFD" (Eingabefelder, Auswahllisten) und "DarkMode_ItemsView"
+// (Spaltenkoepfe) nutzt auch Windows selbst (Explorer, Dateidialog); fehlen sie, bleibt das helle
+// Standarddesign - kein Absturz, nur hellere Steuerelemente.
+BOOL CALLBACK ThemeChildProc(HWND h, LPARAM) {
+    wchar_t cls[32];
+    GetClassNameW(h, cls, _countof(cls));
+    const bool dark = g_darkUi;
+    if (StrIEq(cls, L"Button") || StrIEq(cls, L"ListBox")) {
+        SetWindowTheme(h, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+    } else if (StrIEq(cls, L"Edit") || StrIEq(cls, L"ComboBox")) {
+        SetWindowTheme(h, dark ? L"DarkMode_CFD" : nullptr, nullptr);
+    } else if (StrIEq(cls, WC_LISTVIEWW)) {
+        SetWindowTheme(h, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+        HWND header = reinterpret_cast<HWND>(SendMessageW(h, LVM_GETHEADER, 0, 0));
+        if (header) SetWindowTheme(header, dark ? L"DarkMode_ItemsView" : nullptr, nullptr);
+        SendMessageW(h, LVM_SETBKCOLOR, 0, static_cast<LPARAM>(fc::Surface));
+        SendMessageW(h, LVM_SETTEXTBKCOLOR, 0, static_cast<LPARAM>(fc::Surface));
+        SendMessageW(h, LVM_SETTEXTCOLOR, 0, static_cast<LPARAM>(fc::Text));
+    }
+    return TRUE;
+}
+
+// Farben, Pinsel, Titelleiste und Steuerelemente nach g_darkUi setzen und alles neu zeichnen.
+void ApplyTheme() {
+    if (g_brBg) DeleteObject(g_brBg);
+    if (g_brSurface) DeleteObject(g_brSurface);
+    g_brBg = CreateSolidBrush(fc::Bg);
+    g_brSurface = CreateSolidBrush(fc::Surface);
+    const BOOL dark = g_darkUi ? TRUE : FALSE;
+    DwmSetWindowAttribute(g_main, 20, &dark, sizeof dark);   // DWMWA_USE_IMMERSIVE_DARK_MODE: Titelleiste
+    EnumChildWindows(g_main, ThemeChildProc, 0);
+    RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    if (g_flyout) {
+        const COLORREF border = fc::Border;
+        DwmSetWindowAttribute(g_flyout, 34, &border, sizeof border);   // DWMWA_BORDER_COLOR
+        RedrawWindow(g_flyout, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+}
+
+// Kontrollkaestchen selbst beschriften: Das Windows-Design zeichnet ihren Text immer schwarz.
+// Kaestchen ueber das Design des Steuerelements (dunkel bzw. hell), Text in der Palettenfarbe.
+// Das Steuerelement bleibt ein normales Kontrollkaestchen (Tastatur, Bildschirmleser).
+LRESULT DrawCheckbox(const NMCUSTOMDRAW* cd) {
+    if (cd->dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
+    HWND h = cd->hdr.hwndFrom;
+    HDC dc = cd->hdc;
+    const RECT rc = cd->rc;
+    const int id = GetDlgCtrlID(h);
+    FillRect(dc, &rc, OnCard(id) ? g_brSurface : g_brBg);
+    const bool checked = SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool disabled = (cd->uItemState & CDIS_DISABLED) != 0;
+    int state = checked ? CBS_CHECKEDNORMAL : CBS_UNCHECKEDNORMAL;
+    if (disabled) state += 3;
+    else if (cd->uItemState & CDIS_SELECTED) state += 2;
+    else if (cd->uItemState & CDIS_HOT) state += 1;
+    HTHEME th = OpenThemeData(h, L"Button");
+    SIZE box = { S(16), S(16) };
+    if (th) GetThemePartSize(th, dc, BP_CHECKBOX, state, nullptr, TS_DRAW, &box);
+    RECT br = { rc.left, (rc.top + rc.bottom - box.cy) / 2, rc.left + box.cx, (rc.top + rc.bottom - box.cy) / 2 + box.cy };
+    if (th) {
+        DrawThemeBackground(th, dc, BP_CHECKBOX, state, &br, nullptr);
+        CloseThemeData(th);
+    } else {
+        DrawFrameControl(dc, &br, DFC_BUTTON, DFCS_BUTTONCHECK | (checked ? DFCS_CHECKED : 0) | (disabled ? DFCS_INACTIVE : 0));
+    }
+    wchar_t text[128];
+    GetWindowTextW(h, text, _countof(text));
+    HGDIOBJ of = SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(h, WM_GETFONT, 0, 0)));
+    RECT tr = { br.right + S(8), rc.top, rc.right, rc.bottom };
+    RECT calc = tr;
+    DrawTextW(dc, text, -1, &calc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, disabled ? fc::Text2 : fc::Text);
+    DrawTextW(dc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, of);
+    const LRESULT ui = SendMessageW(h, WM_QUERYUISTATE, 0, 0);
+    if ((cd->uItemState & CDIS_FOCUS) && !(ui & UISF_HIDEFOCUS)) {
+        const int th2 = calc.bottom - calc.top;
+        RECT fr = { tr.left - S(2), (rc.top + rc.bottom - th2) / 2 - S(1), tr.left + (calc.right - calc.left) + S(2),
+                    (rc.top + rc.bottom + th2) / 2 + S(1) };
+        DrawFocusRect(dc, &fr);
+    }
+    return CDRF_SKIPDEFAULT;
 }
 
 // =====================================================================================
@@ -3081,8 +3199,11 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // Minimiert ist der Client-Bereich 0x0 - dann nicht neu anordnen (ergaebe negative Groessen).
         if (g_built && wp != SIZE_MINIMIZED) Layout();
         return 0;
-    case WM_SETTINGCHANGE:   // Taskleiste hell/dunkel umgestellt: Symbolfarben anpassen
-        if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) UpdateTray(NIM_MODIFY);
+    case WM_SETTINGCHANGE:   // hell/dunkel umgestellt: Symbolfarben (Taskleiste) und Fenster (Apps) anpassen
+        if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
+            UpdateTray(NIM_MODIFY);
+            if (AppsDark() != g_darkUi) { ApplyPalette(!g_darkUi); ApplyTheme(); }
+        }
         break;
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mm = reinterpret_cast<MINMAXINFO*>(lp);
@@ -3139,7 +3260,12 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return reinterpret_cast<LRESULT>(OnCard(id) ? g_brSurface : g_brBg);
     }
     case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLOREDIT: {   // Listen der Auswahlfelder und Eingabefelder in den Palettenfarben
+        HDC dc = reinterpret_cast<HDC>(wp);
+        SetTextColor(dc, fc::Text);
+        SetBkColor(dc, fc::Surface);
         return reinterpret_cast<LRESULT>(g_brSurface);
+    }
     case WM_MEASUREITEM: {
         MEASUREITEMSTRUCT* mi = reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
         if (mi->CtlID == IDC_RULES) mi->itemHeight = static_cast<UINT>(S(52));
@@ -3150,6 +3276,8 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     case WM_NOTIFY: {
         const NMHDR* nm = reinterpret_cast<const NMHDR*>(lp);
+        if (nm->code == NM_CUSTOMDRAW && (nm->idFrom == IDC_NONET || nm->idFrom == IDC_CAPTIVE))
+            return DrawCheckbox(reinterpret_cast<const NMCUSTOMDRAW*>(lp));
         if (nm->code == LVN_ITEMCHANGED) {
             if (nm->idFrom == IDC_LOG) ShowLogDetail();
             else UpdateButtons();
@@ -3264,12 +3392,14 @@ int RunMain(bool startHidden) {
                              100, 100, nullptr, nullptr, g_inst, nullptr);
     if (!g_main) return 1;
     g_dpi = static_cast<int>(GetDpiForWindow(g_main));
+    ApplyPalette(AppsDark());
     CreateFonts();
     CreateMainControls();
     SetWindowPos(g_main, nullptr, 0, 0, S(1040), S(660), SWP_NOMOVE | SWP_NOZORDER);
     Layout();
     ShowPage(0);
     CreateFlyout();   // verborgen; ohne Flyout bleiben Menue und Fenster nutzbar
+    ApplyTheme();
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     ZeroMemory(&g_nid, sizeof g_nid);
