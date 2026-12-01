@@ -2685,7 +2685,7 @@ void LoadRuleFields(bool force) {
 void PositionTunActions() {
     HWND lb = Item(IDC_TUNLIST);
     const int sel = TunSel();
-    RECT ir;
+    RECT ir{};   // initialisiert: sonst C4701 (bei /WX ein Fehler) im ARM64-Release-Build mit /GL
     const bool show = g_page == 0 && sel >= 0 && sel < g_m.nTun &&
                       SendMessageW(lb, LB_GETITEMRECT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(&ir)) != LB_ERR;
     RECT lr;
