@@ -68,7 +68,7 @@ enum : UINT {
     ID_TRAY_OPEN = 1000, ID_TRAY_DISCONNECT, ID_TRAY_AUTO, ID_TRAY_PAUSE15, ID_TRAY_PAUSE60, ID_TRAY_PAUSE480,
     ID_TRAY_RESUME, ID_TRAY_AUTOSTART, ID_TRAY_EXIT, ID_TRAY_LANG_AUTO, ID_TRAY_LANG_DE, ID_TRAY_LANG_EN,
     ID_TRAY_UPDATE_CHECK, ID_TRAY_UPDATE_AUTO, ID_TRAY_UPDATE_INSTALL, ID_TRAY_ABOUT,
-    ID_TRAY_WG_DOWNLOAD,
+    ID_TRAY_WG_DOWNLOAD, ID_TRAY_THEME_AUTO, ID_TRAY_THEME_LIGHT, ID_TRAY_THEME_DARK,
     ID_TRAY_TUNNEL0 = 1100,
 };
 
@@ -701,6 +701,13 @@ void TrayMenu(HWND owner, const POINT* at) {
     AppendMenuW(lang, MF_STRING | (ov && StrIEq(ov, L"de") ? MF_CHECKED : 0), ID_TRAY_LANG_DE, L"Deutsch");
     AppendMenuW(lang, MF_STRING | (ov && StrIEq(ov, L"en") ? MF_CHECKED : 0), ID_TRAY_LANG_EN, L"English");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(lang), CurrentLanguage() == Lang::De ? L"Sprache / Language" : L"Language / Sprache");
+    // Design: wie Windows oder fest hell/dunkel (HKCU\Software\WgAutoSwitch\Theme: 0 auto, 1 hell, 2 dunkel)
+    HMENU theme = CreatePopupMenu();
+    const DWORD tm = GetUserDword(L"Theme", 0);
+    AppendMenuW(theme, MF_STRING | (tm != 1 && tm != 2 ? MF_CHECKED : 0), ID_TRAY_THEME_AUTO, T(L"Automatisch (Windows)"));
+    AppendMenuW(theme, MF_STRING | (tm == 1 ? MF_CHECKED : 0), ID_TRAY_THEME_LIGHT, T(L"Hell"));
+    AppendMenuW(theme, MF_STRING | (tm == 2 ? MF_CHECKED : 0), ID_TRAY_THEME_DARK, T(L"Dunkel"));
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(theme), T(L"Design"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     if (g_upd.available) {
         wchar_t item[96];
@@ -1301,6 +1308,17 @@ void ChangeLanguage(const wchar_t* code) {
         RestartGui(nullptr);
 }
 
+bool WantDark();
+void ApplyPalette(bool dark);
+void ApplyTheme();
+
+// Designwahl speichern und sofort anwenden.
+void SetThemeChoice(DWORD choice) {
+    SetUserDword(L"Theme", choice);
+    ApplyPalette(WantDark());
+    ApplyTheme();
+}
+
 void OnTrayCommand(UINT id) {
     wchar_t req[64];
     if (id >= ID_TRAY_TUNNEL0 && id < ID_TRAY_TUNNEL0 + kMaxKnown) {
@@ -1329,6 +1347,9 @@ void OnTrayCommand(UINT id) {
     case ID_TRAY_UPDATE_INSTALL: ShowUpdateDialog(); break;
     case ID_TRAY_ABOUT:          ShowAbout(); break;
     case ID_TRAY_WG_DOWNLOAD:    OpenWireGuardDownload(); break;
+    case ID_TRAY_THEME_AUTO:     SetThemeChoice(0); break;
+    case ID_TRAY_THEME_LIGHT:    SetThemeChoice(1); break;
+    case ID_TRAY_THEME_DARK:     SetThemeChoice(2); break;
     default: break;
     }
 }
@@ -1369,6 +1390,12 @@ bool AppsDark() {
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                  L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
     return v == 0;
+}
+
+// Gewaehltes Design: fest hell/dunkel (Tray-Menue › Design) oder wie Windows.
+bool WantDark() {
+    const DWORD choice = GetUserDword(L"Theme", 0);
+    return choice == 2 || (choice != 1 && AppsDark());
 }
 
 void ApplyPalette(bool dark) {
@@ -3202,7 +3229,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETTINGCHANGE:   // hell/dunkel umgestellt: Symbolfarben (Taskleiste) und Fenster (Apps) anpassen
         if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
             UpdateTray(NIM_MODIFY);
-            if (AppsDark() != g_darkUi) { ApplyPalette(!g_darkUi); ApplyTheme(); }
+            if (WantDark() != g_darkUi) { ApplyPalette(!g_darkUi); ApplyTheme(); }
         }
         break;
     case WM_GETMINMAXINFO: {
@@ -3392,7 +3419,7 @@ int RunMain(bool startHidden) {
                              100, 100, nullptr, nullptr, g_inst, nullptr);
     if (!g_main) return 1;
     g_dpi = static_cast<int>(GetDpiForWindow(g_main));
-    ApplyPalette(AppsDark());
+    ApplyPalette(WantDark());
     CreateFonts();
     CreateMainControls();
     SetWindowPos(g_main, nullptr, 0, 0, S(1040), S(660), SWP_NOMOVE | SWP_NOZORDER);

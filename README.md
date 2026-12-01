@@ -64,7 +64,7 @@ Updating WireGuard needs no action.
 **Auto-tunneling**
 - Page *Behaviour* shows the detected properties of the current network: type, SSID, BSSID, gateway MAC, DNS suffix, matching rule and connectivity
 - Window laid out like Windows 11 Settings: status tile and navigation on the left, pages *Tunnels*, *Rules*, *Behaviour* and *Log*
-- Light or dark design following Windows (*Settings › Personalisation › Colours › app mode*), switched live; colours from the Android app
+- Light or dark design: follows Windows (*Settings › Personalisation › Colours › app mode*) or fixed via tray menu › *Appearance*; switched live; colours from the Android app
 - Page *Log* lists the service's latest 100 state changes (tunnel on/off and why, captive portal, errors) from the Windows event log, with the full text of the selected entry; read only while the page is open and only when there are new entries
 - Rules are edited directly in the window (list + form, no dialog); every input is checked immediately. *From current network* (or *Save as trusted …* in the flyout) creates a rule with one click. Changes take effect with *Apply (admin)*; *Discard* reverts them.
 - Ordered rule list (first match wins) and a default tunnel for unknown networks
@@ -80,7 +80,7 @@ Updating WireGuard needs no action.
 **Tray**
 - Shield icon in the colours of the Android app: blue with check mark = tunnel up, grey = no tunnel (trusted network), orange = paused/manual/captive portal, red with cross = service not reachable (lighter shades on a dark taskbar)
 - Left click opens a small flyout above the taskbar: status card with exactly one main action (switch tunnel off, switch on anyway, resume, back to automatic), current network with *Save as trusted …*, tunnels (click to connect or disconnect), pause for 15 min / 1 h / 8 h and *Manage rules and tunnels …* for the full window. It closes when it loses focus or on Esc and is fully keyboard accessible.
-- Right-click menu: pick a tunnel, disconnect, resume or pause automation, language, updates, about, open, start at sign-in, exit
+- Right-click menu: pick a tunnel, disconnect, resume or pause automation, language, appearance (automatic/light/dark), updates, about, open, start at sign-in, exit
 - Starts at sign-in by default (can be turned off in the tray menu)
 
 Intentionally not included: AmneziaWG and proxy mode, which would need a separate WireGuard implementation. A network cannot be trusted by type or Wi-Fi name alone (see *Decision rules*).

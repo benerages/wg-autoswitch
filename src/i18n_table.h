@@ -1044,6 +1044,16 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Zeit",
       nullptr,
       L"Time" },
+    // Designwahl
+    { L"Design",
+      nullptr,
+      L"Appearance" },
+    { L"Hell",
+      nullptr,
+      L"Light" },
+    { L"Dunkel",
+      nullptr,
+      L"Dark" },
 };
 
 } // namespace wgas
