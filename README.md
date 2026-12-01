@@ -24,7 +24,7 @@ Names of networks and tunnels, the DNS suffix and the gateway MAC are blurred.
 |---|---|
 | <img src="docs/images/flyout-light.png" width="300" alt="Tray flyout, light: protected, current Wi-Fi with matching rule, three tunnels, pause buttons"> | <img src="docs/images/flyout-dark.png" width="300" alt="Tray flyout, dark: same content in the dark design"> |
 
-**Rules** – checked from top to bottom, the first match wins. Edit a rule directly in the form; every input is checked immediately, and *Apply (admin)* hands the configuration to the service after one UAC prompt. *All other networks* sets the default tunnel for unknown networks.
+**Rules** – checked from top to bottom, the first match wins. Edit a rule directly in the form; every input is checked immediately, and *Apply* hands the configuration to the service after one UAC prompt; the bar with *Discard* / *Apply* only appears when there are changes. *All other networks* sets the default tunnel for unknown networks.
 
 <img src="docs/images/window-rules-light.png" alt="Rules page, light: default tunnel for all other networks, rule list with the rule that matches now, form with network type, gateway MAC and DNS suffix">
 
@@ -45,8 +45,8 @@ Names of networks and tunnels, the DNS suffix and the gateway MAC are blurred.
 
    Optionally compare the file with `SHA256SUMS.txt` (`Get-FileHash <file>.zip` in PowerShell).
 3. Unzip it, start `wgas-gui.exe` and click **Install service …** (UAC prompt). This copies both programs to `%ProgramFiles%\WgAutoSwitch\` and sets up the service, which then starts with Windows before sign-in. Exit the tray app once and start it again from `%ProgramFiles%\WgAutoSwitch\wgas-gui.exe`; the sign-in entry already points there. The unzipped folder can be deleted afterwards.
-4. In the window (tray flyout › *Manage rules and tunnels …*), page **Tunnels**: choose **Import …** (a `.conf` file, e.g. from the OPNsense *Peer generator*) or **From clipboard …**.
-5. At home: tray flyout › **Save as trusted …** (or page **Rules** › **From current network**), then **Apply (admin)**.
+4. In the window (tray flyout › *Manage rules and tunnels*), page **Tunnels**: choose **Import** (a `.conf` file, e.g. from the OPNsense *Peer generator*) or **From clipboard**.
+5. At home: tray flyout › **Save as trusted** (or page **Rules** › **From current network**), then **Apply**.
 
 Until releases are code-signed, Windows SmartScreen may warn on first start (*More info › Run anyway*); see [Code signing](#code-signing). Each ZIP also contains `INSTALLATION.txt` with these steps in English and German.
 
@@ -88,7 +88,8 @@ Updating WireGuard needs no action.
 - Window laid out like Windows 11 Settings: status tile and navigation on the left, pages *Tunnels*, *Rules*, *Behaviour* and *Log*
 - Light or dark design: follows Windows (*Settings › Personalisation › Colours › app mode*) or fixed via tray menu › *Appearance*; switched live; colours from the Android app
 - Page *Log* lists the service's latest 100 state changes (tunnel on/off and why, captive portal, errors) from the Windows event log, with the full text of the selected entry; read only while the page is open and only when there are new entries
-- Rules are edited directly in the window (list + form, no dialog); every input is checked immediately. *From current network* (or *Save as trusted …* in the flyout) creates a rule with one click. Changes take effect with *Apply (admin)*; *Discard* reverts them.
+- Rules are edited directly in the window (list + form, no dialog); every input is checked immediately. *From current network* (or *Save as trusted* in the flyout) creates a rule with one click; empty fields mean “any”. Changes take effect with *Apply*; *Discard* reverts them.
+- Page *Tunnels*: one row per tunnel with what it is used for and its traffic; click a row for *Connect*/*Disconnect*, *Edit* and *Remove*. A notice bar appears only when something needs attention (service missing, automation paused or switched by hand).
 - Ordered rule list (first match wins) and a default tunnel for unknown networks
 - Options: keep tunnel on without network, wait for captive portal login, wait time after a network change (debounce, default 2.5 s, so roaming or docking does not toggle the tunnel)
 - Manual switching holds until the next real network change. Roaming between access points of the same Wi-Fi does not count as a change.
@@ -101,7 +102,7 @@ Updating WireGuard needs no action.
 
 **Tray**
 - Shield icon in the colours of the Android app: blue with check mark = tunnel up, grey = no tunnel (trusted network), orange = paused/manual/captive portal, red with cross = service not reachable (lighter shades on a dark taskbar)
-- Left click opens a small flyout above the taskbar: status card with exactly one main action (switch tunnel off, switch on anyway, resume, back to automatic), current network with *Save as trusted …*, tunnels (click to connect or disconnect), pause for 15 min / 1 h / 8 h and *Manage rules and tunnels …* for the full window. It closes when it loses focus or on Esc and is fully keyboard accessible.
+- Left click opens a small flyout above the taskbar: status card that says in one sentence why the tunnel is on or off, with exactly one main action (*Switch tunnel off* is only an outline, so the most prominent button never drops protection), current network with *View rule* or *Save as trusted*, tunnels (click to connect or disconnect), pause for 15 min / 1 h / 8 h and *Manage rules and tunnels* for the full window. It closes when it loses focus or on Esc and is fully keyboard accessible.
 - Right-click menu: pick a tunnel, disconnect, resume or pause automation, language, appearance (automatic/light/dark), updates, about, open, start at sign-in, exit
 - Starts at sign-in by default (can be turned off in the tray menu)
 
