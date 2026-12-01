@@ -14,6 +14,28 @@ Typical use: at home (trusted network) no tunnel; anywhere else (hotel, train, p
 
 The user interface, command line and event log messages are available in **English and German**. The language follows Windows (German Windows → German, everything else → English) and can be changed in the tray menu under *Language*. The service writes its event log in the system language.
 
+## Screenshots
+
+Names of networks and tunnels, the DNS suffix and the gateway MAC are blurred.
+
+**Tray flyout** – left-click the tray icon. One status card with exactly one main action, the current network, your tunnels (click to connect or disconnect), pause, and the way into the full window. Light and dark follow Windows or can be fixed in the tray menu under *Appearance*.
+
+| Light | Dark |
+|---|---|
+| <img src="docs/images/flyout-light.png" width="300" alt="Tray flyout, light: protected, current Wi-Fi with matching rule, three tunnels, pause buttons"> | <img src="docs/images/flyout-dark.png" width="300" alt="Tray flyout, dark: same content in the dark design"> |
+
+**Rules** – checked from top to bottom, the first match wins. Edit a rule directly in the form; every input is checked immediately, and *Apply (admin)* hands the configuration to the service after one UAC prompt. *All other networks* sets the default tunnel for unknown networks.
+
+<img src="docs/images/window-rules-light.png" alt="Rules page, light: default tunnel for all other networks, rule list with the rule that matches now, form with network type, gateway MAC and DNS suffix">
+
+<img src="docs/images/window-rules-dark.png" alt="Rules page, dark">
+
+**Tunnels** – all tunnels with status, traffic and what they are used for (default tunnel, rules). Import a `.conf` file or paste from the clipboard; keys stay in the protected service folder.
+
+<img src="docs/images/window-tunnels-light.png" alt="Tunnels page, light: one tunnel connected, two disconnected, buttons to connect, disconnect, import and edit">
+
+<img src="docs/images/window-tunnels-dark.png" alt="Tunnels page, dark">
+
 ## Download and install
 
 1. Install [WireGuard for Windows](https://www.wireguard.com/install/) (the ARM64 MSI on ARM devices). Do **not** add tunnels in the WireGuard app itself.
