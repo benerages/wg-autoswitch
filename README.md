@@ -63,7 +63,8 @@ Updating WireGuard needs no action.
 
 **Auto-tunneling**
 - Page *Behaviour* shows the detected properties of the current network: type, SSID, BSSID, gateway MAC, DNS suffix, matching rule and connectivity
-- Window laid out like Windows 11 Settings: status tile and navigation on the left, pages *Tunnels*, *Rules* and *Behaviour*
+- Window laid out like Windows 11 Settings: status tile and navigation on the left, pages *Tunnels*, *Rules*, *Behaviour* and *Log*
+- Page *Log* lists the service's latest 100 state changes (tunnel on/off and why, captive portal, errors) from the Windows event log, with the full text of the selected entry; read only while the page is open and only when there are new entries
 - Rules are edited directly in the window (list + form, no dialog); every input is checked immediately. *From current network* (or *Save as trusted …* in the flyout) creates a rule with one click. Changes take effect with *Apply (admin)*; *Discard* reverts them.
 - Ordered rule list (first match wins) and a default tunnel for unknown networks
 - Options: keep tunnel on without network, wait for captive portal login, wait time after a network change (debounce, default 2.5 s, so roaming or docking does not toggle the tunnel)
