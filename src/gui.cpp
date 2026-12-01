@@ -2012,7 +2012,7 @@ bool CreateFlyout() {
 constexpr int kNavW = 240;   // Breite der Navigation in DIP
 
 enum : int {
-    IDC_NAV_TUN = 500, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_DISCARD,
+    IDC_NAV_TUN = 500, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG, IDC_DISCARD, IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN,
     IDC_L_NAME = 360, IDC_L_TYPE, IDC_L_SSID, IDC_L_BSSID, IDC_L_MAC, IDC_L_DNS, IDC_L_TUNNEL,
 };
 
@@ -2023,7 +2023,19 @@ wchar_t g_ruleErr[320];       // Pruefergebnis der gewaehlten Regel; leer = guel
 HFONT   g_fontBold, g_fontHead, g_fontSmall;
 HBRUSH  g_brBg, g_brSurface;
 // Flaechen in Client-Koordinaten (Layout setzt sie, WM_PAINT zeichnet sie)
-RECT    g_rcTile, g_rcHead, g_rcDefCard, g_rcListCard, g_rcDetail, g_rcOptCard, g_rcNetCard, g_rcBar;
+RECT    g_rcTile, g_rcHead, g_rcDefCard, g_rcListCard, g_rcDetail, g_rcOptCard, g_rcNetCard, g_rcBar, g_rcLogCard;
+
+// ---- Protokoll: Eintraege des Dienstes aus dem Windows-Ereignisprotokoll (Anwendung, Quelle WgAutoSwitch).
+// Gelesen wird nur, solange die Seite offen ist, und nur, wenn das Protokoll neue Eintraege hat.
+constexpr int kLogMax = 100;
+struct LogEntry {
+    FILETIME time;
+    WORD     type;          // EVENTLOG_INFORMATION_TYPE, _WARNING_TYPE, _ERROR_TYPE
+    wchar_t  text[800];
+};
+LogEntry* g_log;            // erst beim ersten Oeffnen der Seite angelegt
+int       g_logN;
+DWORD     g_logStamp = 0xFFFFFFFF;   // neueste Satznummer beim letzten Lesen
 
 void CreateMainFonts() {
     HFONT* all[] = { &g_fontBold, &g_fontHead, &g_fontSmall };
@@ -2193,6 +2205,112 @@ void MakeUniqueName(Rule& r, const Config& c) {
     }
 }
 
+// Neueste Satznummer des Anwendungsprotokolls (aendert sich bei jedem neuen Eintrag) - billig.
+DWORD LogNewestRecord() {
+    HANDLE h = OpenEventLogW(nullptr, L"Application");
+    if (!h) return 0;
+    DWORD oldest = 0, count = 0;
+    GetOldestEventLogRecord(h, &oldest);
+    GetNumberOfEventLogRecords(h, &count);
+    CloseEventLog(h);
+    return oldest + count;
+}
+
+// Liest die neuesten kLogMax Eintraege der Quelle WgAutoSwitch (rueckwaerts, hoechstens 20000 Saetze).
+void ReadServiceLog() {
+    if (!g_log) g_log = static_cast<LogEntry*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(LogEntry) * kLogMax));
+    if (!g_log) return;
+    g_logN = 0;
+    HANDLE h = OpenEventLogW(nullptr, L"Application");
+    if (!h) return;
+    DWORD cap = 64 * 1024;
+    BYTE* buf = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(), 0, cap));
+    int scanned = 0;
+    while (buf && g_logN < kLogMax && scanned < 20000) {
+        DWORD read = 0, needed = 0;
+        if (!ReadEventLogW(h, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_BACKWARDS_READ, 0, buf, cap, &read, &needed)) {
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed > 1024 * 1024) break;
+            BYTE* bigger = static_cast<BYTE*>(HeapReAlloc(GetProcessHeap(), 0, buf, needed));
+            if (!bigger) break;
+            buf = bigger;
+            cap = needed;
+            continue;
+        }
+        for (DWORD off = 0; off + sizeof(EVENTLOGRECORD) <= read && g_logN < kLogMax; ++scanned) {
+            const EVENTLOGRECORD* r = reinterpret_cast<const EVENTLOGRECORD*>(buf + off);
+            if (r->Length < sizeof(EVENTLOGRECORD) || off + r->Length > read) { off = read; break; }
+            const wchar_t* source = reinterpret_cast<const wchar_t*>(buf + off + sizeof(EVENTLOGRECORD));
+            if (StrIEq(source, L"WgAutoSwitch") && r->NumStrings >= 1 && r->StringOffset < r->Length) {
+                LogEntry& e = g_log[g_logN++];
+                // TimeGenerated: Sekunden seit 1970 (UTC) -> FILETIME
+                const ULONGLONG ft = (static_cast<ULONGLONG>(r->TimeGenerated) + 11644473600ull) * 10000000ull;
+                e.time.dwLowDateTime = static_cast<DWORD>(ft);
+                e.time.dwHighDateTime = static_cast<DWORD>(ft >> 32);
+                e.type = r->EventType;
+                // Der Dienst schreibt den ganzen Text als einzigen Einfuegestring (%1), siehe wgas_msg.mc.
+                const wchar_t* text = reinterpret_cast<const wchar_t*>(buf + off + r->StringOffset);
+                const size_t maxChars = (r->Length - r->StringOffset) / sizeof(wchar_t);
+                size_t n = 0;
+                while (n < maxChars && n < _countof(e.text) - 1 && text[n]) { e.text[n] = text[n]; ++n; }
+                e.text[n] = 0;
+            }
+            off += r->Length;
+        }
+    }
+    if (buf) HeapFree(GetProcessHeap(), 0, buf);
+    CloseEventLog(h);
+}
+
+void FormatLogTime(const FILETIME& ft, wchar_t* out, int cap) {
+    FILETIME local;
+    SYSTEMTIME st;
+    FileTimeToLocalFileTime(&ft, &local);
+    FileTimeToSystemTime(&local, &st);
+    wchar_t d[32] = L"", t[32] = L"";
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &st, nullptr, d, _countof(d), nullptr);
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, nullptr, t, _countof(t));
+    swprintf_s(out, static_cast<size_t>(cap), L"%ls %ls", d, t);
+}
+
+const wchar_t* LogTypeName(WORD type) {
+    return type == EVENTLOG_ERROR_TYPE ? T(L"Fehler") : type == EVENTLOG_WARNING_TYPE ? T(L"Warnung") : T(L"Info");
+}
+
+void ShowLogDetail() {
+    const int i = SelectedIndex(IDC_LOG);
+    wchar_t text[900] = L"";
+    if (i >= 0 && i < g_logN) {
+        wchar_t when[64];
+        FormatLogTime(g_log[i].time, when, _countof(when));
+        swprintf_s(text, _countof(text), L"%ls  ·  %ls\r\n%ls", when, LogTypeName(g_log[i].type), g_log[i].text);
+    } else {
+        StrCopy(text, _countof(text), g_logN ? T(L"Eintrag auswählen, um den ganzen Text zu sehen.")
+                                             : T(L"Noch keine Einträge. Der Dienst schreibt nur Zustandswechsel ins Protokoll."));
+    }
+    SetTextIfChanged(Item(IDC_LOGTEXT), text);
+}
+
+// Liste neu fuellen, wenn das Protokoll neue Eintraege hat (oder force).
+void FillLog(bool force) {
+    const DWORD stamp = LogNewestRecord();
+    if (!force && stamp == g_logStamp) return;
+    g_logStamp = stamp;
+    ReadServiceLog();
+    HWND lv = Item(IDC_LOG);
+    SendMessageW(lv, WM_SETREDRAW, FALSE, 0);
+    EnsureRows(lv, g_logN);
+    for (int i = 0; i < g_logN; ++i) {
+        wchar_t when[64];
+        FormatLogTime(g_log[i].time, when, _countof(when));
+        SetCell(lv, i, 0, when);
+        SetCell(lv, i, 1, LogTypeName(g_log[i].type));
+        SetCell(lv, i, 2, g_log[i].text);
+    }
+    SendMessageW(lv, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(lv, nullptr, TRUE);
+    ShowLogDetail();
+}
+
 // ---- Seiten, Sichtbarkeit
 
 const int kTunnelIds[] = { IDC_STATUS, IDC_INSTALL, IDC_TUNLIST, IDC_CONNECT, IDC_DISCONNECT, IDC_AUTO,
@@ -2202,10 +2320,11 @@ const int kDetailIds[] = { IDC_RDEL, IDC_L_NAME, IDC_F_NAME, IDC_L_TYPE, IDC_F_T
                            IDC_L_BSSID, IDC_F_BSSID, IDC_L_MAC, IDC_F_MAC, IDC_L_DNS, IDC_F_DNS, IDC_L_TUNNEL, IDC_F_TUNNEL };
 const int kOptIds[] = { IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_NETINFO };
 const int kBarIds[] = { IDC_DISCARD, IDC_APPLY };
+const int kLogIds[] = { IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN };
 
 // Steuerelemente, die auf einer weissen Karte liegen (Hintergrund fuer WM_CTLCOLORSTATIC)
 bool OnCard(int id) {
-    if (id == IDC_DEFLBL || id == IDC_DEFAULT || id == IDC_F_HINT) return true;
+    if (id == IDC_DEFLBL || id == IDC_DEFAULT || id == IDC_F_HINT || id == IDC_LOGTEXT) return true;
     for (int k : kDetailIds) if (k == id) return true;
     for (int k : kOptIds) if (k == id) return true;
     return false;
@@ -2222,7 +2341,9 @@ void ShowPage(int page) {
     for (int id : kDetailIds) ShowWindow(Item(id), detail ? SW_SHOW : SW_HIDE);
     ShowWindow(Item(IDC_F_HINT), page == 1 ? SW_SHOW : SW_HIDE);
     for (int id : kOptIds) ShowWindow(Item(id), page == 2 ? SW_SHOW : SW_HIDE);
-    for (int id : kBarIds) ShowWindow(Item(id), page != 0 ? SW_SHOW : SW_HIDE);
+    for (int id : kBarIds) ShowWindow(Item(id), page == 1 || page == 2 ? SW_SHOW : SW_HIDE);
+    for (int id : kLogIds) ShowWindow(Item(id), page == 3 ? SW_SHOW : SW_HIDE);
+    if (page == 3) FillLog(true);
     UpdateButtons();   // u. a. "Dienst installieren" nur auf der Tunnel-Seite
     RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
@@ -2393,6 +2514,7 @@ void UpdateUi() {
 
     FillTunnels();
     if (!g_dirty) { FillRules(); FillOptions(); LoadRuleFields(false); }
+    if (g_page == 3) FillLog(false);   // nur bei neuen Eintraegen
     else InvalidateRect(Item(IDC_RULES), nullptr, FALSE);
     UpdateButtons();
     InvalidateRect(g_main, &g_rcTile, FALSE);   // Status-Kachel
@@ -2407,8 +2529,8 @@ void Layout() {
     const int nav = S(kNavW), m = S(12);
     // Navigation
     g_rcTile = { m, m, nav - m, m + S(64) };
-    const int navIds[] = { IDC_NAV_TUN, IDC_NAV_RULES, IDC_NAV_OPTS };
-    for (int i = 0; i < 3; ++i) Move(navIds[i], m, g_rcTile.bottom + S(16) + i * S(44), nav - 2 * m, S(40));
+    const int navIds[] = { IDC_NAV_TUN, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG };
+    for (int i = 0; i < 4; ++i) Move(navIds[i], m, g_rcTile.bottom + S(16) + i * S(44), nav - 2 * m, S(40));
 
     // Seite
     const int x = nav + S(16), w = W - x - S(28), top = S(16);
@@ -2474,6 +2596,25 @@ void Layout() {
     g_rcNetCard = { x, g_rcOptCard.bottom + S(12) + S(28), x + w, g_rcBar.top - S(12) };
     Move(IDC_NETINFO, x + S(18), g_rcNetCard.top + S(14), w - S(36), g_rcNetCard.bottom - g_rcNetCard.top - S(28));
 
+    // Protokoll: Liste oben, ganzer Text des gewaehlten Eintrags unten
+    Move(IDC_LOG_OPEN, x + w - S(240), top + S(8), S(240), bh);
+    g_rcLogCard = { x, H - S(20) - S(120), x + w, H - S(20) };
+    Move(IDC_LOG, x, y0, w, g_rcLogCard.top - S(12) - y0);
+    Move(IDC_LOGTEXT, x + S(18), g_rcLogCard.top + S(14), w - S(36), S(120) - S(28));
+    {
+        HWND lv = Item(IDC_LOG);
+        const int tw = S(150), kw = S(80);
+        LVCOLUMNW c;
+        ZeroMemory(&c, sizeof c);
+        c.mask = LVCF_WIDTH;
+        c.cx = tw;
+        SendMessageW(lv, LVM_SETCOLUMNW, 0, reinterpret_cast<LPARAM>(&c));
+        c.cx = kw;
+        SendMessageW(lv, LVM_SETCOLUMNW, 1, reinterpret_cast<LPARAM>(&c));
+        c.cx = w - tw - kw - GetSystemMetricsForDpi(SM_CXVSCROLL, static_cast<UINT>(g_dpi)) - S(6);
+        SendMessageW(lv, LVM_SETCOLUMNW, 2, reinterpret_cast<LPARAM>(&c));
+    }
+
     // Verschoben wurde ohne Neuzeichnen; jetzt alles einmal neu, auch die Kindfenster.
     RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
@@ -2494,7 +2635,7 @@ void PaintMain(HDC dc, const RECT& client) {
     DrawTextIn(dc, g_fontSmall, RGB(0xFF, 0xFF, 0xFF), r, fs.reason, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // Ueberschrift
-    const wchar_t* heads[] = { T(L"Tunnel"), T(L"Regeln"), T(L"Verhalten") };
+    const wchar_t* heads[] = { T(L"Tunnel"), T(L"Regeln"), T(L"Verhalten"), T(L"Protokoll") };
     DrawTextIn(dc, g_fontHead, fc::Text, g_rcHead, heads[g_page], DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     if (g_page == 1) {
@@ -2518,6 +2659,8 @@ void PaintMain(HDC dc, const RECT& client) {
         r = { g_rcDetail.left + S(18), g_rcDetail.top + S(12), g_rcDetail.right - S(130), g_rcDetail.top + S(42) };
         DrawTextIn(dc, g_fontBold, fc::Text, r, has ? g_edit.rules[g_ruleSel].name : T(L"Keine Regel ausgewählt"),
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (g_page == 3) {
+        FillRound(dc, g_rcLogCard, S(8), fc::Surface, fc::Border);
     } else if (g_page == 2) {
         FillRound(dc, g_rcOptCard, S(8), fc::Surface, fc::Border);
         r = { g_rcNetCard.left, g_rcNetCard.top - S(28), g_rcNetCard.right, g_rcNetCard.top - S(4) };
@@ -2556,7 +2699,7 @@ void DrawMainItem(const DRAWITEMSTRUCT* d) {
         HBRUSH lb = CreateSolidBrush(fc::Divider);
         FillRect(dc, &line, lb);
         DeleteObject(lb);
-    } else if (id >= IDC_NAV_TUN && id <= IDC_NAV_OPTS) {   // Navigation
+    } else if (id >= IDC_NAV_TUN && id <= IDC_NAV_LOG) {   // Navigation
         const int page = id - IDC_NAV_TUN;
         const bool cur = page == g_page;
         const bool pressed = (d->itemState & ODS_SELECTED) != 0;
@@ -2587,6 +2730,7 @@ void CreateMainControls() {
     Ctl(g_main, WC_BUTTONW, T(L"Tunnel"), BS_OWNERDRAW | WS_TABSTOP, IDC_NAV_TUN);
     Ctl(g_main, WC_BUTTONW, T(L"Regeln"), BS_OWNERDRAW | WS_TABSTOP, IDC_NAV_RULES);
     Ctl(g_main, WC_BUTTONW, T(L"Verhalten"), BS_OWNERDRAW | WS_TABSTOP, IDC_NAV_OPTS);
+    Ctl(g_main, WC_BUTTONW, T(L"Protokoll"), BS_OWNERDRAW | WS_TABSTOP, IDC_NAV_LOG);
 
     const DWORD lvStyle = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP;
     Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_STATUS);
@@ -2631,6 +2775,16 @@ void CreateMainControls() {
     Ctl(g_main, WC_EDITW, L"", ES_AUTOHSCROLL | WS_TABSTOP, IDC_DEBOUNCE, WS_EX_CLIENTEDGE);
     SendMessageW(Item(IDC_DEBOUNCE), EM_SETLIMITTEXT, 6, 0);
     Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_NETINFO);
+
+    Ctl(g_main, WC_BUTTONW, T(L"In der Ereignisanzeige öffnen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_LOG_OPEN);
+    lv = Ctl(g_main, WC_LISTVIEWW, L"", lvStyle, IDC_LOG, WS_EX_CLIENTEDGE);
+    SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
+    {
+        static const wchar_t* const logCols[] = { T(L"Zeit"), T(L"Art"), T(L"Meldung") };
+        static const int logW[] = { 150, 80, 500 };
+        SetColumns(lv, logCols, logW, 3);
+    }
+    Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_LOGTEXT);
 
     Ctl(g_main, WC_BUTTONW, T(L"Verwerfen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_DISCARD);
     Ctl(g_main, WC_BUTTONW, T(L"Übernehmen (Admin)"), BS_PUSHBUTTON | WS_TABSTOP, IDC_APPLY);
@@ -2791,7 +2945,11 @@ void OnCommand(int id) {
     case IDC_NAV_TUN:
     case IDC_NAV_RULES:
     case IDC_NAV_OPTS:
+    case IDC_NAV_LOG:
         ShowPage(id - IDC_NAV_TUN);
+        break;
+    case IDC_LOG_OPEN:   // Windows-Ereignisanzeige, Protokoll "Anwendung"
+        ShellExecuteW(g_main, L"open", L"eventvwr.exe", L"/c:Application", nullptr, SW_SHOWNORMAL);
         break;
     case IDC_INSTALL:
         RunWgasElevated(g_main, L"install");
@@ -2993,7 +3151,8 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NOTIFY: {
         const NMHDR* nm = reinterpret_cast<const NMHDR*>(lp);
         if (nm->code == LVN_ITEMCHANGED) {
-            UpdateButtons();
+            if (nm->idFrom == IDC_LOG) ShowLogDetail();
+            else UpdateButtons();
         } else if (nm->code == NM_DBLCLK) {
             if (nm->idFrom == IDC_TUNLIST) {
                 const int t = SelectedIndex(IDC_TUNLIST);
