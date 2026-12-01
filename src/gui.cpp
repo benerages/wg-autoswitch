@@ -55,9 +55,9 @@ enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_RECONNECT = 2, TIMER_UPDATE = 3 };
 constexpr UINT kNinBalloonUserClick = WM_USER + 5;   // NIN_BALLOONUSERCLICK
 
 enum : int {
-    IDC_TAB = 100, IDC_STATUS, IDC_INSTALL, IDC_TUNLIST, IDC_CONNECT, IDC_DISCONNECT, IDC_AUTO,
+    IDC_STATUS = 100, IDC_INSTALL, IDC_TUNLIST, IDC_CONNECT, IDC_DISCONNECT, IDC_AUTO,
     IDC_IMPORT, IDC_CLIP, IDC_EDIT, IDC_REMOVE,
-    IDC_NETINFO, IDC_TRUST, IDC_MAPNET, IDC_RULES, IDC_RNEW, IDC_REDIT, IDC_RDEL, IDC_RUP, IDC_RDOWN,
+    IDC_NETINFO, IDC_TRUST, IDC_RULES, IDC_RNEW, IDC_RDEL, IDC_RUP, IDC_RDOWN,
     IDC_DEFLBL, IDC_DEFAULT, IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_APPLY,
     IDC_F_NAME = 300, IDC_F_TYPE, IDC_F_SSID, IDC_F_BSSID, IDC_F_MAC, IDC_F_DNS, IDC_F_TUNNEL, IDC_F_TEXT, IDC_F_HINT,
 };
@@ -110,7 +110,7 @@ bool   g_dirty;         // g_edit weicht ab und ist noch nicht uebernommen
 // =====================================================================================
 
 HINSTANCE g_inst;
-HWND      g_main, g_tab;
+HWND      g_main;
 int       g_dpi = 96;
 HFONT     g_font, g_mono;
 HICON     g_icons[4];   // 0 aus (grau), 1 an (blau mit Haken), 2 Hinweis (orange), 3 Fehler (rot)
@@ -119,7 +119,7 @@ int       g_iconTheme;   // 1 helle, 2 dunkle Taskleiste
 NOTIFYICONDATAW g_nid;
 UINT      g_taskbarCreated;
 HANDLE    g_stateEv;
-int       g_page;       // 0 Tunnel, 1 Auto-Tunneling
+int       g_page;       // Verwaltungsfenster: 0 Tunnel, 1 Regeln, 2 Verhalten
 HANDLE    g_mutex;      // Einzelinstanz; beim Sprachwechsel vor dem Neustart freigegeben
 UpdateInfo g_upd;       // Ergebnis der letzten Update-Pruefung
 bool      g_updChecking, g_updDownloading;
@@ -791,140 +791,6 @@ bool RunForm(Form& f, HWND owner, int firstFocus) {
     return f.ok;
 }
 
-// ---- Regel-Editor ------------------------------------------------------------------
-
-struct RuleForm {
-    Rule*   rule;
-    Config* cfg;
-    int     editIndex;   // -1 = neu
-};
-
-const IfKind kKinds[4] = { IfKind::Ethernet, IfKind::Wifi, IfKind::Mobile, IfKind::Other };
-
-bool RuleFormOk(Form& f) {
-    RuleForm& rf = *static_cast<RuleForm*>(f.data);
-    Rule r;
-    ZeroBytes(&r, sizeof r);
-    wchar_t v[kDnsLen];
-    HWND h = f.hwnd;
-    if (!GetText(GetDlgItem(h, IDC_F_NAME), v, kRuleLen) || !IsValidRuleName(v)) {
-        Msg(h, T(L"Name: 1–47 Zeichen aus A–Z, a–z, 0–9, _ . -"), MB_ICONWARNING);
-        return false;
-    }
-    for (int i = 0; i < rf.cfg->ruleCount; ++i)
-        if (i != rf.editIndex && StrIEq(rf.cfg->rules[i].name, v)) {
-            Msg(h, T(L"Es gibt bereits eine Regel mit diesem Namen."), MB_ICONWARNING);
-            return false;
-        }
-    StrCopy(r.name, kRuleLen, v);
-    const LRESULT type = SendMessageW(GetDlgItem(h, IDC_F_TYPE), CB_GETCURSEL, 0, 0);
-    if (type >= 1 && type <= 4) { r.hasKind = true; r.kind = kKinds[type - 1]; }
-    if (GetText(GetDlgItem(h, IDC_F_SSID), v, kDnsLen)) {
-        const int utf8 = WideCharToMultiByte(CP_UTF8, 0, v, -1, nullptr, 0, nullptr, nullptr);
-        if (utf8 - 1 > 32 || wcschr(v, L'"')) { Msg(h, T(L"SSID: höchstens 32 Byte, ohne Anführungszeichen."), MB_ICONWARNING); return false; }
-        r.hasSsid = true;
-        StrCopy(r.ssid, kSsidLen, v);
-    }
-    if (GetText(GetDlgItem(h, IDC_F_BSSID), v, kDnsLen)) {
-        if (!ParseMac(v, r.bssid) || MacIsZero(r.bssid)) { Msg(h, T(L"BSSID: Format aa:bb:cc:dd:ee:ff"), MB_ICONWARNING); return false; }
-        r.hasBssid = true;
-    }
-    if (GetText(GetDlgItem(h, IDC_F_MAC), v, kDnsLen)) {
-        if (!ParseMac(v, r.gwMac) || MacIsZero(r.gwMac)) { Msg(h, T(L"Gateway-MAC: Format aa:bb:cc:dd:ee:ff"), MB_ICONWARNING); return false; }
-        r.hasMac = true;
-    }
-    if (GetText(GetDlgItem(h, IDC_F_DNS), v, kDnsLen)) {
-        if (!IsValidDnsSuffix(v)) { Msg(h, T(L"DNS-Suffix: nur A–Z, a–z, 0–9, Punkt und Bindestrich."), MB_ICONWARNING); return false; }
-        r.hasDns = true;
-        StrCopy(r.dnsSuffix, kDnsLen, v);
-    }
-    const LRESULT sel = SendMessageW(GetDlgItem(h, IDC_F_TUNNEL), CB_GETCURSEL, 0, 0);
-    if (sel <= 0) {
-        r.tunnel = kNoTunnel;
-    } else {
-        wchar_t name[kNameLen];
-        SendMessageW(GetDlgItem(h, IDC_F_TUNNEL), CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(name));
-        r.tunnel = AddTunnel(*rf.cfg, name);
-        if (r.tunnel < 0) { Msg(h, T(L"Zu viele Tunnel."), MB_ICONWARNING); return false; }
-    }
-    if (!RuleStrongEnough(r)) {
-        Msg(h, r.tunnel == kNoTunnel
-                   ? T(L"Ein vertrautes Netz (kein Tunnel) braucht die Gateway-MAC und zusätzlich DNS-Suffix, SSID oder BSSID.\n\nEin WLAN-Name allein kann von jedem nachgeahmt werden.")
-                   : T(L"Bitte mindestens ein Merkmal angeben."),
-            MB_ICONWARNING);
-        return false;
-    }
-    *rf.rule = r;
-    return true;
-}
-
-// Bearbeitet r (Vorlage). cfg liefert die Tunnelnamen; neue Namen werden darin ergaenzt.
-bool EditRule(HWND owner, Rule& r, Config& cfg, int editIndex) {
-    Form f;
-    ZeroBytes(&f, sizeof f);
-    RuleForm rf = { &r, &cfg, editIndex };
-    f.onOk = RuleFormOk;
-    f.data = &rf;
-    if (!CreateForm(f, owner, editIndex < 0 ? T(L"Neue Regel") : T(L"Regel bearbeiten"), 460, 380)) return false;
-    HWND h = f.hwnd;
-    struct Row { const wchar_t* label; int id; };
-    const Row rows[] = { { T(L"Name:"), IDC_F_NAME }, { T(L"Netztyp:"), IDC_F_TYPE }, { T(L"WLAN-Name (SSID):"), IDC_F_SSID },
-                         { T(L"Access Point (BSSID):"), IDC_F_BSSID }, { T(L"Gateway-MAC:"), IDC_F_MAC },
-                         { T(L"DNS-Suffix:"), IDC_F_DNS }, { T(L"Tunnel:"), IDC_F_TUNNEL } };
-    int y = 12;
-    for (const Row& row : rows) {
-        HWND lbl = Ctl(h, L"STATIC", row.label, SS_LEFT, -1);
-        MoveWindow(lbl, S(12), S(y + 3), S(150), S(20), FALSE);
-        HWND c;
-        if (row.id == IDC_F_TYPE || row.id == IDC_F_TUNNEL) {
-            c = Ctl(h, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, row.id);
-            MoveWindow(c, S(166), S(y), S(280), S(200), FALSE);
-        } else {
-            c = Ctl(h, WC_EDITW, L"", ES_AUTOHSCROLL | WS_TABSTOP, row.id, WS_EX_CLIENTEDGE);
-            MoveWindow(c, S(166), S(y), S(280), S(24), FALSE);
-        }
-        y += 34;
-    }
-    HWND hint = Ctl(h, L"STATIC",
-                    T(L"Alle angegebenen Merkmale müssen passen. «Kein Tunnel» (vertrautes Netz) verlangt die Gateway-MAC plus DNS-Suffix, SSID oder BSSID. Die BSSID bindet an einen einzelnen Access Point."),
-                    SS_LEFT, IDC_F_HINT);
-    MoveWindow(hint, S(12), S(y), S(434), S(52), FALSE);
-    HWND ok = Ctl(h, WC_BUTTONW, L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
-    HWND cancel = Ctl(h, WC_BUTTONW, T(L"Abbrechen"), BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
-    MoveWindow(ok, S(256), S(340), S(92), S(28), FALSE);
-    MoveWindow(cancel, S(354), S(340), S(92), S(28), FALSE);
-
-    // Werte eintragen
-    SetWindowTextW(GetDlgItem(h, IDC_F_NAME), r.name);
-    HWND type = GetDlgItem(h, IDC_F_TYPE);
-    const wchar_t* types[] = { T(L"(beliebig)"), T(L"LAN"), T(L"WLAN"), T(L"Mobilfunk"), T(L"Andere") };
-    for (const wchar_t* t : types) SendMessageW(type, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
-    int typeSel = 0;
-    if (r.hasKind) for (int i = 0; i < 4; ++i) if (kKinds[i] == r.kind) typeSel = i + 1;
-    SendMessageW(type, CB_SETCURSEL, static_cast<WPARAM>(typeSel), 0);
-    wchar_t mac[24];
-    if (r.hasSsid) SetWindowTextW(GetDlgItem(h, IDC_F_SSID), r.ssid);
-    if (r.hasBssid) { MacToStr(r.bssid, mac, _countof(mac)); SetWindowTextW(GetDlgItem(h, IDC_F_BSSID), mac); }
-    if (r.hasMac) { MacToStr(r.gwMac, mac, _countof(mac)); SetWindowTextW(GetDlgItem(h, IDC_F_MAC), mac); }
-    if (r.hasDns) SetWindowTextW(GetDlgItem(h, IDC_F_DNS), r.dnsSuffix);
-    HWND tun = GetDlgItem(h, IDC_F_TUNNEL);
-    SendMessageW(tun, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(T(L"Kein Tunnel (vertrautes Netz)")));
-    int tunSel = 0, idx = 1;
-    // Installierte Tunnel + in der Konfiguration genannte
-    KnownTunnels names;
-    names.n = 0;
-    for (int i = 0; i < g_m.nTun; ++i)
-        if (g_m.tun[i].state != static_cast<int>(TState::Missing) && names.n < kMaxKnown) StrCopy(names.names[names.n++], kNameLen, g_m.tun[i].name);
-    for (int i = 0; i < cfg.tunnelCount; ++i)
-        if (FindKnown(names, cfg.tunnels[i]) < 0 && names.n < kMaxKnown) StrCopy(names.names[names.n++], kNameLen, cfg.tunnels[i]);
-    for (int i = 0; i < names.n; ++i, ++idx) {
-        SendMessageW(tun, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(names.names[i]));
-        if (r.tunnel >= 0 && StrIEq(cfg.tunnels[r.tunnel], names.names[i])) tunSel = idx;
-    }
-    SendMessageW(tun, CB_SETCURSEL, static_cast<WPARAM>(tunSel), 0);
-    return RunForm(f, owner, IDC_F_NAME);
-}
-
 // ---- Tunnel-Editor (nur im Admin-Prozess) --------------------------------------------
 
 struct TunnelForm {
@@ -1181,7 +1047,7 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
 }
 
 // =====================================================================================
-// Hauptfenster: Inhalt
+// Listen-Hilfen (Verwaltungsfenster)
 // =====================================================================================
 
 void SetColumns(HWND lv, const wchar_t* const* titles, const int* widths, int n) {
@@ -1194,15 +1060,6 @@ void SetColumns(HWND lv, const wchar_t* const* titles, const int* widths, int n)
         c.cx = S(widths[i]);
         SendMessageW(lv, LVM_INSERTCOLUMNW, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(&c));
     }
-}
-
-void SetupColumns() {
-    static const wchar_t* const tunCols[] = { T(L"Tunnel"), T(L"Status"), T(L"Empfangen"), T(L"Gesendet"), T(L"Verwendung") };
-    static const int tunW[] = { 150, 110, 100, 100, 230 };
-    SetColumns(Item(IDC_TUNLIST), tunCols, tunW, 5);
-    static const wchar_t* const ruleCols[] = { T(L"Regel"), T(L"Typ"), L"SSID", L"BSSID", T(L"Gateway-MAC"), T(L"DNS-Suffix"), T(L"Tunnel") };
-    static const int ruleW[] = { 110, 70, 110, 120, 120, 100, 110 };
-    SetColumns(Item(IDC_RULES), ruleCols, ruleW, 7);
 }
 
 int SelectedIndex(int id) {
@@ -1239,430 +1096,6 @@ const wchar_t* StateText(int s) {
     case TState::Stopped:      return T(L"getrennt");
     case TState::Missing:      return T(L"nicht installiert");
     default:                   return L"?";
-    }
-}
-
-void FillTunnels() {
-    HWND lv = Item(IDC_TUNLIST);
-    EnsureRows(lv, g_m.nTun);
-    for (int i = 0; i < g_m.nTun; ++i) {
-        const TunInfo& t = g_m.tun[i];
-        wchar_t rx[32] = L"", tx[32] = L"", use[256] = L"";
-        if (t.state == static_cast<int>(TState::Running)) { FormatBytes(t.rx, rx, _countof(rx)); FormatBytes(t.tx, tx, _countof(tx)); }
-        const Config& c = g_m.cfg;
-        if (c.defaultTunnel >= 0 && StrIEq(c.tunnels[c.defaultTunnel], t.name)) Appendf(use, _countof(use), T(L"Standard (unbekannte Netze)"));
-        for (int r = 0; r < c.ruleCount; ++r)
-            if (c.rules[r].tunnel >= 0 && StrIEq(c.tunnels[c.rules[r].tunnel], t.name))
-                Appendf(use, _countof(use), T(L"%lsRegel %ls"), use[0] ? L", " : L"", c.rules[r].name);
-        SetCell(lv, i, 0, t.name);
-        SetCell(lv, i, 1, StateText(t.state));
-        SetCell(lv, i, 2, rx);
-        SetCell(lv, i, 3, tx);
-        SetCell(lv, i, 4, use);
-    }
-}
-
-void FillRules() {
-    HWND lv = Item(IDC_RULES);
-    EnsureRows(lv, g_edit.ruleCount);
-    for (int i = 0; i < g_edit.ruleCount; ++i) {
-        const Rule& r = g_edit.rules[i];
-        wchar_t mac[24] = L"", bssid[24] = L"";
-        if (r.hasMac) MacToStr(r.gwMac, mac, _countof(mac));
-        if (r.hasBssid) MacToStr(r.bssid, bssid, _countof(bssid));
-        SetCell(lv, i, 0, r.name);
-        SetCell(lv, i, 1, r.hasKind ? KindName(r.kind) : T(L"beliebig"));
-        SetCell(lv, i, 2, r.hasSsid ? r.ssid : L"");
-        SetCell(lv, i, 3, bssid);
-        SetCell(lv, i, 4, mac);
-        SetCell(lv, i, 5, r.hasDns ? r.dnsSuffix : L"");
-        SetCell(lv, i, 6, r.tunnel == kNoTunnel ? T(L"kein Tunnel") : g_edit.tunnels[r.tunnel]);
-    }
-}
-
-void FillOptions() {
-    HWND combo = Item(IDC_DEFAULT);
-    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-    int sel = -1, idx = 0;
-    const wchar_t* def = g_edit.defaultTunnel >= 0 ? g_edit.tunnels[g_edit.defaultTunnel] : L"";
-    bool defListed = false;
-    for (int i = 0; i < g_m.nTun; ++i) {
-        if (g_m.tun[i].state == static_cast<int>(TState::Missing)) continue;
-        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(g_m.tun[i].name));
-        if (StrIEq(g_m.tun[i].name, def)) { sel = idx; defListed = true; }
-        ++idx;
-    }
-    if (def[0] && !defListed) {   // in der Konfiguration genannt, aber nicht installiert
-        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(def));
-        sel = idx;
-    }
-    SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(sel), 0);
-    SendMessageW(Item(IDC_NONET), BM_SETCHECK, g_edit.noNetworkOn ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(Item(IDC_CAPTIVE), BM_SETCHECK, g_edit.captiveWait ? BST_CHECKED : BST_UNCHECKED, 0);
-    wchar_t v[16];
-    swprintf_s(v, _countof(v), L"%u", g_edit.debounceMs);
-    SetWindowTextW(Item(IDC_DEBOUNCE), v);
-}
-
-void UpdateButtons() {
-    const int t = SelectedIndex(IDC_TUNLIST);
-    const bool conn = g_m.connected;
-    const bool sel = t >= 0 && t < g_m.nTun;
-    const bool selRunning = sel && g_m.tun[t].state == static_cast<int>(TState::Running);
-    EnableWindow(Item(IDC_CONNECT), conn && sel && !selRunning && g_m.tun[t].state != static_cast<int>(TState::Missing));
-    EnableWindow(Item(IDC_DISCONNECT), conn && AnyRunning());
-    EnableWindow(Item(IDC_AUTO), conn && !StrEq(g_m.mode, L"auto"));
-    SetWindowTextW(Item(IDC_AUTO), StrEq(g_m.mode, L"paused") ? T(L"Pause beenden") : T(L"Automatik"));
-    EnableWindow(Item(IDC_EDIT), sel);
-    EnableWindow(Item(IDC_REMOVE), sel);
-    const int r = SelectedIndex(IDC_RULES);
-    EnableWindow(Item(IDC_REDIT), r >= 0);
-    EnableWindow(Item(IDC_RDEL), r >= 0);
-    EnableWindow(Item(IDC_RUP), r > 0);
-    EnableWindow(Item(IDC_RDOWN), r >= 0 && r + 1 < g_edit.ruleCount);
-    EnableWindow(Item(IDC_TRUST), conn && g_m.nIf > 0);
-    EnableWindow(Item(IDC_MAPNET), conn && g_m.nIf > 0);
-    EnableWindow(Item(IDC_APPLY), g_dirty);
-    SetWindowTextW(Item(IDC_APPLY), g_dirty ? T(L"Übernehmen (Admin) *") : T(L"Übernehmen (Admin)"));
-    ShowWindow(Item(IDC_INSTALL), (g_page == 0 && !g_m.installed) ? SW_SHOW : SW_HIDE);
-}
-
-void UpdateUi() {
-    // Statuszeile (Reiter Tunnel)
-    wchar_t s[1200] = L"";
-    if (!WireGuardInstalled()) {
-        Appendf(s, _countof(s), T(L"WireGuard für Windows fehlt – bitte installieren: https://www.wireguard.com/install/"));
-    } else if (!g_m.installed) {
-        Appendf(s, _countof(s), T(L"Der Dienst WG-AutoSwitch ist nicht installiert. Ohne Dienst gibt es keine Automatik."));
-    } else if (!g_m.connected) {
-        Appendf(s, _countof(s), T(L"Dienst nicht erreichbar (gestoppt?). Ereignisanzeige › Anwendung, Quelle WgAutoSwitch."));
-    } else {
-        Appendf(s, _countof(s), T(L"Aktiv: %ls"), g_m.target[0] ? g_m.target : T(L"kein Tunnel"));
-        if (StrEq(g_m.mode, L"paused")) {
-            wchar_t t[16];
-            FormatLocalTime(g_m.pausedUntil, t, _countof(t));
-            Appendf(s, _countof(s), T(L"   ·   Automatik pausiert bis %ls"), t);
-        } else if (StrEq(g_m.mode, L"manual")) {
-            Appendf(s, _countof(s), T(L"   ·   manuell bis zum nächsten Netzwechsel"));
-        } else {
-            Appendf(s, _countof(s), T(L"   ·   Automatik aktiv"));
-        }
-        if (g_m.captive) Appendf(s, _countof(s), T(L"   ·   wartet auf Captive-Portal-Anmeldung"));
-        if (g_m.failsafe) Appendf(s, _countof(s), T(L"   ·   Fail-safe"));
-        Appendf(s, _countof(s), L"\r\n");
-        if (g_m.nIf == 0) Appendf(s, _countof(s), T(L"Kein Netz verbunden. "));
-        for (int i = 0; i < g_m.nIf; ++i) {
-            if (g_m.ifRule[i][0]) Appendf(s, _countof(s), T(L"%ls \"%ls\": Regel %ls. "), KindName(g_m.ifs[i].kind), g_m.ifs[i].alias, g_m.ifRule[i]);
-            else Appendf(s, _countof(s), T(L"%ls \"%ls\": unbekanntes Netz. "), KindName(g_m.ifs[i].kind), g_m.ifs[i].alias);
-        }
-        Appendf(s, _countof(s), T(L"Konnektivitaet: %ls."), ConnName(static_cast<Connectivity>(g_m.conn)));
-    }
-    SetWindowTextW(Item(IDC_STATUS), s);
-
-    // Netzinfo (Reiter Auto-Tunneling)
-    wchar_t n[2400] = L"";
-    if (g_m.connected && !g_m.cfgValid) Appendf(n, _countof(n), T(L"⚠ Konfiguration ungültig: %ls\r\n"), g_m.cfgErr);
-    if (g_m.connected && g_m.nIf == 0) Appendf(n, _countof(n), T(L"Kein Netz verbunden.\r\n"));
-    for (int i = 0; i < g_m.nIf; ++i) {
-        const IfInfo& f = g_m.ifs[i];
-        wchar_t mac[24], bssid[24];
-        MacToStr(f.gwMac, mac, _countof(mac));
-        MacToStr(f.bssid, bssid, _countof(bssid));
-        Appendf(n, _countof(n), L"%ls «%ls»", KindName(f.kind), f.alias);
-        if (f.kind == IfKind::Wifi) Appendf(n, _countof(n), L"  ·  SSID %ls  ·  BSSID %ls", f.hasSsid ? f.ssid : T(L"(nicht lesbar)"), f.hasBssid ? bssid : L"–");
-        Appendf(n, _countof(n), L"  ·  Gateway %ls  ·  DNS %ls\r\n      → %ls%ls\r\n", f.hasMac ? mac : T(L"(nicht ermittelbar)"),
-                f.dnsSuffix[0] ? f.dnsSuffix : L"–", g_m.ifRule[i][0] ? T(L"Regel ") : T(L"unbekannt, Standardtunnel"),
-                g_m.ifRule[i]);
-    }
-    if (g_m.connected) Appendf(n, _countof(n), T(L"Konnektivität: %ls"), ConnName(static_cast<Connectivity>(g_m.conn)));
-    SetWindowTextW(Item(IDC_NETINFO), n);
-
-    FillTunnels();
-    if (!g_dirty) { FillRules(); FillOptions(); }
-    UpdateButtons();
-}
-
-void ShowPage(int page) {
-    g_page = page;
-    static const int tunnelIds[] = { IDC_STATUS, IDC_INSTALL, IDC_TUNLIST, IDC_CONNECT, IDC_DISCONNECT, IDC_AUTO,
-                                     IDC_IMPORT, IDC_CLIP, IDC_EDIT, IDC_REMOVE };
-    static const int autoIds[] = { IDC_NETINFO, IDC_TRUST, IDC_MAPNET, IDC_RULES, IDC_RNEW, IDC_REDIT, IDC_RDEL, IDC_RUP,
-                                   IDC_RDOWN, IDC_DEFLBL, IDC_DEFAULT, IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_APPLY };
-    for (int id : tunnelIds) ShowWindow(Item(id), page == 0 ? SW_SHOW : SW_HIDE);
-    for (int id : autoIds) ShowWindow(Item(id), page == 1 ? SW_SHOW : SW_HIDE);
-    if (page == 0) ShowWindow(Item(IDC_INSTALL), g_m.installed ? SW_HIDE : SW_SHOW);
-}
-
-void Layout() {
-    RECT rc;
-    GetClientRect(g_main, &rc);
-    const int W = rc.right, H = rc.bottom, m = S(8);
-    MoveWindow(g_tab, m, m, W - 2 * m, H - 2 * m, FALSE);
-    RECT pg = { 0, 0, W - 2 * m, H - 2 * m };
-    TabCtrl_AdjustRect(g_tab, FALSE, &pg);
-    const int x = pg.left + m + S(6), y = pg.top + m + S(4), w = pg.right - pg.left - S(12), h = pg.bottom - pg.top - S(10);
-    const int bh = S(28), gap = S(6);
-
-    // Reiter Tunnel
-    Move(IDC_STATUS, x, y, w - S(170), S(46));
-    Move(IDC_INSTALL, x + w - S(160), y, S(160), bh);
-    const int listY = y + S(52), btnY = y + h - bh;
-    Move(IDC_TUNLIST, x, listY, w, btnY - gap - listY);
-    int bx = x;
-    const int ids1[] = { IDC_CONNECT, IDC_DISCONNECT, IDC_AUTO };
-    for (int id : ids1) { Move(id, bx, btnY, S(100), bh); bx += S(100) + gap; }
-    bx = x + w;
-    const int ids2[] = { IDC_REMOVE, IDC_EDIT, IDC_CLIP, IDC_IMPORT };
-    const int w2[] = { 90, 100, 140, 110 };
-    for (int i = 0; i < 4; ++i) { bx -= S(w2[i]); Move(ids2[i], bx, btnY, S(w2[i]), bh); bx -= gap; }
-
-    // Reiter Auto-Tunneling
-    const int infoH = S(96);
-    Move(IDC_NETINFO, x, y, w - S(200), infoH);
-    Move(IDC_TRUST, x + w - S(190), y, S(190), bh);
-    Move(IDC_MAPNET, x + w - S(190), y + bh + gap, S(190), bh);
-    const int optY = y + h - bh;
-    const int rbY = optY - gap - bh;
-    Move(IDC_RULES, x, y + infoH + gap, w, rbY - gap - (y + infoH + gap));
-    bx = x;
-    const int ruleIds[] = { IDC_RNEW, IDC_REDIT, IDC_RDEL, IDC_RUP, IDC_RDOWN };
-    const int ruleW[] = { 90, 100, 80, 40, 40 };
-    for (int i = 0; i < 5; ++i) { Move(ruleIds[i], bx, rbY, S(ruleW[i]), bh); bx += S(ruleW[i]) + gap; }
-    bx = x;
-    Move(IDC_DEFLBL, bx, optY + S(5), S(105), S(20)); bx += S(105);
-    Move(IDC_DEFAULT, bx, optY + S(1), S(130), S(200)); bx += S(130) + S(12);
-    Move(IDC_NONET, bx, optY + S(4), S(150), S(22)); bx += S(150) + S(6);
-    Move(IDC_CAPTIVE, bx, optY + S(4), S(150), S(22)); bx += S(150) + S(6);
-    Move(IDC_DEBLBL, bx, optY + S(5), S(92), S(20)); bx += S(92);
-    Move(IDC_DEBOUNCE, bx, optY + S(1), S(56), S(24));
-    Move(IDC_APPLY, x + w - S(170), rbY, S(170), bh);
-    // Die Steuerelemente werden oben ohne Neuzeichnen verschoben (kein Flackern). Darum hier alles
-    // einmal neu zeichnen - ausdruecklich MIT allen Kindfenstern: Wegen WS_CLIPCHILDREN erreicht ein
-    // blosses InvalidateRect(g_main) die Steuerelemente nicht, und nach einer Groessenaenderung bei
-    // sichtbarem Fenster (Wiederherstellen, Maximieren, DPI-Wechsel durch Dock/Monitor) blieben
-    // Reiter, Spaltenkoepfe, Beschriftungen und Schaltflaechen leer.
-    RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-}
-
-void CreateMainControls() {
-    g_tab = Ctl(g_main, WC_TABCONTROLW, L"", WS_CLIPSIBLINGS | WS_TABSTOP, IDC_TAB);
-    TCITEMW ti;
-    ZeroMemory(&ti, sizeof ti);
-    ti.mask = TCIF_TEXT;
-    ti.pszText = const_cast<LPWSTR>(T(L"Tunnel"));
-    SendMessageW(g_tab, TCM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&ti));
-    ti.pszText = const_cast<LPWSTR>(L"Auto-Tunneling");
-    SendMessageW(g_tab, TCM_INSERTITEMW, 1, reinterpret_cast<LPARAM>(&ti));
-
-    const DWORD lvStyle = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP;
-    Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_STATUS);
-    Ctl(g_main, WC_BUTTONW, T(L"Dienst installieren …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_INSTALL);
-    HWND lv = Ctl(g_main, WC_LISTVIEWW, L"", lvStyle, IDC_TUNLIST, WS_EX_CLIENTEDGE);
-    SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    Ctl(g_main, WC_BUTTONW, T(L"Verbinden"), BS_PUSHBUTTON | WS_TABSTOP, IDC_CONNECT);
-    Ctl(g_main, WC_BUTTONW, T(L"Trennen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_DISCONNECT);
-    Ctl(g_main, WC_BUTTONW, T(L"Automatik"), BS_PUSHBUTTON | WS_TABSTOP, IDC_AUTO);
-    Ctl(g_main, WC_BUTTONW, T(L"Importieren …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_IMPORT);
-    Ctl(g_main, WC_BUTTONW, T(L"Aus Zwischenablage …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_CLIP);
-    Ctl(g_main, WC_BUTTONW, T(L"Bearbeiten …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_EDIT);
-    Ctl(g_main, WC_BUTTONW, T(L"Entfernen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_REMOVE);
-
-    Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_NETINFO);
-    Ctl(g_main, WC_BUTTONW, T(L"Als vertraut speichern …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_TRUST);
-    Ctl(g_main, WC_BUTTONW, T(L"Tunnel zuordnen …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_MAPNET);
-    lv = Ctl(g_main, WC_LISTVIEWW, L"", lvStyle, IDC_RULES, WS_EX_CLIENTEDGE);
-    SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    Ctl(g_main, WC_BUTTONW, T(L"Neu …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_RNEW);
-    Ctl(g_main, WC_BUTTONW, T(L"Bearbeiten …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_REDIT);
-    Ctl(g_main, WC_BUTTONW, T(L"Löschen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_RDEL);
-    Ctl(g_main, WC_BUTTONW, L"▲", BS_PUSHBUTTON | WS_TABSTOP, IDC_RUP);
-    Ctl(g_main, WC_BUTTONW, L"▼", BS_PUSHBUTTON | WS_TABSTOP, IDC_RDOWN);
-    Ctl(g_main, L"STATIC", T(L"Standardtunnel:"), SS_LEFT, IDC_DEFLBL);
-    Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_DEFAULT);
-    Ctl(g_main, WC_BUTTONW, T(L"Ohne Netz Tunnel an"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_NONET);
-    Ctl(g_main, WC_BUTTONW, T(L"Captive Portal abwarten"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_CAPTIVE);
-    Ctl(g_main, L"STATIC", T(L"Entprellung ms:"), SS_LEFT, IDC_DEBLBL);
-    Ctl(g_main, WC_EDITW, L"", ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP, IDC_DEBOUNCE, WS_EX_CLIENTEDGE);
-    Ctl(g_main, WC_BUTTONW, T(L"Übernehmen (Admin)"), BS_PUSHBUTTON | WS_TABSTOP, IDC_APPLY);
-    SetupColumns();
-    // Die Seiten-Steuerelemente sind Geschwister des Reiters und liegen in seiner Flaeche. Neue
-    // Kindfenster kommen unten in die Z-Reihenfolge, der zuerst erzeugte Reiter laege also ueber
-    // allen. Darum den Reiter erst jetzt ganz nach unten: Mit WS_CLIPSIBLINGS zeichnet er dann nie
-    // ueber die Steuerelemente (sonst haengt das Bild von der zufaelligen Zeichenreihenfolge ab).
-    SetWindowPos(g_tab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-}
-
-// =====================================================================================
-// Hauptfenster: Aktionen
-// =====================================================================================
-
-void MarkDirty() {
-    g_dirty = true;
-    FillRules();
-    UpdateButtons();
-}
-
-// Vorlage aus der ersten verbundenen Schnittstelle (fuer "Als vertraut speichern" / "Tunnel zuordnen").
-Rule RuleFromCurrentNetwork(bool trusted) {
-    Rule r;
-    ZeroBytes(&r, sizeof r);
-    const IfInfo* f = nullptr;
-    for (int i = 0; i < g_m.nIf && !f; ++i) if (!g_m.ifRule[i][0]) f = &g_m.ifs[i];   // erstes unbekanntes Netz
-    if (!f && g_m.nIf > 0) f = &g_m.ifs[0];
-    if (!f) return r;
-    // Name: SSID bzw. DNS-Suffix in erlaubte Zeichen umwandeln
-    const wchar_t* base = f->hasSsid ? f->ssid : f->dnsSuffix[0] ? f->dnsSuffix : (f->kind == IfKind::Ethernet ? L"lan" : L"netz");
-    int o = 0;
-    for (const wchar_t* p = base; *p && o < kRuleLen - 1; ++p) {
-        const wchar_t c = *p;
-        const bool ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L'_' || c == L'.' || c == L'-';
-        r.name[o++] = ok ? c : L'-';
-    }
-    r.name[o] = 0;
-    r.hasKind = true;
-    r.kind = f->kind;
-    if (f->hasMac) { r.hasMac = true; memcpy(r.gwMac, f->gwMac, 6); }
-    if (f->dnsSuffix[0] && IsValidDnsSuffix(f->dnsSuffix)) { r.hasDns = true; StrCopy(r.dnsSuffix, kDnsLen, f->dnsSuffix); }
-    if (f->hasSsid) { r.hasSsid = true; StrCopy(r.ssid, kSsidLen, f->ssid); }
-    r.tunnel = trusted ? kNoTunnel : g_edit.defaultTunnel;
-    return r;
-}
-
-void AddRuleDialog(Rule tmpl) {
-    if (g_edit.ruleCount >= kMaxRules) { Msg(g_main, T(L"Maximal 32 Regeln."), MB_ICONWARNING); return; }
-    Rule r = tmpl;
-    if (!EditRule(g_main, r, g_edit, -1)) return;
-    g_edit.rules[g_edit.ruleCount++] = r;
-    MarkDirty();
-    if (MessageBoxW(g_main, T(L"Regel hinzugefügt. Jetzt übernehmen (Adminrechte)?"), kTitle, MB_YESNO | MB_ICONQUESTION) == IDYES)
-        SendMessageW(g_main, WM_COMMAND, IDC_APPLY, 0);
-}
-
-void ApplyConfig() {
-    // Optionen aus den Steuerelementen
-    wchar_t v[32];
-    GetWindowTextW(Item(IDC_DEBOUNCE), v, _countof(v));
-    unsigned ms = 0;
-    if (!ParseUInt(v, ms) || ms < 500 || ms > 10000) { Msg(g_main, T(L"Entprellung: 500 bis 10000 ms."), MB_ICONWARNING); return; }
-    g_edit.debounceMs = ms;
-    g_edit.noNetworkOn = SendMessageW(Item(IDC_NONET), BM_GETCHECK, 0, 0) == BST_CHECKED;
-    g_edit.captiveWait = SendMessageW(Item(IDC_CAPTIVE), BM_GETCHECK, 0, 0) == BST_CHECKED;
-    const LRESULT sel = SendMessageW(Item(IDC_DEFAULT), CB_GETCURSEL, 0, 0);
-    if (sel < 0) { Msg(g_main, T(L"Bitte einen Standardtunnel wählen (zuerst einen Tunnel importieren)."), MB_ICONWARNING); return; }
-    wchar_t def[kNameLen];
-    SendMessageW(Item(IDC_DEFAULT), CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(def));
-    g_edit.defaultTunnel = AddTunnel(g_edit, def);
-    if (g_edit.defaultTunnel < 0) return;
-
-    static wchar_t text[48 * 1024];
-    if (!WriteConfigText(g_edit, text, _countof(text))) { Msg(g_main, T(L"Die Konfiguration enthält ungültige Werte."), MB_ICONERROR); return; }
-    wchar_t dir[MAX_PATH], tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, dir);
-    swprintf_s(tmp, _countof(tmp), L"%lswgas-config-%lu.ini", dir, GetTickCount());
-    if (!WriteUtf16File(tmp, text, false)) { Msg(g_main, T(L"Temporäre Datei konnte nicht geschrieben werden."), MB_ICONERROR); return; }
-    wchar_t params[MAX_PATH + 32];
-    swprintf_s(params, _countof(params), L"setconfig \"%ls\"", tmp);
-    RunWgasElevated(g_main, params, Op::SetConfig, tmp);
-}
-
-void OnCommand(int id) {
-    const int t = SelectedIndex(IDC_TUNLIST);
-    const TunInfo* tun = (t >= 0 && t < g_m.nTun) ? &g_m.tun[t] : nullptr;
-    wchar_t req[64], params[MAX_PATH + 64];
-    switch (id) {
-    case IDC_INSTALL:
-        RunWgasElevated(g_main, L"install");
-        break;
-    case IDC_CONNECT:
-        if (tun) { swprintf_s(req, _countof(req), L"connect\t%ls", tun->name); SendCommand(req); }
-        break;
-    case IDC_DISCONNECT:
-        SendCommand(L"disconnect");
-        break;
-    case IDC_AUTO:
-        SendCommand(StrEq(g_m.mode, L"paused") ? L"resume" : L"auto");
-        break;
-    case IDC_IMPORT: {
-        wchar_t file[MAX_PATH] = L"";
-        OPENFILENAMEW ofn;
-        ZeroMemory(&ofn, sizeof ofn);
-        ofn.lStructSize = sizeof ofn;
-        ofn.hwndOwner = g_main;
-        ofn.lpstrFilter = T(L"WireGuard-Konfiguration (*.conf)\0*.conf\0Alle Dateien\0*.*\0");
-        ofn.lpstrFile = file;
-        ofn.nMaxFile = MAX_PATH;
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if (GetOpenFileNameW(&ofn)) {
-            swprintf_s(params, _countof(params), L"--new \"%ls\"", file);
-            RunSelfElevated(g_main, params);
-        }
-        break;
-    }
-    case IDC_CLIP:
-        RunSelfElevated(g_main, L"--clip");
-        break;
-    case IDC_EDIT:
-        if (tun) { swprintf_s(params, _countof(params), L"--edit %ls", tun->name); RunSelfElevated(g_main, params); }
-        break;
-    case IDC_REMOVE:
-        if (tun) {
-            wchar_t q[160];
-            swprintf_s(q, _countof(q), T(L"Tunnel «%ls» wirklich entfernen? Die Konfiguration mit dem privaten Schlüssel wird gelöscht."), tun->name);
-            if (MessageBoxW(g_main, q, kTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
-                swprintf_s(params, _countof(params), L"remove %ls", tun->name);
-                RunWgasElevated(g_main, params);
-            }
-        }
-        break;
-    case IDC_TRUST:
-        AddRuleDialog(RuleFromCurrentNetwork(true));
-        break;
-    case IDC_MAPNET:
-        AddRuleDialog(RuleFromCurrentNetwork(false));
-        break;
-    case IDC_RNEW: {
-        Rule r;
-        ZeroBytes(&r, sizeof r);
-        r.tunnel = kNoTunnel;
-        AddRuleDialog(r);
-        break;
-    }
-    case IDC_REDIT: {
-        const int r = SelectedIndex(IDC_RULES);
-        if (r < 0) break;
-        Rule copy = g_edit.rules[r];
-        if (EditRule(g_main, copy, g_edit, r)) { g_edit.rules[r] = copy; MarkDirty(); }
-        break;
-    }
-    case IDC_RDEL: {
-        const int r = SelectedIndex(IDC_RULES);
-        if (r < 0) break;
-        for (int i = r; i + 1 < g_edit.ruleCount; ++i) g_edit.rules[i] = g_edit.rules[i + 1];
-        --g_edit.ruleCount;
-        MarkDirty();
-        break;
-    }
-    case IDC_RUP:
-    case IDC_RDOWN: {
-        const int r = SelectedIndex(IDC_RULES);
-        const int o = id == IDC_RUP ? r - 1 : r + 1;
-        if (r < 0 || o < 0 || o >= g_edit.ruleCount) break;
-        const Rule tmp = g_edit.rules[r];
-        g_edit.rules[r] = g_edit.rules[o];
-        g_edit.rules[o] = tmp;
-        MarkDirty();
-        LVITEMW it;
-        ZeroMemory(&it, sizeof it);
-        it.stateMask = it.state = LVIS_SELECTED | LVIS_FOCUSED;
-        SendMessageW(Item(IDC_RULES), LVM_SETITEMSTATE, static_cast<WPARAM>(o), reinterpret_cast<LPARAM>(&it));
-        UpdateButtons();
-        break;
-    }
-    case IDC_APPLY:
-        ApplyConfig();
-        break;
-    default:
-        break;
     }
 }
 
@@ -2563,6 +1996,886 @@ bool CreateFlyout() {
     return true;
 }
 
+// =====================================================================================
+// Verwaltungsfenster (Layout C): Navigation links, Seiten Tunnel / Regeln / Verhalten
+// =====================================================================================
+//
+// Aufbau wie die Windows-11-Einstellungen: links eine Status-Kachel und die Navigation, rechts die
+// Seite. Regeln werden direkt im Fenster bearbeitet (Liste + Formular statt Dialog); jede Eingabe
+// wird sofort geprueft. Uebernommen wird erst mit "Übernehmen (Admin)" (UAC), "Verwerfen" setzt
+// auf den Stand des Dienstes zurueck.
+//
+// Flaechen, Ueberschriften und Karten zeichnet WM_PAINT (doppelt gepuffert). Bedienelemente sind
+// Standard-Steuerelemente; Navigation und Regelliste zeichnen sich selbst (BS_OWNERDRAW bzw.
+// LBS_OWNERDRAWFIXED) und bleiben damit fuer Tastatur und Bildschirmleser normale Elemente.
+
+constexpr int kNavW = 240;   // Breite der Navigation in DIP
+
+enum : int {
+    IDC_NAV_TUN = 500, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_DISCARD,
+    IDC_L_NAME = 360, IDC_L_TYPE, IDC_L_SSID, IDC_L_BSSID, IDC_L_MAC, IDC_L_DNS, IDC_L_TUNNEL,
+};
+
+bool    g_built;              // Steuerelemente erzeugt (WM_SIZE vorher ignorieren)
+int     g_ruleSel = -1;       // gewaehlte Regel in g_edit
+bool    g_filling;            // Felder werden gerade programmgesteuert gesetzt (EN_CHANGE ignorieren)
+wchar_t g_ruleErr[320];       // Pruefergebnis der gewaehlten Regel; leer = gueltig
+HFONT   g_fontBold, g_fontHead, g_fontSmall;
+HBRUSH  g_brBg, g_brSurface;
+// Flaechen in Client-Koordinaten (Layout setzt sie, WM_PAINT zeichnet sie)
+RECT    g_rcTile, g_rcHead, g_rcDefCard, g_rcListCard, g_rcDetail, g_rcOptCard, g_rcNetCard, g_rcBar;
+
+void CreateMainFonts() {
+    HFONT* all[] = { &g_fontBold, &g_fontHead, &g_fontSmall };
+    for (HFONT* f : all) if (*f) { DeleteObject(*f); *f = nullptr; }
+    NONCLIENTMETRICSW ncm;
+    ZeroMemory(&ncm, sizeof ncm);
+    ncm.cbSize = sizeof ncm;
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0, static_cast<UINT>(g_dpi));
+    LOGFONTW lf = ncm.lfMessageFont;
+    const LONG base = lf.lfHeight;
+    lf.lfWeight = FW_SEMIBOLD;
+    g_fontBold = CreateFontIndirectW(&lf);
+    lf.lfHeight = MulDiv(base, 22, 12);
+    g_fontHead = CreateFontIndirectW(&lf);
+    lf.lfHeight = MulDiv(base, 11, 12);
+    lf.lfWeight = FW_NORMAL;
+    g_fontSmall = CreateFontIndirectW(&lf);
+    if (!g_brBg) g_brBg = CreateSolidBrush(fc::Bg);
+    if (!g_brSurface) g_brSurface = CreateSolidBrush(fc::Surface);
+}
+
+void SetupColumns() {
+    static const wchar_t* const tunCols[] = { T(L"Tunnel"), T(L"Status"), T(L"Empfangen"), T(L"Gesendet"), T(L"Verwendung") };
+    static const int tunW[] = { 150, 110, 100, 100, 230 };
+    SetColumns(Item(IDC_TUNLIST), tunCols, tunW, 5);
+}
+
+// Text nur setzen, wenn er sich aendert: sonst springt die Schreibmarke und es flackert.
+void SetTextIfChanged(HWND h, const wchar_t* text) {
+    wchar_t cur[512];
+    GetWindowTextW(h, cur, _countof(cur));
+    if (wcscmp(cur, text) != 0) SetWindowTextW(h, text);
+}
+
+// Auswahlliste mit Tunnelnamen fuellen (installierte + in der Konfiguration genannte). Neu befuellt
+// wird nur, wenn sich die Namen geaendert haben - eine offene Liste schliesst sich sonst alle 2 s.
+void FillTunnelChoices(HWND combo, const Config& cfg, bool withNone, const wchar_t* selected) {
+    KnownTunnels names;
+    names.n = 0;
+    for (int i = 0; i < g_m.nTun; ++i)
+        if (g_m.tun[i].state != static_cast<int>(TState::Missing) && names.n < kMaxKnown) StrCopy(names.names[names.n++], kNameLen, g_m.tun[i].name);
+    for (int i = 0; i < cfg.tunnelCount; ++i)
+        if (FindKnown(names, cfg.tunnels[i]) < 0 && names.n < kMaxKnown) StrCopy(names.names[names.n++], kNameLen, cfg.tunnels[i]);
+    const int first = withNone ? 1 : 0;
+    bool same = static_cast<int>(SendMessageW(combo, CB_GETCOUNT, 0, 0)) == names.n + first;
+    wchar_t item[kNameLen + 64];
+    for (int i = 0; i < names.n && same; ++i) {
+        if (SendMessageW(combo, CB_GETLBTEXTLEN, static_cast<WPARAM>(i + first), 0) >= static_cast<LRESULT>(_countof(item))) { same = false; break; }
+        SendMessageW(combo, CB_GETLBTEXT, static_cast<WPARAM>(i + first), reinterpret_cast<LPARAM>(item));
+        same = wcscmp(item, names.names[i]) == 0;
+    }
+    if (!same) {
+        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+        if (withNone) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(T(L"Kein Tunnel (vertrautes Netz)")));
+        for (int i = 0; i < names.n; ++i) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(names.names[i]));
+    }
+    int sel = withNone ? 0 : -1;
+    if (selected && selected[0])
+        for (int i = 0; i < names.n; ++i) if (StrIEq(names.names[i], selected)) sel = i + first;
+    if (SendMessageW(combo, CB_GETCURSEL, 0, 0) != sel) SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(sel), 0);
+}
+
+const IfKind kKinds[4] = { IfKind::Ethernet, IfKind::Wifi, IfKind::Mobile, IfKind::Other };
+
+// Liest die Regel-Felder (gleiche IDs im Fenster) nach out. Rueckgabe: Fehlertext oder nullptr.
+// cfg erhaelt neu gewaehlte Tunnelnamen; editIndex = eigene Position (Namensvergleich).
+const wchar_t* ReadRuleFields(HWND h, Config& cfg, int editIndex, Rule& out) {
+    Rule r;
+    ZeroBytes(&r, sizeof r);
+    wchar_t v[kDnsLen];
+    if (!GetText(GetDlgItem(h, IDC_F_NAME), v, kRuleLen) || !IsValidRuleName(v)) return T(L"Name: 1–47 Zeichen aus A–Z, a–z, 0–9, _ . -");
+    for (int i = 0; i < cfg.ruleCount; ++i)
+        if (i != editIndex && StrIEq(cfg.rules[i].name, v)) return T(L"Es gibt bereits eine Regel mit diesem Namen.");
+    StrCopy(r.name, kRuleLen, v);
+    const LRESULT type = SendMessageW(GetDlgItem(h, IDC_F_TYPE), CB_GETCURSEL, 0, 0);
+    if (type >= 1 && type <= 4) { r.hasKind = true; r.kind = kKinds[type - 1]; }
+    if (GetText(GetDlgItem(h, IDC_F_SSID), v, kDnsLen)) {
+        const int utf8 = WideCharToMultiByte(CP_UTF8, 0, v, -1, nullptr, 0, nullptr, nullptr);
+        if (utf8 - 1 > 32 || wcschr(v, L'"')) return T(L"SSID: höchstens 32 Byte, ohne Anführungszeichen.");
+        r.hasSsid = true;
+        StrCopy(r.ssid, kSsidLen, v);
+    }
+    if (GetText(GetDlgItem(h, IDC_F_BSSID), v, kDnsLen)) {
+        if (!ParseMac(v, r.bssid) || MacIsZero(r.bssid)) return T(L"BSSID: Format aa:bb:cc:dd:ee:ff");
+        r.hasBssid = true;
+    }
+    if (GetText(GetDlgItem(h, IDC_F_MAC), v, kDnsLen)) {
+        if (!ParseMac(v, r.gwMac) || MacIsZero(r.gwMac)) return T(L"Gateway-MAC: Format aa:bb:cc:dd:ee:ff");
+        r.hasMac = true;
+    }
+    if (GetText(GetDlgItem(h, IDC_F_DNS), v, kDnsLen)) {
+        if (!IsValidDnsSuffix(v)) return T(L"DNS-Suffix: nur A–Z, a–z, 0–9, Punkt und Bindestrich.");
+        r.hasDns = true;
+        StrCopy(r.dnsSuffix, kDnsLen, v);
+    }
+    const LRESULT sel = SendMessageW(GetDlgItem(h, IDC_F_TUNNEL), CB_GETCURSEL, 0, 0);
+    if (sel <= 0) {
+        r.tunnel = kNoTunnel;
+    } else {
+        wchar_t name[kNameLen];
+        if (SendMessageW(GetDlgItem(h, IDC_F_TUNNEL), CB_GETLBTEXTLEN, static_cast<WPARAM>(sel), 0) >= kNameLen) return T(L"Zu viele Tunnel.");
+        SendMessageW(GetDlgItem(h, IDC_F_TUNNEL), CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(name));
+        r.tunnel = AddTunnel(cfg, name);
+        if (r.tunnel < 0) return T(L"Zu viele Tunnel.");
+    }
+    if (!RuleStrongEnough(r))
+        return r.tunnel == kNoTunnel
+                   ? T(L"Ein vertrautes Netz (kein Tunnel) braucht die Gateway-MAC und zusätzlich DNS-Suffix, SSID oder BSSID. Ein WLAN-Name allein kann von jedem nachgeahmt werden.")
+                   : T(L"Bitte mindestens ein Merkmal angeben.");
+    out = r;
+    return nullptr;
+}
+
+// Prueft eine gespeicherte Regel (fuer "Übernehmen"): gleiche Regeln wie das Formular.
+bool RuleValid(const Config& c, int i) {
+    if (!IsValidRuleName(c.rules[i].name) || !RuleStrongEnough(c.rules[i])) return false;
+    for (int k = 0; k < c.ruleCount; ++k)
+        if (k != i && StrIEq(c.rules[k].name, c.rules[i].name)) return false;
+    return true;
+}
+
+// Eindeutiger Name: bei Kollision -2, -3, ... anhaengen.
+void MakeUniqueName(Rule& r, const Config& c) {
+    if (!r.name[0]) StrCopy(r.name, kRuleLen, L"regel");
+    wchar_t base[kRuleLen];
+    StrCopy(base, kRuleLen, r.name);
+    for (int n = 2; n < 100; ++n) {
+        bool taken = false;
+        for (int i = 0; i < c.ruleCount && !taken; ++i) taken = StrIEq(c.rules[i].name, r.name);
+        if (!taken) return;
+        wchar_t suffix[8];
+        swprintf_s(suffix, _countof(suffix), L"-%d", n);
+        base[kRuleLen - 1 - StrLen(suffix)] = 0;   // Platz fuer die Endung
+        swprintf_s(r.name, kRuleLen, L"%ls%ls", base, suffix);
+    }
+}
+
+// ---- Seiten, Sichtbarkeit
+
+const int kTunnelIds[] = { IDC_STATUS, IDC_INSTALL, IDC_TUNLIST, IDC_CONNECT, IDC_DISCONNECT, IDC_AUTO,
+                           IDC_IMPORT, IDC_CLIP, IDC_EDIT, IDC_REMOVE };
+const int kRuleIds[] = { IDC_DEFLBL, IDC_DEFAULT, IDC_RULES, IDC_RNEW, IDC_TRUST, IDC_RUP, IDC_RDOWN };
+const int kDetailIds[] = { IDC_RDEL, IDC_L_NAME, IDC_F_NAME, IDC_L_TYPE, IDC_F_TYPE, IDC_L_SSID, IDC_F_SSID,
+                           IDC_L_BSSID, IDC_F_BSSID, IDC_L_MAC, IDC_F_MAC, IDC_L_DNS, IDC_F_DNS, IDC_L_TUNNEL, IDC_F_TUNNEL };
+const int kOptIds[] = { IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_NETINFO };
+const int kBarIds[] = { IDC_DISCARD, IDC_APPLY };
+
+// Steuerelemente, die auf einer weissen Karte liegen (Hintergrund fuer WM_CTLCOLORSTATIC)
+bool OnCard(int id) {
+    if (id == IDC_DEFLBL || id == IDC_DEFAULT || id == IDC_F_HINT) return true;
+    for (int k : kDetailIds) if (k == id) return true;
+    for (int k : kOptIds) if (k == id) return true;
+    return false;
+}
+
+void UpdateButtons();
+void LoadRuleFields(bool force);
+
+void ShowPage(int page) {
+    g_page = page;
+    for (int id : kTunnelIds) ShowWindow(Item(id), page == 0 ? SW_SHOW : SW_HIDE);
+    for (int id : kRuleIds) ShowWindow(Item(id), page == 1 ? SW_SHOW : SW_HIDE);
+    const bool detail = page == 1 && g_ruleSel >= 0 && g_ruleSel < g_edit.ruleCount;
+    for (int id : kDetailIds) ShowWindow(Item(id), detail ? SW_SHOW : SW_HIDE);
+    ShowWindow(Item(IDC_F_HINT), page == 1 ? SW_SHOW : SW_HIDE);
+    for (int id : kOptIds) ShowWindow(Item(id), page == 2 ? SW_SHOW : SW_HIDE);
+    for (int id : kBarIds) ShowWindow(Item(id), page != 0 ? SW_SHOW : SW_HIDE);
+    UpdateButtons();   // u. a. "Dienst installieren" nur auf der Tunnel-Seite
+    RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+// ---- Inhalt
+
+void FillTunnels() {
+    HWND lv = Item(IDC_TUNLIST);
+    EnsureRows(lv, g_m.nTun);
+    for (int i = 0; i < g_m.nTun; ++i) {
+        const TunInfo& t = g_m.tun[i];
+        wchar_t rx[32] = L"", tx[32] = L"", use[256] = L"";
+        if (t.state == static_cast<int>(TState::Running)) { FormatBytes(t.rx, rx, _countof(rx)); FormatBytes(t.tx, tx, _countof(tx)); }
+        const Config& c = g_m.cfg;
+        if (c.defaultTunnel >= 0 && StrIEq(c.tunnels[c.defaultTunnel], t.name)) Appendf(use, _countof(use), T(L"Standard (unbekannte Netze)"));
+        for (int r = 0; r < c.ruleCount; ++r)
+            if (c.rules[r].tunnel >= 0 && StrIEq(c.tunnels[c.rules[r].tunnel], t.name))
+                Appendf(use, _countof(use), T(L"%lsRegel %ls"), use[0] ? L", " : L"", c.rules[r].name);
+        SetCell(lv, i, 0, t.name);
+        SetCell(lv, i, 1, StateText(t.state));
+        SetCell(lv, i, 2, rx);
+        SetCell(lv, i, 3, tx);
+        SetCell(lv, i, 4, use);
+    }
+}
+
+// Regelliste: Eintraege nur aendern, wo sich der Name geaendert hat (kein Flackern, Auswahl bleibt).
+void FillRules() {
+    HWND lb = Item(IDC_RULES);
+    int have = static_cast<int>(SendMessageW(lb, LB_GETCOUNT, 0, 0));
+    while (have > g_edit.ruleCount) SendMessageW(lb, LB_DELETESTRING, static_cast<WPARAM>(--have), 0);
+    for (int i = 0; i < g_edit.ruleCount; ++i) {
+        wchar_t cur[kRuleLen + 8] = L"";
+        if (i < have && SendMessageW(lb, LB_GETTEXTLEN, static_cast<WPARAM>(i), 0) < static_cast<LRESULT>(_countof(cur)))
+            SendMessageW(lb, LB_GETTEXT, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(cur));
+        if (i < have && wcscmp(cur, g_edit.rules[i].name) == 0) continue;
+        if (i < have) SendMessageW(lb, LB_DELETESTRING, static_cast<WPARAM>(i), 0);
+        SendMessageW(lb, LB_INSERTSTRING, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(g_edit.rules[i].name));
+        if (i >= have) ++have;
+    }
+    if (g_ruleSel >= g_edit.ruleCount) g_ruleSel = g_edit.ruleCount - 1;
+    if (g_ruleSel < 0 && g_edit.ruleCount > 0) g_ruleSel = 0;
+    if (SendMessageW(lb, LB_GETCURSEL, 0, 0) != g_ruleSel) SendMessageW(lb, LB_SETCURSEL, static_cast<WPARAM>(g_ruleSel), 0);
+    InvalidateRect(lb, nullptr, FALSE);   // Untertitel ("trifft jetzt zu") kann sich geaendert haben
+}
+
+void FillOptions() {
+    const wchar_t* def = g_edit.defaultTunnel >= 0 ? g_edit.tunnels[g_edit.defaultTunnel] : L"";
+    FillTunnelChoices(Item(IDC_DEFAULT), g_edit, false, def);
+    SendMessageW(Item(IDC_NONET), BM_SETCHECK, g_edit.noNetworkOn ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(Item(IDC_CAPTIVE), BM_SETCHECK, g_edit.captiveWait ? BST_CHECKED : BST_UNCHECKED, 0);
+    wchar_t v[16];
+    swprintf_s(v, _countof(v), L"%u", g_edit.debounceMs);
+    g_filling = true;
+    SetTextIfChanged(Item(IDC_DEBOUNCE), v);
+    g_filling = false;
+}
+
+void ShowRuleHint() {
+    SetTextIfChanged(Item(IDC_F_HINT),
+                     g_ruleErr[0] ? g_ruleErr
+                     : (g_ruleSel >= 0 ? T(L"Alle ausgefüllten Merkmale müssen passen. Ein vertrautes Netz (kein Tunnel) braucht die Gateway-MAC und zusätzlich DNS-Suffix, SSID oder BSSID; die BSSID bindet an einen einzelnen Access Point.")
+                                       : T(L"Regel links auswählen oder neu anlegen.")));
+    InvalidateRect(Item(IDC_F_HINT), nullptr, TRUE);   // Farbe (Fehler orange) kann wechseln
+}
+
+// Felder der gewaehlten Regel setzen. force = auch wenn der Benutzer gerade bearbeitet.
+void LoadRuleFields(bool force) {
+    if (g_dirty && !force) return;
+    const bool has = g_ruleSel >= 0 && g_ruleSel < g_edit.ruleCount;
+    if (g_page == 1)
+        for (int id : kDetailIds) ShowWindow(Item(id), has ? SW_SHOW : SW_HIDE);
+    g_filling = true;
+    if (has) {
+        const Rule& r = g_edit.rules[g_ruleSel];
+        wchar_t mac[24];
+        SetTextIfChanged(Item(IDC_F_NAME), r.name);
+        HWND type = Item(IDC_F_TYPE);
+        int typeSel = 0;
+        if (r.hasKind) for (int i = 0; i < 4; ++i) if (kKinds[i] == r.kind) typeSel = i + 1;
+        if (SendMessageW(type, CB_GETCURSEL, 0, 0) != typeSel) SendMessageW(type, CB_SETCURSEL, static_cast<WPARAM>(typeSel), 0);
+        SetTextIfChanged(Item(IDC_F_SSID), r.hasSsid ? r.ssid : L"");
+        mac[0] = 0;
+        if (r.hasBssid) MacToStr(r.bssid, mac, _countof(mac));
+        SetTextIfChanged(Item(IDC_F_BSSID), mac);
+        mac[0] = 0;
+        if (r.hasMac) MacToStr(r.gwMac, mac, _countof(mac));
+        SetTextIfChanged(Item(IDC_F_MAC), mac);
+        SetTextIfChanged(Item(IDC_F_DNS), r.hasDns ? r.dnsSuffix : L"");
+        FillTunnelChoices(Item(IDC_F_TUNNEL), g_edit, true, r.tunnel >= 0 ? g_edit.tunnels[r.tunnel] : nullptr);
+        // gespeicherte Regel pruefen (eine neue, leere Regel zeigt gleich, was fehlt)
+        Rule tmp;
+        const wchar_t* err = ReadRuleFields(g_main, g_edit, g_ruleSel, tmp);
+        StrCopy(g_ruleErr, _countof(g_ruleErr), err ? err : L"");
+    } else {
+        g_ruleErr[0] = 0;
+    }
+    g_filling = false;
+    ShowRuleHint();
+    InvalidateRect(g_main, &g_rcDetail, FALSE);   // Titel der Karte
+}
+
+void UpdateButtons() {
+    const int t = SelectedIndex(IDC_TUNLIST);
+    const bool conn = g_m.connected;
+    const bool sel = t >= 0 && t < g_m.nTun;
+    const bool selRunning = sel && g_m.tun[t].state == static_cast<int>(TState::Running);
+    EnableWindow(Item(IDC_CONNECT), conn && sel && !selRunning && g_m.tun[t].state != static_cast<int>(TState::Missing));
+    EnableWindow(Item(IDC_DISCONNECT), conn && AnyRunning());
+    EnableWindow(Item(IDC_AUTO), conn && !StrEq(g_m.mode, L"auto"));
+    SetTextIfChanged(Item(IDC_AUTO), StrEq(g_m.mode, L"paused") ? T(L"Pause beenden") : T(L"Automatik"));
+    EnableWindow(Item(IDC_EDIT), sel);
+    EnableWindow(Item(IDC_REMOVE), sel);
+    const int r = g_ruleSel;
+    const bool full = g_edit.ruleCount >= kMaxRules;
+    EnableWindow(Item(IDC_RUP), r > 0);
+    EnableWindow(Item(IDC_RDOWN), r >= 0 && r + 1 < g_edit.ruleCount);
+    EnableWindow(Item(IDC_RNEW), !full);
+    EnableWindow(Item(IDC_TRUST), !full && conn && g_m.nIf > 0);
+    EnableWindow(Item(IDC_APPLY), g_dirty);
+    EnableWindow(Item(IDC_DISCARD), g_dirty);
+    ShowWindow(Item(IDC_INSTALL), (g_page == 0 && !g_m.installed) ? SW_SHOW : SW_HIDE);
+    InvalidateRect(g_main, &g_rcBar, FALSE);   // Hinweis "Ungespeicherte Änderungen"
+}
+
+void UpdateUi() {
+    // Statuszeile (Seite Tunnel)
+    wchar_t s[1200] = L"";
+    if (!WireGuardInstalled()) {
+        Appendf(s, _countof(s), T(L"WireGuard für Windows fehlt – bitte installieren: https://www.wireguard.com/install/"));
+    } else if (!g_m.installed) {
+        Appendf(s, _countof(s), T(L"Der Dienst WG-AutoSwitch ist nicht installiert. Ohne Dienst gibt es keine Automatik."));
+    } else if (!g_m.connected) {
+        Appendf(s, _countof(s), T(L"Dienst nicht erreichbar (gestoppt?). Ereignisanzeige › Anwendung, Quelle WgAutoSwitch."));
+    } else {
+        Appendf(s, _countof(s), T(L"Aktiv: %ls"), g_m.target[0] ? g_m.target : T(L"kein Tunnel"));
+        if (StrEq(g_m.mode, L"paused")) {
+            wchar_t t[16];
+            FormatLocalTime(g_m.pausedUntil, t, _countof(t));
+            Appendf(s, _countof(s), T(L"   ·   Automatik pausiert bis %ls"), t);
+        } else if (StrEq(g_m.mode, L"manual")) {
+            Appendf(s, _countof(s), T(L"   ·   manuell bis zum nächsten Netzwechsel"));
+        } else {
+            Appendf(s, _countof(s), T(L"   ·   Automatik aktiv"));
+        }
+        if (g_m.captive) Appendf(s, _countof(s), T(L"   ·   wartet auf Captive-Portal-Anmeldung"));
+        if (g_m.failsafe) Appendf(s, _countof(s), T(L"   ·   Fail-safe"));
+    }
+    SetTextIfChanged(Item(IDC_STATUS), s);
+
+    // Erkannte Merkmale (Seite Verhalten)
+    wchar_t n[2400] = L"";
+    if (g_m.connected && !g_m.cfgValid) Appendf(n, _countof(n), T(L"⚠ Konfiguration ungültig: %ls\r\n"), g_m.cfgErr);
+    if (g_m.connected && g_m.nIf == 0) Appendf(n, _countof(n), T(L"Kein Netz verbunden.\r\n"));
+    for (int i = 0; i < g_m.nIf; ++i) {
+        const IfInfo& f = g_m.ifs[i];
+        wchar_t mac[24], bssid[24];
+        MacToStr(f.gwMac, mac, _countof(mac));
+        MacToStr(f.bssid, bssid, _countof(bssid));
+        Appendf(n, _countof(n), L"%ls «%ls»", KindName(f.kind), f.alias);
+        if (f.kind == IfKind::Wifi) Appendf(n, _countof(n), L"  ·  SSID %ls  ·  BSSID %ls", f.hasSsid ? f.ssid : T(L"(nicht lesbar)"), f.hasBssid ? bssid : L"–");
+        Appendf(n, _countof(n), L"  ·  Gateway %ls  ·  DNS %ls\r\n      → %ls%ls\r\n", f.hasMac ? mac : T(L"(nicht ermittelbar)"),
+                f.dnsSuffix[0] ? f.dnsSuffix : L"–", g_m.ifRule[i][0] ? T(L"Regel ") : T(L"unbekannt, Standardtunnel"),
+                g_m.ifRule[i]);
+    }
+    if (g_m.connected) Appendf(n, _countof(n), T(L"Konnektivität: %ls"), ConnName(static_cast<Connectivity>(g_m.conn)));
+    SetTextIfChanged(Item(IDC_NETINFO), n);
+
+    FillTunnels();
+    if (!g_dirty) { FillRules(); FillOptions(); LoadRuleFields(false); }
+    else InvalidateRect(Item(IDC_RULES), nullptr, FALSE);
+    UpdateButtons();
+    InvalidateRect(g_main, &g_rcTile, FALSE);   // Status-Kachel
+}
+
+// ---- Anordnung
+
+void Layout() {
+    RECT rc;
+    GetClientRect(g_main, &rc);
+    const int W = rc.right, H = rc.bottom;
+    const int nav = S(kNavW), m = S(12);
+    // Navigation
+    g_rcTile = { m, m, nav - m, m + S(64) };
+    const int navIds[] = { IDC_NAV_TUN, IDC_NAV_RULES, IDC_NAV_OPTS };
+    for (int i = 0; i < 3; ++i) Move(navIds[i], m, g_rcTile.bottom + S(16) + i * S(44), nav - 2 * m, S(40));
+
+    // Seite
+    const int x = nav + S(16), w = W - x - S(28), top = S(16);
+    g_rcHead = { x, top, x + w, top + S(44) };
+    const int y0 = g_rcHead.bottom + S(12);
+    const int bh = S(30), gap = S(8);
+    g_rcBar = { x, H - S(20) - S(34), x + w, H - S(20) };
+    Move(IDC_APPLY, x + w - S(170), g_rcBar.top + S(2), S(170), bh);
+    Move(IDC_DISCARD, x + w - S(170) - gap - S(110), g_rcBar.top + S(2), S(110), bh);
+
+    // Tunnel
+    Move(IDC_STATUS, x, y0, w - S(176), S(40));
+    Move(IDC_INSTALL, x + w - S(166), y0, S(166), bh);
+    const int btnY = H - S(20) - bh, listY = y0 + S(48);
+    Move(IDC_TUNLIST, x, listY, w, btnY - S(10) - listY);
+    int bx = x;
+    const int ids1[] = { IDC_CONNECT, IDC_DISCONNECT, IDC_AUTO };
+    for (int id : ids1) { Move(id, bx, btnY, S(110), bh); bx += S(110) + gap; }
+    bx = x + w;
+    const int ids2[] = { IDC_REMOVE, IDC_EDIT, IDC_CLIP, IDC_IMPORT };
+    const int w2[] = { 96, 110, 160, 120 };
+    for (int i = 0; i < 4; ++i) { bx -= S(w2[i]); Move(ids2[i], bx, btnY, S(w2[i]), bh); bx -= gap; }
+
+    // Regeln: Karte "Alle anderen Netze"
+    g_rcDefCard = { x, y0, x + w, y0 + S(64) };
+    Move(IDC_DEFAULT, x + w - S(16) - S(190), y0 + S(18), S(190), S(240));
+    Move(IDC_DEFLBL, x + w - S(16) - S(190) - S(8) - S(120), y0 + S(22), S(120), S(20));
+    // Liste und Formular nebeneinander
+    const int cy = g_rcDefCard.bottom + S(12), ch = g_rcBar.top - S(12) - cy;
+    const int lw = w * 2 / 5 > S(340) ? w * 2 / 5 : S(340);
+    g_rcListCard = { x, cy, x + lw, cy + ch };
+    g_rcDetail = { x + lw + S(12), cy, x + w, cy + ch };
+    const int lh = S(32);   // Kopfzeile der Liste
+    Move(IDC_RULES, x + 1, cy + lh, lw - 2, ch - lh - S(48));
+    SendMessageW(Item(IDC_RULES), LB_SETITEMHEIGHT, 0, S(52));
+    const int rbY = cy + ch - S(40);
+    Move(IDC_RDOWN, x + lw - S(10) - S(34), rbY, S(34), bh);
+    Move(IDC_RUP, x + lw - S(10) - 2 * S(34) - S(6), rbY, S(34), bh);
+    const int freeW = lw - S(20) - 2 * S(34) - S(6) - S(12) - gap;
+    Move(IDC_RNEW, x + S(10), rbY, freeW / 2, bh);
+    Move(IDC_TRUST, x + S(10) + freeW / 2 + gap, rbY, freeW - freeW / 2, bh);
+    const int dx = g_rcDetail.left + S(18), dw = g_rcDetail.right - g_rcDetail.left - S(36);
+    Move(IDC_RDEL, g_rcDetail.right - S(18) - S(96), cy + S(12), S(96), bh);
+    const int labels[] = { IDC_L_NAME, IDC_L_TYPE, IDC_L_SSID, IDC_L_BSSID, IDC_L_MAC, IDC_L_DNS, IDC_L_TUNNEL };
+    const int fields[] = { IDC_F_NAME, IDC_F_TYPE, IDC_F_SSID, IDC_F_BSSID, IDC_F_MAC, IDC_F_DNS, IDC_F_TUNNEL };
+    const int lblW = S(150);
+    int fy = cy + S(56);
+    for (int i = 0; i < 7; ++i) {
+        Move(labels[i], dx, fy + S(4), lblW - S(8), S(20));
+        const bool combo = fields[i] == IDC_F_TYPE || fields[i] == IDC_F_TUNNEL;
+        Move(fields[i], dx + lblW, fy, dw - lblW, combo ? S(240) : S(26));
+        fy += S(36);
+    }
+    const int hintH = g_rcDetail.bottom - S(14) - fy - S(6);
+    Move(IDC_F_HINT, dx, fy + S(6), dw, hintH > S(40) ? hintH : S(40));
+
+    // Verhalten
+    g_rcOptCard = { x, y0, x + w, y0 + S(140) };
+    Move(IDC_NONET, x + S(18), y0 + S(16), w - S(36), S(24));
+    Move(IDC_CAPTIVE, x + S(18), y0 + S(52), w - S(36), S(24));
+    Move(IDC_DEBLBL, x + S(18), y0 + S(94), S(200), S(20));
+    Move(IDC_DEBOUNCE, x + S(18) + S(200), y0 + S(90), S(80), S(26));
+    g_rcNetCard = { x, g_rcOptCard.bottom + S(12) + S(28), x + w, g_rcBar.top - S(12) };
+    Move(IDC_NETINFO, x + S(18), g_rcNetCard.top + S(14), w - S(36), g_rcNetCard.bottom - g_rcNetCard.top - S(28));
+
+    // Verschoben wurde ohne Neuzeichnen; jetzt alles einmal neu, auch die Kindfenster.
+    RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+// ---- Zeichnen
+
+void PaintMain(HDC dc, const RECT& client) {
+    FillRect(dc, &client, g_brBg);
+
+    // Status-Kachel (gleiche Ableitung wie das Flyout)
+    FlyState fs;
+    BuildFlyState(fs);
+    FillRound(dc, g_rcTile, S(10), fs.card, fs.card);
+    DrawShield(dc, g_rcTile.left + S(12), g_rcTile.top + S(20), S(24), RGB(0xFF, 0xFF, 0xFF));
+    RECT r = { g_rcTile.left + S(46), g_rcTile.top + S(10), g_rcTile.right - S(10), g_rcTile.top + S(34) };
+    DrawTextIn(dc, g_fontBold, RGB(0xFF, 0xFF, 0xFF), r, fs.head, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    r = { g_rcTile.left + S(46), g_rcTile.top + S(34), g_rcTile.right - S(10), g_rcTile.bottom - S(8) };
+    DrawTextIn(dc, g_fontSmall, RGB(0xFF, 0xFF, 0xFF), r, fs.reason, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // Ueberschrift
+    const wchar_t* heads[] = { T(L"Tunnel"), T(L"Regeln"), T(L"Verhalten") };
+    DrawTextIn(dc, g_fontHead, fc::Text, g_rcHead, heads[g_page], DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    if (g_page == 1) {
+        FillRound(dc, g_rcDefCard, S(8), fc::Surface, fc::Border);
+        r = { g_rcDefCard.left + S(18), g_rcDefCard.top + S(12), g_rcDefCard.right - S(360), g_rcDefCard.top + S(32) };
+        DrawTextIn(dc, g_fontBold, fc::Text, r, T(L"Alle anderen Netze"), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        r = { g_rcDefCard.left + S(18), g_rcDefCard.top + S(32), g_rcDefCard.right - S(360), g_rcDefCard.bottom - S(10) };
+        DrawTextIn(dc, g_fontSmall, fc::Text2, r, T(L"Mobilfunk, Hotspots, offenes WLAN, jedes unbekannte Netz"),
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        FillRound(dc, g_rcListCard, S(8), fc::Surface, fc::Border);
+        r = { g_rcListCard.left + S(14), g_rcListCard.top, g_rcListCard.right - S(14), g_rcListCard.top + S(32) };
+        DrawTextIn(dc, g_fontSmall, fc::Text2, r, T(L"Von oben nach unten · erste passende gilt"), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT line = { g_rcListCard.left + 1, g_rcListCard.top + S(32) - 1, g_rcListCard.right - 1, g_rcListCard.top + S(32) };
+        HBRUSH lb = CreateSolidBrush(fc::Divider);
+        FillRect(dc, &line, lb);
+        DeleteObject(lb);
+
+        FillRound(dc, g_rcDetail, S(8), fc::Surface, fc::Border);
+        const bool has = g_ruleSel >= 0 && g_ruleSel < g_edit.ruleCount;
+        r = { g_rcDetail.left + S(18), g_rcDetail.top + S(12), g_rcDetail.right - S(130), g_rcDetail.top + S(42) };
+        DrawTextIn(dc, g_fontBold, fc::Text, r, has ? g_edit.rules[g_ruleSel].name : T(L"Keine Regel ausgewählt"),
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (g_page == 2) {
+        FillRound(dc, g_rcOptCard, S(8), fc::Surface, fc::Border);
+        r = { g_rcNetCard.left, g_rcNetCard.top - S(28), g_rcNetCard.right, g_rcNetCard.top - S(4) };
+        DrawTextIn(dc, g_fontBold, fc::Text, r, T(L"Erkannte Merkmale des aktuellen Netzes"), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        FillRound(dc, g_rcNetCard, S(8), fc::Surface, fc::Border);
+    }
+    if (g_page != 0 && g_dirty) {
+        r = { g_rcBar.left, g_rcBar.top, g_rcBar.right - S(300), g_rcBar.bottom };
+        DrawTextIn(dc, g_font, fc::Orange, r, T(L"● Ungespeicherte Änderungen"), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
+// Navigation und Regelliste zeichnen sich selbst.
+void DrawMainItem(const DRAWITEMSTRUCT* d) {
+    HDC dc = d->hDC;
+    const RECT r = d->rcItem;
+    const int id = static_cast<int>(d->CtlID);
+    const bool focus = (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT);
+    if (id == IDC_RULES) {
+        const bool selected = (d->itemState & ODS_SELECTED) != 0;
+        HBRUSH b = CreateSolidBrush(selected ? fc::BlueSoft : fc::Surface);
+        FillRect(dc, &r, b);
+        DeleteObject(b);
+        if (d->itemID == static_cast<UINT>(-1) || static_cast<int>(d->itemID) >= g_edit.ruleCount) return;
+        const Rule& rule = g_edit.rules[d->itemID];
+        bool active = false;
+        for (int k = 0; k < g_m.nIf; ++k) active = active || StrIEq(g_m.ifRule[k], rule.name);
+        wchar_t sub[160];
+        swprintf_s(sub, _countof(sub), L"%ls · %ls%ls", rule.hasKind ? KindName(rule.kind) : T(L"beliebig"),
+                   rule.tunnel == kNoTunnel ? T(L"kein Tunnel") : g_edit.tunnels[rule.tunnel], active ? T(L" · trifft jetzt zu") : L"");
+        RECT tr = { r.left + S(14), r.top + S(7), r.right - S(10), r.top + S(27) };
+        DrawTextIn(dc, selected ? g_fontBold : g_font, fc::Text, tr, rule.name, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        tr = { r.left + S(14), r.top + S(27), r.right - S(10), r.bottom - S(6) };
+        DrawTextIn(dc, g_fontSmall, active || selected ? fc::Blue : fc::Text2, tr, sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT line = { r.left, r.bottom - 1, r.right, r.bottom };
+        HBRUSH lb = CreateSolidBrush(fc::Divider);
+        FillRect(dc, &line, lb);
+        DeleteObject(lb);
+    } else if (id >= IDC_NAV_TUN && id <= IDC_NAV_OPTS) {   // Navigation
+        const int page = id - IDC_NAV_TUN;
+        const bool cur = page == g_page;
+        const bool pressed = (d->itemState & ODS_SELECTED) != 0;
+        FillRect(dc, &r, g_brBg);
+        if (cur || pressed) FillRound(dc, r, S(6), fc::Divider, fc::Divider);
+        if (cur) {   // blauer Balken links wie in den Windows-Einstellungen
+            const int mid = (r.top + r.bottom) / 2;
+            const RECT bar = { r.left, mid - S(8), r.left + S(3), mid + S(8) };
+            FillRound(dc, bar, S(1), fc::Blue, fc::Blue);
+        }
+        wchar_t text[64];
+        GetWindowTextW(d->hwndItem, text, _countof(text));
+        RECT tr = { r.left + S(16), r.top, r.right - S(8), r.bottom };
+        DrawTextIn(dc, cur ? g_fontBold : g_font, fc::Text, tr, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    if (focus) {
+        RECT fr = r;
+        InflateRect(&fr, -S(2), -S(2));
+        DrawFocusRect(dc, &fr);
+    }
+}
+
+// ---- Erzeugen
+
+void CreateMainControls() {
+    CreateMainFonts();
+    // Erzeugungsreihenfolge = Tab-Reihenfolge
+    Ctl(g_main, WC_BUTTONW, T(L"Tunnel"), BS_OWNERDRAW | WS_TABSTOP, IDC_NAV_TUN);
+    Ctl(g_main, WC_BUTTONW, T(L"Regeln"), BS_OWNERDRAW | WS_TABSTOP, IDC_NAV_RULES);
+    Ctl(g_main, WC_BUTTONW, T(L"Verhalten"), BS_OWNERDRAW | WS_TABSTOP, IDC_NAV_OPTS);
+
+    const DWORD lvStyle = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP;
+    Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_STATUS);
+    Ctl(g_main, WC_BUTTONW, T(L"Dienst installieren …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_INSTALL);
+    HWND lv = Ctl(g_main, WC_LISTVIEWW, L"", lvStyle, IDC_TUNLIST, WS_EX_CLIENTEDGE);
+    SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    Ctl(g_main, WC_BUTTONW, T(L"Verbinden"), BS_PUSHBUTTON | WS_TABSTOP, IDC_CONNECT);
+    Ctl(g_main, WC_BUTTONW, T(L"Trennen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_DISCONNECT);
+    Ctl(g_main, WC_BUTTONW, T(L"Automatik"), BS_PUSHBUTTON | WS_TABSTOP, IDC_AUTO);
+    Ctl(g_main, WC_BUTTONW, T(L"Importieren …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_IMPORT);
+    Ctl(g_main, WC_BUTTONW, T(L"Aus Zwischenablage …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_CLIP);
+    Ctl(g_main, WC_BUTTONW, T(L"Bearbeiten …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_EDIT);
+    Ctl(g_main, WC_BUTTONW, T(L"Entfernen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_REMOVE);
+
+    Ctl(g_main, L"STATIC", T(L"Standardtunnel:"), SS_RIGHT, IDC_DEFLBL);
+    Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_DEFAULT);
+    Ctl(g_main, WC_LISTBOXW, L"", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP, IDC_RULES);
+    Ctl(g_main, WC_BUTTONW, T(L"+ Neue Regel"), BS_PUSHBUTTON | WS_TABSTOP, IDC_RNEW);
+    Ctl(g_main, WC_BUTTONW, T(L"Aus aktuellem Netz"), BS_PUSHBUTTON | WS_TABSTOP, IDC_TRUST);
+    Ctl(g_main, WC_BUTTONW, L"▲", BS_PUSHBUTTON | WS_TABSTOP, IDC_RUP);
+    Ctl(g_main, WC_BUTTONW, L"▼", BS_PUSHBUTTON | WS_TABSTOP, IDC_RDOWN);
+    Ctl(g_main, WC_BUTTONW, T(L"Löschen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_RDEL);
+    struct Row { int lbl, field; const wchar_t* text; };
+    const Row rows[] = { { IDC_L_NAME, IDC_F_NAME, T(L"Name:") }, { IDC_L_TYPE, IDC_F_TYPE, T(L"Netztyp:") },
+                         { IDC_L_SSID, IDC_F_SSID, T(L"WLAN-Name (SSID):") }, { IDC_L_BSSID, IDC_F_BSSID, T(L"Access Point (BSSID):") },
+                         { IDC_L_MAC, IDC_F_MAC, T(L"Gateway-MAC:") }, { IDC_L_DNS, IDC_F_DNS, T(L"DNS-Suffix:") },
+                         { IDC_L_TUNNEL, IDC_F_TUNNEL, T(L"Wenn passend:") } };
+    for (const Row& row : rows) {
+        Ctl(g_main, L"STATIC", row.text, SS_LEFT, row.lbl);
+        if (row.field == IDC_F_TYPE || row.field == IDC_F_TUNNEL)
+            Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, row.field);
+        else
+            Ctl(g_main, WC_EDITW, L"", ES_AUTOHSCROLL | WS_TABSTOP, row.field, WS_EX_CLIENTEDGE);
+    }
+    const wchar_t* types[] = { T(L"(beliebig)"), T(L"LAN"), T(L"WLAN"), T(L"Mobilfunk"), T(L"Andere") };
+    for (const wchar_t* t : types) SendMessageW(Item(IDC_F_TYPE), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
+    Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_F_HINT);
+
+    Ctl(g_main, WC_BUTTONW, T(L"Ohne Netz Tunnel an"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_NONET);
+    Ctl(g_main, WC_BUTTONW, T(L"Captive Portal abwarten"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_CAPTIVE);
+    Ctl(g_main, L"STATIC", T(L"Entprellung ms:"), SS_LEFT, IDC_DEBLBL);
+    Ctl(g_main, WC_EDITW, L"", ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP, IDC_DEBOUNCE, WS_EX_CLIENTEDGE);
+    Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_NETINFO);
+
+    Ctl(g_main, WC_BUTTONW, T(L"Verwerfen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_DISCARD);
+    Ctl(g_main, WC_BUTTONW, T(L"Übernehmen (Admin)"), BS_PUSHBUTTON | WS_TABSTOP, IDC_APPLY);
+    SetupColumns();
+    g_built = true;
+}
+
+// =====================================================================================
+// Verwaltungsfenster: Aktionen
+// =====================================================================================
+
+void MarkDirty() {
+    g_dirty = true;
+    FillRules();
+    UpdateButtons();
+    InvalidateRect(g_main, &g_rcDetail, FALSE);
+}
+
+// Vorlage aus der ersten verbundenen Schnittstelle (fuer "Aus aktuellem Netz" / Flyout "Als vertraut speichern").
+Rule RuleFromCurrentNetwork(bool trusted) {
+    Rule r;
+    ZeroBytes(&r, sizeof r);
+    const IfInfo* f = nullptr;
+    for (int i = 0; i < g_m.nIf && !f; ++i) if (!g_m.ifRule[i][0]) f = &g_m.ifs[i];   // erstes unbekanntes Netz
+    if (!f && g_m.nIf > 0) f = &g_m.ifs[0];
+    r.tunnel = trusted ? kNoTunnel : g_edit.defaultTunnel;
+    if (!f) return r;
+    // Name: SSID bzw. DNS-Suffix in erlaubte Zeichen umwandeln
+    const wchar_t* base = f->hasSsid ? f->ssid : f->dnsSuffix[0] ? f->dnsSuffix : (f->kind == IfKind::Ethernet ? L"lan" : L"netz");
+    int o = 0;
+    for (const wchar_t* p = base; *p && o < kRuleLen - 1; ++p) {
+        const wchar_t c = *p;
+        const bool ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L'_' || c == L'.' || c == L'-';
+        r.name[o++] = ok ? c : L'-';
+    }
+    r.name[o] = 0;
+    r.hasKind = true;
+    r.kind = f->kind;
+    if (f->hasMac) { r.hasMac = true; memcpy(r.gwMac, f->gwMac, 6); }
+    if (f->dnsSuffix[0] && IsValidDnsSuffix(f->dnsSuffix)) { r.hasDns = true; StrCopy(r.dnsSuffix, kDnsLen, f->dnsSuffix); }
+    if (f->hasSsid) { r.hasSsid = true; StrCopy(r.ssid, kSsidLen, f->ssid); }
+    return r;
+}
+
+// Ungueltige Eingabe in der gewaehlten Regel: erst korrigieren, dann woanders hin.
+bool RuleFormBlocked() {
+    if (!g_ruleErr[0]) return false;
+    MessageBeep(MB_ICONWARNING);
+    SetFocus(Item(IDC_F_NAME));
+    return true;
+}
+
+void SelectRule(int i) {
+    g_ruleSel = i;
+    SendMessageW(Item(IDC_RULES), LB_SETCURSEL, static_cast<WPARAM>(i), 0);
+    LoadRuleFields(true);
+    UpdateButtons();
+}
+
+void AddRule(Rule r) {
+    if (g_edit.ruleCount >= kMaxRules) { Msg(g_main, T(L"Maximal 32 Regeln."), MB_ICONWARNING); return; }
+    if (RuleFormBlocked()) return;
+    MakeUniqueName(r, g_edit);
+    g_edit.rules[g_edit.ruleCount++] = r;
+    g_dirty = true;
+    if (g_page != 1) ShowPage(1);
+    FillRules();
+    SelectRule(g_edit.ruleCount - 1);
+    SetFocus(Item(IDC_F_NAME));
+    SendMessageW(Item(IDC_F_NAME), EM_SETSEL, 0, -1);
+}
+
+// Eingabe im Regel-Formular: sofort pruefen; gueltig -> in g_edit uebernehmen.
+void OnRuleFieldChanged() {
+    if (g_filling || g_ruleSel < 0 || g_ruleSel >= g_edit.ruleCount) return;
+    g_dirty = true;   // auch bei ungueltiger Zwischeneingabe: die Aktualisierung ueberschreibt sie nicht
+    Rule r;
+    const wchar_t* err = ReadRuleFields(g_main, g_edit, g_ruleSel, r);
+    if (!err) {
+        g_edit.rules[g_ruleSel] = r;
+        g_ruleErr[0] = 0;
+        FillRules();   // Name in der Liste
+    } else {
+        StrCopy(g_ruleErr, _countof(g_ruleErr), err);
+    }
+    ShowRuleHint();
+    UpdateButtons();
+    InvalidateRect(g_main, &g_rcDetail, FALSE);
+}
+
+void OnRuleSelChange() {
+    const int i = static_cast<int>(SendMessageW(Item(IDC_RULES), LB_GETCURSEL, 0, 0));
+    if (i == g_ruleSel) return;
+    if (RuleFormBlocked()) { SendMessageW(Item(IDC_RULES), LB_SETCURSEL, static_cast<WPARAM>(g_ruleSel), 0); return; }
+    SelectRule(i);
+}
+
+void DiscardChanges() {
+    g_dirty = false;
+    g_ruleErr[0] = 0;
+    g_edit = g_m.cfg;
+    FillRules();
+    FillOptions();
+    LoadRuleFields(true);
+    UpdateButtons();
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void ApplyConfig() {
+    if (g_ruleErr[0]) {
+        ShowPage(1);
+        Msg(g_main, g_ruleErr, MB_ICONWARNING);
+        return;
+    }
+    for (int i = 0; i < g_edit.ruleCount; ++i)
+        if (!RuleValid(g_edit, i)) {
+            ShowPage(1);
+            SelectRule(i);
+            Msg(g_main, g_ruleErr[0] ? g_ruleErr : T(L"Die Konfiguration enthält ungültige Werte."), MB_ICONWARNING);
+            return;
+        }
+    // Optionen aus den Steuerelementen
+    wchar_t v[32];
+    GetWindowTextW(Item(IDC_DEBOUNCE), v, _countof(v));
+    unsigned ms = 0;
+    if (!ParseUInt(v, ms) || ms < 500 || ms > 10000) { ShowPage(2); Msg(g_main, T(L"Entprellung: 500 bis 10000 ms."), MB_ICONWARNING); return; }
+    g_edit.debounceMs = ms;
+    g_edit.noNetworkOn = SendMessageW(Item(IDC_NONET), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    g_edit.captiveWait = SendMessageW(Item(IDC_CAPTIVE), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const LRESULT sel = SendMessageW(Item(IDC_DEFAULT), CB_GETCURSEL, 0, 0);
+    if (sel < 0) { ShowPage(1); Msg(g_main, T(L"Bitte einen Standardtunnel wählen (zuerst einen Tunnel importieren)."), MB_ICONWARNING); return; }
+    wchar_t def[kNameLen];
+    if (SendMessageW(Item(IDC_DEFAULT), CB_GETLBTEXTLEN, static_cast<WPARAM>(sel), 0) >= kNameLen) return;
+    SendMessageW(Item(IDC_DEFAULT), CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(def));
+    g_edit.defaultTunnel = AddTunnel(g_edit, def);
+    if (g_edit.defaultTunnel < 0) return;
+
+    static wchar_t text[48 * 1024];
+    if (!WriteConfigText(g_edit, text, _countof(text))) { Msg(g_main, T(L"Die Konfiguration enthält ungültige Werte."), MB_ICONERROR); return; }
+    wchar_t dir[MAX_PATH], tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir);
+    swprintf_s(tmp, _countof(tmp), L"%lswgas-config-%lu.ini", dir, GetTickCount());
+    if (!WriteUtf16File(tmp, text, false)) { Msg(g_main, T(L"Temporäre Datei konnte nicht geschrieben werden."), MB_ICONERROR); return; }
+    wchar_t params[MAX_PATH + 32];
+    swprintf_s(params, _countof(params), L"setconfig \"%ls\"", tmp);
+    RunWgasElevated(g_main, params, Op::SetConfig, tmp);
+}
+
+void OnCommand(int id) {
+    const int t = SelectedIndex(IDC_TUNLIST);
+    const TunInfo* tun = (t >= 0 && t < g_m.nTun) ? &g_m.tun[t] : nullptr;
+    wchar_t req[64], params[MAX_PATH + 64];
+    switch (id) {
+    case IDC_NAV_TUN:
+    case IDC_NAV_RULES:
+    case IDC_NAV_OPTS:
+        ShowPage(id - IDC_NAV_TUN);
+        break;
+    case IDC_INSTALL:
+        RunWgasElevated(g_main, L"install");
+        break;
+    case IDC_CONNECT:
+        if (tun) { swprintf_s(req, _countof(req), L"connect\t%ls", tun->name); SendCommand(req); }
+        break;
+    case IDC_DISCONNECT:
+        SendCommand(L"disconnect");
+        break;
+    case IDC_AUTO:
+        SendCommand(StrEq(g_m.mode, L"paused") ? L"resume" : L"auto");
+        break;
+    case IDC_IMPORT: {
+        wchar_t file[MAX_PATH] = L"";
+        OPENFILENAMEW ofn;
+        ZeroMemory(&ofn, sizeof ofn);
+        ofn.lStructSize = sizeof ofn;
+        ofn.hwndOwner = g_main;
+        ofn.lpstrFilter = T(L"WireGuard-Konfiguration (*.conf)\0*.conf\0Alle Dateien\0*.*\0");
+        ofn.lpstrFile = file;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (GetOpenFileNameW(&ofn)) {
+            swprintf_s(params, _countof(params), L"--new \"%ls\"", file);
+            RunSelfElevated(g_main, params);
+        }
+        break;
+    }
+    case IDC_CLIP:
+        RunSelfElevated(g_main, L"--clip");
+        break;
+    case IDC_EDIT:
+        if (tun) { swprintf_s(params, _countof(params), L"--edit %ls", tun->name); RunSelfElevated(g_main, params); }
+        break;
+    case IDC_REMOVE:
+        if (tun) {
+            wchar_t q[160];
+            swprintf_s(q, _countof(q), T(L"Tunnel «%ls» wirklich entfernen? Die Konfiguration mit dem privaten Schlüssel wird gelöscht."), tun->name);
+            if (MessageBoxW(g_main, q, kTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
+                swprintf_s(params, _countof(params), L"remove %ls", tun->name);
+                RunWgasElevated(g_main, params);
+            }
+        }
+        break;
+    case IDC_TRUST:   // auch vom Flyout ("Als vertraut speichern …")
+        AddRule(RuleFromCurrentNetwork(true));
+        break;
+    case IDC_RNEW: {
+        Rule r;
+        ZeroBytes(&r, sizeof r);
+        r.tunnel = kNoTunnel;
+        StrCopy(r.name, kRuleLen, L"regel");
+        AddRule(r);
+        break;
+    }
+    case IDC_RDEL: {
+        const int r = g_ruleSel;
+        if (r < 0 || r >= g_edit.ruleCount) break;
+        for (int i = r; i + 1 < g_edit.ruleCount; ++i) g_edit.rules[i] = g_edit.rules[i + 1];
+        --g_edit.ruleCount;
+        g_ruleErr[0] = 0;   // die fehlerhafte Regel ist weg
+        g_dirty = true;
+        FillRules();
+        SelectRule(r < g_edit.ruleCount ? r : g_edit.ruleCount - 1);
+        break;
+    }
+    case IDC_RUP:
+    case IDC_RDOWN: {
+        const int r = g_ruleSel;
+        const int o = id == IDC_RUP ? r - 1 : r + 1;
+        if (r < 0 || o < 0 || o >= g_edit.ruleCount || RuleFormBlocked()) break;
+        const Rule tmp = g_edit.rules[r];
+        g_edit.rules[r] = g_edit.rules[o];
+        g_edit.rules[o] = tmp;
+        g_ruleSel = o;
+        MarkDirty();
+        SendMessageW(Item(IDC_RULES), LB_SETCURSEL, static_cast<WPARAM>(o), 0);
+        SetFocus(Item(id));
+        break;
+    }
+    case IDC_DISCARD:
+        DiscardChanges();
+        break;
+    case IDC_APPLY:
+        ApplyConfig();
+        break;
+    default:
+        break;
+    }
+}
+
+// WM_COMMAND des Verwaltungsfensters
+void OnMainCommand(WPARAM wp, LPARAM lp) {
+    const int id = LOWORD(wp), code = HIWORD(wp);
+    if (lp == 0 && code == 0 && id >= static_cast<int>(ID_TRAY_OPEN)) { OnTrayCommand(static_cast<UINT>(id)); return; }
+    switch (id) {
+    case IDC_RULES:
+        if (code == LBN_SELCHANGE) OnRuleSelChange();
+        return;
+    case IDC_F_NAME: case IDC_F_SSID: case IDC_F_BSSID: case IDC_F_MAC: case IDC_F_DNS:
+        if (code == EN_CHANGE) OnRuleFieldChanged();
+        return;
+    case IDC_F_TYPE: case IDC_F_TUNNEL:
+        if (code == CBN_SELCHANGE) OnRuleFieldChanged();
+        return;
+    case IDC_DEFAULT:
+        if (code == CBN_SELCHANGE) { g_dirty = true; UpdateButtons(); }
+        return;
+    case IDC_DEBOUNCE:
+        if (code == EN_CHANGE && !g_filling) { g_dirty = true; UpdateButtons(); }
+        return;
+    case IDC_NONET: case IDC_CAPTIVE:
+        if (code == BN_CLICKED) { g_dirty = true; UpdateButtons(); }
+        return;
+    default:
+        break;
+    }
+    if (code == BN_CLICKED) OnCommand(id);
+}
+
 LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g_taskbarCreated && g_taskbarCreated) {   // Explorer neu gestartet
         UpdateTray(NIM_ADD);
@@ -2571,20 +2884,21 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_SIZE:
         // Minimiert ist der Client-Bereich 0x0 - dann nicht neu anordnen (ergaebe negative Groessen).
-        if (g_tab && wp != SIZE_MINIMIZED) Layout();
+        if (g_built && wp != SIZE_MINIMIZED) Layout();
         return 0;
     case WM_SETTINGCHANGE:   // Taskleiste hell/dunkel umgestellt: Symbolfarben anpassen
         if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) UpdateTray(NIM_MODIFY);
         break;
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mm = reinterpret_cast<MINMAXINFO*>(lp);
-        mm->ptMinTrackSize.x = S(760);
-        mm->ptMinTrackSize.y = S(440);
+        mm->ptMinTrackSize.x = S(920);
+        mm->ptMinTrackSize.y = S(560);
         return 0;
     }
     case WM_DPICHANGED: {
         g_dpi = HIWORD(wp);
         CreateFonts();
+        CreateMainFonts();
         EnumChildWindows(hwnd, SetFontProc, reinterpret_cast<LPARAM>(g_font));
         SetupColumns();
         UpdateUi();
@@ -2595,30 +2909,58 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_COMMAND:
-        if (lp == 0 && HIWORD(wp) == 0 && LOWORD(wp) >= ID_TRAY_OPEN) { OnTrayCommand(LOWORD(wp)); return 0; }
-        if (HIWORD(wp) == BN_CLICKED) {
-            if (LOWORD(wp) == IDC_NONET || LOWORD(wp) == IDC_CAPTIVE) { g_dirty = true; UpdateButtons(); return 0; }
-            OnCommand(LOWORD(wp));
-            return 0;
-        }
-        if ((HIWORD(wp) == CBN_SELCHANGE && LOWORD(wp) == IDC_DEFAULT) ||
-            (HIWORD(wp) == EN_CHANGE && LOWORD(wp) == IDC_DEBOUNCE && GetFocus() == Item(IDC_DEBOUNCE))) {
-            g_dirty = true;
-            UpdateButtons();
-        }
+        OnMainCommand(wp, lp);
         return 0;
+    case WM_ERASEBKGND:
+        return 1;   // WM_PAINT deckt alles ab
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HDC mem = CreateCompatibleDC(dc);   // doppelt gepuffert
+        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        HGDIOBJ ob = SelectObject(mem, bmp);
+        PaintMain(mem, rc);
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, ob);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_PRINTCLIENT: {   // Hintergrund fuer Steuerelemente mit Windows-Design (Ecken der Schaltflaechen)
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        PaintMain(reinterpret_cast<HDC>(wp), rc);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = reinterpret_cast<HDC>(wp);
+        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, id == IDC_F_HINT && g_ruleErr[0] ? fc::Orange : id == IDC_F_HINT ? fc::Text2 : fc::Text);
+        SetBkColor(dc, OnCard(id) ? fc::Surface : fc::Bg);
+        return reinterpret_cast<LRESULT>(OnCard(id) ? g_brSurface : g_brBg);
+    }
+    case WM_CTLCOLORLISTBOX:
+        return reinterpret_cast<LRESULT>(g_brSurface);
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT* mi = reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
+        if (mi->CtlID == IDC_RULES) mi->itemHeight = static_cast<UINT>(S(52));
+        return TRUE;
+    }
+    case WM_DRAWITEM:
+        DrawMainItem(reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+        return TRUE;
     case WM_NOTIFY: {
         const NMHDR* nm = reinterpret_cast<const NMHDR*>(lp);
-        if (nm->idFrom == IDC_TAB && nm->code == TCN_SELCHANGE) {
-            ShowPage(static_cast<int>(SendMessageW(g_tab, TCM_GETCURSEL, 0, 0)));
-        } else if (nm->code == LVN_ITEMCHANGED) {
+        if (nm->code == LVN_ITEMCHANGED) {
             UpdateButtons();
         } else if (nm->code == NM_DBLCLK) {
             if (nm->idFrom == IDC_TUNLIST) {
                 const int t = SelectedIndex(IDC_TUNLIST);
                 if (t >= 0 && t < g_m.nTun) OnCommand(g_m.tun[t].state == static_cast<int>(TState::Running) ? IDC_DISCONNECT : IDC_CONNECT);
-            } else if (nm->idFrom == IDC_RULES) {
-                OnCommand(IDC_REDIT);
             }
         }
         return 0;
@@ -2695,7 +3037,7 @@ bool RegisterClasses() {
     wc.lpfnWndProc = MainProc;
     wc.hInstance = g_inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);   // wie Standarddialoge: Beschriftungen ohne Kanten
+    wc.hbrBackground = nullptr;   // WM_PAINT zeichnet alles
     wc.lpszClassName = kMainClass;
     if (!RegisterClassExW(&wc)) return false;
     wc.lpfnWndProc = FormProc;
@@ -2728,7 +3070,7 @@ int RunMain(bool startHidden) {
     g_dpi = static_cast<int>(GetDpiForWindow(g_main));
     CreateFonts();
     CreateMainControls();
-    SetWindowPos(g_main, nullptr, 0, 0, S(900), S(560), SWP_NOMOVE | SWP_NOZORDER);
+    SetWindowPos(g_main, nullptr, 0, 0, S(1040), S(660), SWP_NOMOVE | SWP_NOZORDER);
     Layout();
     ShowPage(0);
     CreateFlyout();   // verborgen; ohne Flyout bleiben Menue und Fenster nutzbar
