@@ -2086,6 +2086,38 @@ void FillTunnelChoices(HWND combo, const Config& cfg, bool withNone, const wchar
     if (SendMessageW(combo, CB_GETCURSEL, 0, 0) != sel) SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(sel), 0);
 }
 
+// Wartezeit nach Netzwechsel (intern debounce_ms) als Sekunden anzeigen: 2500 -> "2,5" (Deutsch) bzw. "2.5".
+void FormatSeconds(unsigned ms, wchar_t* out, size_t cap) {
+    const wchar_t sep = CurrentLanguage() == Lang::De ? L',' : L'.';
+    unsigned frac = ms % 1000, digits = 3;
+    while (frac && frac % 10 == 0) { frac /= 10; --digits; }   // 2500 -> 5 (eine Stelle), 2550 -> 55
+    if (frac) swprintf_s(out, cap, L"%u%lc%0*u", ms / 1000, sep, static_cast<int>(digits), frac);
+    else swprintf_s(out, cap, L"%u", ms / 1000);
+}
+
+// "2,5", "2.5", "3" -> Millisekunden. Hoechstens drei Nachkommastellen, sonst false.
+bool ParseSeconds(const wchar_t* s, unsigned& ms) {
+    while (*s == L' ') ++s;
+    unsigned whole = 0, frac = 0, scale = 1000;
+    int digits = 0;
+    for (; *s >= L'0' && *s <= L'9'; ++s, ++digits) {
+        whole = whole * 10 + static_cast<unsigned>(*s - L'0');
+        if (whole > 100) return false;
+    }
+    if (*s == L',' || *s == L'.') {
+        ++s;
+        for (int n = 0; *s >= L'0' && *s <= L'9'; ++s, ++n, ++digits) {
+            if (n >= 3) return false;
+            scale /= 10;
+            frac += static_cast<unsigned>(*s - L'0') * scale;
+        }
+    }
+    while (*s == L' ') ++s;
+    if (*s || digits == 0) return false;
+    ms = whole * 1000 + frac;
+    return true;
+}
+
 const IfKind kKinds[4] = { IfKind::Ethernet, IfKind::Wifi, IfKind::Mobile, IfKind::Other };
 
 // Liest die Regel-Felder (gleiche IDs im Fenster) nach out. Rueckgabe: Fehlertext oder nullptr.
@@ -2243,7 +2275,7 @@ void FillOptions() {
     SendMessageW(Item(IDC_NONET), BM_SETCHECK, g_edit.noNetworkOn ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(Item(IDC_CAPTIVE), BM_SETCHECK, g_edit.captiveWait ? BST_CHECKED : BST_UNCHECKED, 0);
     wchar_t v[16];
-    swprintf_s(v, _countof(v), L"%u", g_edit.debounceMs);
+    FormatSeconds(g_edit.debounceMs, v, _countof(v));
     g_filling = true;
     SetTextIfChanged(Item(IDC_DEBOUNCE), v);
     g_filling = false;
@@ -2437,8 +2469,8 @@ void Layout() {
     g_rcOptCard = { x, y0, x + w, y0 + S(140) };
     Move(IDC_NONET, x + S(18), y0 + S(16), w - S(36), S(24));
     Move(IDC_CAPTIVE, x + S(18), y0 + S(52), w - S(36), S(24));
-    Move(IDC_DEBLBL, x + S(18), y0 + S(94), S(200), S(20));
-    Move(IDC_DEBOUNCE, x + S(18) + S(200), y0 + S(90), S(80), S(26));
+    Move(IDC_DEBLBL, x + S(18), y0 + S(94), S(300), S(20));
+    Move(IDC_DEBOUNCE, x + S(18) + S(300), y0 + S(90), S(70), S(26));
     g_rcNetCard = { x, g_rcOptCard.bottom + S(12) + S(28), x + w, g_rcBar.top - S(12) };
     Move(IDC_NETINFO, x + S(18), g_rcNetCard.top + S(14), w - S(36), g_rcNetCard.bottom - g_rcNetCard.top - S(28));
 
@@ -2595,8 +2627,9 @@ void CreateMainControls() {
 
     Ctl(g_main, WC_BUTTONW, T(L"Ohne Netz Tunnel an"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_NONET);
     Ctl(g_main, WC_BUTTONW, T(L"Captive Portal abwarten"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_CAPTIVE);
-    Ctl(g_main, L"STATIC", T(L"Entprellung ms:"), SS_LEFT, IDC_DEBLBL);
-    Ctl(g_main, WC_EDITW, L"", ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP, IDC_DEBOUNCE, WS_EX_CLIENTEDGE);
+    Ctl(g_main, L"STATIC", T(L"Wartezeit nach Netzwechsel (Sekunden):"), SS_LEFT, IDC_DEBLBL);
+    Ctl(g_main, WC_EDITW, L"", ES_AUTOHSCROLL | WS_TABSTOP, IDC_DEBOUNCE, WS_EX_CLIENTEDGE);
+    SendMessageW(Item(IDC_DEBOUNCE), EM_SETLIMITTEXT, 6, 0);
     Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_NETINFO);
 
     Ctl(g_main, WC_BUTTONW, T(L"Verwerfen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_DISCARD);
@@ -2723,7 +2756,11 @@ void ApplyConfig() {
     wchar_t v[32];
     GetWindowTextW(Item(IDC_DEBOUNCE), v, _countof(v));
     unsigned ms = 0;
-    if (!ParseUInt(v, ms) || ms < 500 || ms > 10000) { ShowPage(2); Msg(g_main, T(L"Entprellung: 500 bis 10000 ms."), MB_ICONWARNING); return; }
+    if (!ParseSeconds(v, ms) || ms < 500 || ms > 10000) {
+        ShowPage(2);
+        Msg(g_main, T(L"Wartezeit nach Netzwechsel: 0,5 bis 10 Sekunden."), MB_ICONWARNING);
+        return;
+    }
     g_edit.debounceMs = ms;
     g_edit.noNetworkOn = SendMessageW(Item(IDC_NONET), BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_edit.captiveWait = SendMessageW(Item(IDC_CAPTIVE), BM_GETCHECK, 0, 0) == BST_CHECKED;

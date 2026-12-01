@@ -1007,6 +1007,12 @@ inline constexpr TrEntry kTrTable[] = {
     { L"● Ungespeicherte Änderungen",
       nullptr,
       L"● Unsaved changes" },
+    { L"Wartezeit nach Netzwechsel (Sekunden):",
+      nullptr,
+      L"Wait after a network change (seconds):" },
+    { L"Wartezeit nach Netzwechsel: 0,5 bis 10 Sekunden.",
+      nullptr,
+      L"Wait after a network change: 0.5 to 10 seconds." },
 };
 
 } // namespace wgas

@@ -66,7 +66,7 @@ Updating WireGuard needs no action.
 - Window laid out like Windows 11 Settings: status tile and navigation on the left, pages *Tunnels*, *Rules* and *Behaviour*
 - Rules are edited directly in the window (list + form, no dialog); every input is checked immediately. *From current network* (or *Save as trusted …* in the flyout) creates a rule with one click. Changes take effect with *Apply (admin)*; *Discard* reverts them.
 - Ordered rule list (first match wins) and a default tunnel for unknown networks
-- Options: keep tunnel on without network, wait for captive portal login, debounce time
+- Options: keep tunnel on without network, wait for captive portal login, wait time after a network change (debounce, default 2.5 s, so roaming or docking does not toggle the tunnel)
 - Manual switching holds until the next real network change. Roaming between access points of the same Wi-Fi does not count as a change.
 - Pause for 15 minutes, 1 hour or 8 hours
 
