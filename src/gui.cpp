@@ -1352,7 +1352,12 @@ void Layout() {
     Move(IDC_DEBLBL, bx, optY + S(5), S(92), S(20)); bx += S(92);
     Move(IDC_DEBOUNCE, bx, optY + S(1), S(56), S(24));
     Move(IDC_APPLY, x + w - S(170), rbY, S(170), bh);
-    InvalidateRect(g_main, nullptr, TRUE);
+    // Die Steuerelemente werden oben ohne Neuzeichnen verschoben (kein Flackern). Darum hier alles
+    // einmal neu zeichnen - ausdruecklich MIT allen Kindfenstern: Wegen WS_CLIPCHILDREN erreicht ein
+    // blosses InvalidateRect(g_main) die Steuerelemente nicht, und nach einer Groessenaenderung bei
+    // sichtbarem Fenster (Wiederherstellen, Maximieren, DPI-Wechsel durch Dock/Monitor) blieben
+    // Reiter, Spaltenkoepfe, Beschriftungen und Schaltflaechen leer.
+    RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 void CreateMainControls() {
@@ -1396,6 +1401,11 @@ void CreateMainControls() {
     Ctl(g_main, WC_EDITW, L"", ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP, IDC_DEBOUNCE, WS_EX_CLIENTEDGE);
     Ctl(g_main, WC_BUTTONW, T(L"Übernehmen (Admin)"), BS_PUSHBUTTON | WS_TABSTOP, IDC_APPLY);
     SetupColumns();
+    // Die Seiten-Steuerelemente sind Geschwister des Reiters und liegen in seiner Flaeche. Neue
+    // Kindfenster kommen unten in die Z-Reihenfolge, der zuerst erzeugte Reiter laege also ueber
+    // allen. Darum den Reiter erst jetzt ganz nach unten: Mit WS_CLIPSIBLINGS zeichnet er dann nie
+    // ueber die Steuerelemente (sonst haengt das Bild von der zufaelligen Zeichenreihenfolge ab).
+    SetWindowPos(g_tab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 // =====================================================================================
@@ -1810,7 +1820,8 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     switch (msg) {
     case WM_SIZE:
-        if (g_tab) Layout();
+        // Minimiert ist der Client-Bereich 0x0 - dann nicht neu anordnen (ergaebe negative Groessen).
+        if (g_tab && wp != SIZE_MINIMIZED) Layout();
         return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mm = reinterpret_cast<MINMAXINFO*>(lp);
@@ -1826,6 +1837,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         UpdateUi();
         const RECT* r = reinterpret_cast<const RECT*>(lp);
         SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        Layout();   // auch wenn die Pixelgroesse gleich bleibt (dann kommt kein WM_SIZE): neue Schrift neu anordnen
         UpdateTray(NIM_MODIFY);
         return 0;
     }
