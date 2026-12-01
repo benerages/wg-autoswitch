@@ -5,10 +5,10 @@
 // Auch von rc.exe gelesen: nur #define, keine C++-Syntax.
 
 #define WGAS_VERSION_MAJOR 1
-#define WGAS_VERSION_MINOR 4
-#define WGAS_VERSION_PATCH 1
-#define WGAS_VERSION_STR   "1.4.1"
-#define WGAS_VERSION_WSTR  L"1.4.1"
+#define WGAS_VERSION_MINOR 5
+#define WGAS_VERSION_PATCH 0
+#define WGAS_VERSION_STR   "1.5.0"
+#define WGAS_VERSION_WSTR  L"1.5.0"
 
 // GitHub-Repository fuer die Update-Pruefung und den Download der Releases.
 #define WGAS_REPO_WSTR     L"benerages/wg-autoswitch"
