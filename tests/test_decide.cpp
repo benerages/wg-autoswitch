@@ -194,6 +194,18 @@ int main() {
         CHECK(!IsValidTunnelName(L"none"));
         CHECK(!IsValidTunnelName(L"mit leerzeichen"));
         CHECK(!IsValidTunnelName(L"..\\x"));
+        CHECK(!IsValidTunnelName(L"."));
+        CHECK(!IsValidTunnelName(L".."));
+        CHECK(!IsValidTunnelName(L"wg-home."));
+        CHECK(!IsValidTunnelName(L"CON"));
+        CHECK(!IsValidTunnelName(L"nul"));
+        CHECK(!IsValidTunnelName(L"Aux.1"));
+        CHECK(!IsValidTunnelName(L"COM1"));
+        CHECK(!IsValidTunnelName(L"lpt9.conf"));
+        CHECK(IsValidTunnelName(L"com10"));
+        CHECK(IsValidTunnelName(L"console"));
+        CHECK(ContainsI(L"WireGuard Tunnel", L"wireguard"));
+        CHECK(!ContainsI(L"Intel Ethernet", L"wireguard"));
         CHECK(!IsValidTunnelName(L"123456789012345678901234567890123")); // 33 Zeichen
         CHECK(IsValidTunnelName(L"12345678901234567890123456789012"));   // 32 Zeichen
         CHECK(IsValidDnsSuffix(L"home.lan") && !IsValidDnsSuffix(L"home lan"));
@@ -227,6 +239,15 @@ int main() {
         IfInfo d[1] = { MakeIf(IfKind::Wifi, kHomeMac, L"HOME.LAN", L"MeinWLAN") };
         CHECK(NetFingerprint(a, 1) == NetFingerprint(d, 1));  // DNS-Suffix ohne Gross/Klein
         CHECK(NetFingerprint(a, 1) != NetFingerprint(a, 0));
+        // Reihenfolgeunabhaengig bei mehreren Schnittstellen
+        IfInfo ab[2] = { MakeIf(IfKind::Ethernet, kHomeMac, L"home.lan", nullptr),
+                         MakeIf(IfKind::Wifi, kOfficeMac, L"corp.example", L"Office") };
+        IfInfo ba[2] = { ab[1], ab[0] };
+        CHECK(NetFingerprint(ab, 2) == NetFingerprint(ba, 2));
+        // Zwei identische Schnittstellen heben sich nicht auf
+        IfInfo aa[2] = { a[0], a[0] };
+        CHECK(NetFingerprint(aa, 2) != NetFingerprint(a, 0));
+        CHECK(NetFingerprint(aa, 2) != NetFingerprint(a, 1));
     }
 
     // Versionen (Update-Pruefung, Schutz vor Downgrade)

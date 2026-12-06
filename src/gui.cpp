@@ -58,7 +58,7 @@ enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_RECONNECT = 2, TIMER_UPDATE = 3 };
 constexpr UINT kNinBalloonUserClick = WM_USER + 5;   // NIN_BALLOONUSERCLICK
 
 enum : int {
-    IDC_STATUS = 100, IDC_INSTALL, IDC_TUNLIST, IDC_CONNECT, IDC_DISCONNECT, IDC_AUTO,
+    IDC_STATUS = 100, IDC_INSTALL, IDC_TUNLIST, IDC_CONNECT, IDC_AUTO,
     IDC_IMPORT, IDC_CLIP, IDC_EDIT, IDC_REMOVE,
     IDC_TRUST, IDC_RULES, IDC_RNEW, IDC_RDEL, IDC_RUP, IDC_RDOWN,
     IDC_DEFLBL, IDC_DEFAULT, IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_APPLY,
@@ -102,6 +102,7 @@ struct Model {
     TunInfo   tun[kMaxKnown];
     Config    cfg;          // Regeln und Optionen, wie der Dienst sie verwendet
     wchar_t   svcVersion[16];
+    ULONGLONG stateSeq;     // Ping-Pong-Zaehler fuer Global\WgAutoSwitchState[1]
 };
 
 Model  g_m;
@@ -121,7 +122,7 @@ int       g_iconDpi;     // Groesse der erzeugten Symbole in Pixel
 int       g_iconTheme;   // 1 helle, 2 dunkle Taskleiste
 NOTIFYICONDATAW g_nid;
 UINT      g_taskbarCreated;
-HANDLE    g_stateEv;
+HANDLE    g_stateEv[2];
 int       g_page;       // Verwaltungsfenster: 0 Tunnel, 1 Regeln, 2 Verhalten
 HANDLE    g_mutex;      // Einzelinstanz; beim Sprachwechsel vor dem Neustart freigegeben
 UpdateInfo g_upd;       // Ergebnis der letzten Update-Pruefung
@@ -319,10 +320,10 @@ bool OwnDir(wchar_t* out, size_t cap) {
 
 // wgas.exe: installierte Fassung bevorzugen, sonst die neben wgas-gui.exe.
 void WgasExe(wchar_t* out, size_t cap) {
-    if (FileExists(g_paths.exe)) { swprintf_s(out, cap, L"%ls", g_paths.exe); return; }
+    if (FileExists(g_paths.exe)) { FormatBuf(out, cap, L"%ls", g_paths.exe); return; }
     wchar_t dir[MAX_PATH];
-    if (OwnDir(dir, MAX_PATH)) swprintf_s(out, cap, L"%lswgas.exe", dir);
-    else swprintf_s(out, cap, L"%ls", g_paths.exe);
+    if (OwnDir(dir, MAX_PATH) && FormatExact(out, cap, L"%lswgas.exe", dir)) return;
+    FormatBuf(out, cap, L"%ls", g_paths.exe);
 }
 
 bool IsElevatedAdmin() {
@@ -356,11 +357,18 @@ void SetAutostart(bool on) {
     if (on) {
         // Installierte Kopie bevorzugen (bleibt nach dem Loeschen des Build-Ordners gueltig).
         wchar_t exe[MAX_PATH], cmd[MAX_PATH + 32];
-        if (FileExists(g_paths.guiExe)) StrCopy(exe, MAX_PATH, g_paths.guiExe);
-        else GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        swprintf_s(cmd, _countof(cmd), L"\"%ls\" --tray", exe);
-        RegSetValueExW(k, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd),
-                       static_cast<DWORD>((wcslen(cmd) + 1) * sizeof(wchar_t)));
+        bool haveExe = false;
+        if (FileExists(g_paths.guiExe)) {
+            StrCopy(exe, MAX_PATH, g_paths.guiExe);
+            haveExe = true;
+        } else {
+            const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            haveExe = n > 0 && n < MAX_PATH;
+        }
+        if (haveExe && FormatExact(cmd, _countof(cmd), L"\"%ls\" --tray", exe)) {
+            RegSetValueExW(k, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd),
+                           static_cast<DWORD>((wcslen(cmd) + 1) * sizeof(wchar_t)));
+        }
     } else {
         RegDeleteValueW(k, kRunValue);
     }
@@ -414,8 +422,10 @@ bool RunElevated(HWND owner, const wchar_t* exe, const wchar_t* params, int show
         p.process = sei.hProcess;
         p.op = op;
         StrCopy(p.tmp, MAX_PATH, tmp ? tmp : L"");
-        if (!RegisterWaitForSingleObject(&p.wait, p.process, OnElevatedDone, &p, INFINITE, WT_EXECUTEONLYONCE))
-            p.wait = nullptr;
+        if (!RegisterWaitForSingleObject(&p.wait, p.process, OnElevatedDone, &p, INFINITE, WT_EXECUTEONLYONCE)) {
+            CloseHandle(p.process);
+            ZeroBytes(&p, sizeof p);
+        }
         return true;
     }
     CloseHandle(sei.hProcess);   // mehr als 4 gleichzeitige Aktionen: Ende nicht verfolgen
@@ -426,13 +436,17 @@ void RunWgasElevated(HWND owner, const wchar_t* params, Op op = Op::Generic, con
     wchar_t exe[MAX_PATH], full[1024];
     WgasExe(exe, MAX_PATH);
     if (!FileExists(exe)) { Msg(owner, T(L"wgas.exe wurde nicht gefunden (gehört in denselben Ordner wie wgas-gui.exe)."), MB_ICONERROR); return; }
-    swprintf_s(full, _countof(full), L"--gui %ls", params);
+    if (!FormatExact(full, _countof(full), L"--gui %ls", params)) {
+        Msg(owner, T(L"Die Aktion konnte nicht mit Adminrechten gestartet werden."), MB_ICONERROR);
+        return;
+    }
     RunElevated(owner, exe, full, SW_HIDE, op, tmp);
 }
 
 void RunSelfElevated(HWND owner, const wchar_t* params) {
     wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (!n || n >= MAX_PATH) { Msg(owner, T(L"Die Aktion konnte nicht mit Adminrechten gestartet werden."), MB_ICONERROR); return; }
     RunElevated(owner, exe, params, SW_SHOWNORMAL, Op::Generic);
 }
 
@@ -457,7 +471,9 @@ void ParseStatus(wchar_t* rsp) {
         *end = 0;
         wchar_t* p = line;
         const wchar_t* tag = NextField(p);
-        if (StrEq(tag, L"SVC")) {
+        if (StrEq(tag, L"SEQ")) {
+            m.stateSeq = _wcstoui64(NextField(p), nullptr, 10);
+        } else if (StrEq(tag, L"SVC")) {
             StrCopy(m.mode, 16, NextField(p));
             m.pausedUntil = _wcstoui64(NextField(p), nullptr, 10);
             StrCopy(m.manualTunnel, kNameLen, NextField(p));
@@ -540,9 +556,10 @@ void Refresh() {
         ParseStatus(rsp);
         if (!g_dirty) g_edit = g_m.cfg;
     }
-    if (!g_stateEv) g_stateEv = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent);
+    if (!g_stateEv[0]) g_stateEv[0] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent);
+    if (!g_stateEv[1]) g_stateEv[1] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent1);
     // Dienst nicht erreichbar: alle 30 s neu versuchen (nur dann).
-    if (!g_m.connected || !g_stateEv) SetTimer(g_main, TIMER_RECONNECT, 30000, nullptr);
+    if (!g_m.connected || !g_stateEv[0] || !g_stateEv[1]) SetTimer(g_main, TIMER_RECONNECT, 30000, nullptr);
     else KillTimer(g_main, TIMER_RECONNECT);
     UpdateUi();
     UpdateTray(NIM_MODIFY);
@@ -571,7 +588,7 @@ void UpdateTray(DWORD action) {
     wchar_t tip[128];
     if (!g_m.connected) {
         icon = 3;
-        swprintf_s(tip, _countof(tip), T(L"%ls – Dienst nicht erreichbar"), kTitle);
+        FormatBuf(tip, _countof(tip), T(L"%ls – Dienst nicht erreichbar"), kTitle);
     } else {
         const bool running = AnyRunning();
         const bool special = !StrEq(g_m.mode, L"auto") || g_m.captive;
@@ -579,7 +596,7 @@ void UpdateTray(DWORD action) {
         const wchar_t* modeText = StrEq(g_m.mode, L"paused") ? T(L" (pausiert)")
                                 : StrEq(g_m.mode, L"manual") ? T(L" (manuell)")
                                 : g_m.captive ? T(L" (Captive Portal)") : L"";
-        swprintf_s(tip, _countof(tip), L"%ls – %ls%ls", kTitle, g_m.target[0] ? g_m.target : T(L"kein Tunnel"), modeText);
+        FormatBuf(tip, _countof(tip), L"%ls – %ls%ls", kTitle, g_m.target[0] ? g_m.target : T(L"kein Tunnel"), modeText);
     }
     g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
     g_nid.hIcon = g_icons[icon];
@@ -799,6 +816,8 @@ bool RunForm(Form& f, HWND owner, int firstFocus) {
         }
     }
     if (owner) { EnableWindow(owner, TRUE); SetForegroundWindow(owner); }
+    // Privaten Schluessel vor dem Zerstoeren aus dem Textfeld leeren
+    if (HWND ed = GetDlgItem(f.hwnd, IDC_F_TEXT)) SetWindowTextW(ed, L"");
     DestroyWindow(f.hwnd);
     return f.ok;
 }
@@ -861,23 +880,26 @@ bool TunnelFormOk(Form& f) {
         const int bytes = WideCharToMultiByte(CP_UTF8, 0, text, len, utf8, len * 3, nullptr, nullptr);
         // Arbeitskopie im geschuetzten Tunnelordner (nur SYSTEM/Admins), dann importieren.
         wchar_t dir[MAX_PATH], path[MAX_PATH];
-        swprintf_s(dir, _countof(dir), L"%ls\\edit", g_paths.tunDir);
-        CreateDirectoryW(g_paths.dataDir, nullptr);
-        CreateDirectoryW(g_paths.tunDir, nullptr);
-        CreateDirectoryW(dir, nullptr);
-        ApplySddl(dir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
-        swprintf_s(path, _countof(path), L"%ls\\%ls.conf", dir, name);
-        HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        DWORD w = 0;
-        const bool wrote = file != INVALID_HANDLE_VALUE && bytes > 0 &&
-                           WriteFile(file, utf8, static_cast<DWORD>(bytes), &w, nullptr) && w == static_cast<DWORD>(bytes);
-        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        const bool pathsOk = FormatExact(dir, _countof(dir), L"%ls\\edit", g_paths.tunDir) &&
+                             FormatExact(path, _countof(path), L"%ls\\%ls.conf", dir, name);
+        bool wrote = false;
+        if (pathsOk) {
+            CreateDirectoryW(g_paths.dataDir, nullptr);
+            CreateDirectoryW(g_paths.tunDir, nullptr);
+            CreateDirectoryW(dir, nullptr);
+            if (ApplySddl(dir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
+                HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                DWORD w = 0;
+                wrote = file != INVALID_HANDLE_VALUE && bytes > 0 &&
+                        WriteFile(file, utf8, static_cast<DWORD>(bytes), &w, nullptr) && w == static_cast<DWORD>(bytes);
+                if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+            }
+        }
         SecureZeroMemory(text, (static_cast<size_t>(len) + 1) * sizeof(wchar_t));
         SecureZeroMemory(utf8, static_cast<size_t>(len) * 3 + 1);
         if (wrote) {
             wchar_t exe[MAX_PATH], cmd[MAX_PATH * 2 + 64];
             WgasExe(exe, MAX_PATH);
-            swprintf_s(cmd, _countof(cmd), L"\"%ls\" --gui import \"%ls\"", exe, path);
             STARTUPINFOW si;
             ZeroMemory(&si, sizeof si);
             si.cb = sizeof si;
@@ -885,10 +907,10 @@ bool TunnelFormOk(Form& f) {
             si.wShowWindow = SW_HIDE;
             PROCESS_INFORMATION pi;
             SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-            if (CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                WaitForSingleObject(pi.hProcess, 120000);
+            if (FormatExact(cmd, _countof(cmd), L"\"%ls\" --gui import \"%ls\"", exe, path) &&
+                CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
                 DWORD code = 1;
-                GetExitCodeProcess(pi.hProcess, &code);
+                if (WaitForSingleObject(pi.hProcess, 120000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
                 ok = code == 0;   // Fehlermeldungen zeigt wgas.exe selbst an
@@ -899,7 +921,7 @@ bool TunnelFormOk(Form& f) {
         } else {
             Msg(h, T(L"Die Arbeitskopie konnte nicht geschrieben werden."), MB_ICONERROR);
         }
-        SecureDelete(path);
+        if (pathsOk) SecureDelete(path);
     }
     if (text) HeapFree(heap, 0, text);
     if (utf8) HeapFree(heap, 0, utf8);
@@ -991,7 +1013,7 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
         if (!arg || !IsValidTunnelName(arg)) return 2;
         StrCopy(name, kNameLen, arg);
         wchar_t path[MAX_PATH];
-        swprintf_s(path, _countof(path), L"%ls\\%ls.conf", g_paths.tunDir, arg);
+        if (!FormatExact(path, _countof(path), L"%ls\\%ls.conf", g_paths.tunDir, arg)) return 1;
         text = ReadTextFile(path);
         if (!text) { Msg(nullptr, T(L"Die Konfiguration dieses Tunnels liegt nicht im WG-AutoSwitch-Ordner (nicht über WG-AutoSwitch importiert)."), MB_ICONERROR); return 1; }
     } else if (StrEq(mode, L"--clip")) {
@@ -1009,9 +1031,9 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
             }
             CloseClipboard();
         }
-        if (!text || !wcsstr(text, L"[Interface]")) {
+        if (!text || !ContainsI(text, L"[Interface]")) {
             Msg(nullptr, T(L"Die Zwischenablage enthält keine WireGuard-Konfiguration ([Interface] fehlt).\n\nIn OPNsense: VPN › WireGuard › Peer generator, Konfiguration kopieren."), MB_ICONWARNING);
-            if (text) HeapFree(heap, 0, text);
+            if (text) { SecureZeroMemory(text, wcslen(text) * sizeof(wchar_t)); HeapFree(heap, 0, text); }
             return 1;
         }
         StrCopy(name, kNameLen, L"wg-");
@@ -1034,7 +1056,10 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
     CreateFonts();
     wchar_t title[96];
     swprintf_s(title, _countof(title), tf.isNew ? T(L"Tunnel importieren – %ls") : T(L"Tunnel bearbeiten – %ls"), kTitle);
-    if (!CreateForm(f, nullptr, title, 620, 560)) return 1;
+    if (!CreateForm(f, nullptr, title, 620, 560)) {
+        if (crlf) { SecureZeroMemory(crlf, wcslen(crlf) * sizeof(wchar_t)); HeapFree(heap, 0, crlf); }
+        return 1;
+    }
     HWND h = f.hwnd;
     HWND lbl = Ctl(h, L"STATIC", T(L"Tunnelname:"), SS_LEFT, -1);
     MoveWindow(lbl, S(12), S(15), S(100), S(20), FALSE);
@@ -1168,15 +1193,17 @@ DWORD WINAPI CheckThread(LPVOID manual) {
     return 0;
 }
 
-DWORD WINAPI DownloadThread(LPVOID) {
-    const DWORD e = DownloadUpdate(g_upd, g_updDir, _countof(g_updDir), g_updMsg, _countof(g_updMsg), g_updSigner,
+DWORD WINAPI DownloadThread(LPVOID param) {
+    UpdateInfo* copy = static_cast<UpdateInfo*>(param);
+    const DWORD e = DownloadUpdate(*copy, g_updDir, _countof(g_updDir), g_updMsg, _countof(g_updMsg), g_updSigner,
                                    _countof(g_updSigner));
+    HeapFree(GetProcessHeap(), 0, copy);
     PostMessageW(g_main, WM_APP_UPDREADY, 0, static_cast<LPARAM>(e));
     return 0;
 }
 
 void StartUpdateCheck(bool manual) {
-    if (g_updChecking) return;
+    if (g_updChecking || g_updDownloading) return;
     g_updChecking = true;
     HANDLE t = CreateThread(nullptr, 0, CheckThread, reinterpret_cast<LPVOID>(static_cast<INT_PTR>(manual ? 1 : 0)), 0, nullptr);
     if (t) CloseHandle(t);
@@ -1189,13 +1216,16 @@ void StartUpdateInstall() {
         Msg(g_main, T(L"Für Updates muss WG-AutoSwitch installiert sein (Dienst installieren)."), MB_ICONWARNING);
         return;
     }
+    UpdateInfo* copy = static_cast<UpdateInfo*>(HeapAlloc(GetProcessHeap(), 0, sizeof(UpdateInfo)));
+    if (!copy) return;
+    *copy = g_upd;
     g_updDownloading = true;
     StrCopy(g_nid.szTip, _countof(g_nid.szTip), T(L"Update wird heruntergeladen …"));
     g_nid.uFlags = NIF_TIP | NIF_SHOWTIP;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
-    HANDLE t = CreateThread(nullptr, 0, DownloadThread, nullptr, 0, nullptr);
+    HANDLE t = CreateThread(nullptr, 0, DownloadThread, copy, 0, nullptr);
     if (t) CloseHandle(t);
-    else g_updDownloading = false;
+    else { HeapFree(GetProcessHeap(), 0, copy); g_updDownloading = false; }
 }
 
 void ShowUpdateDialog() {
@@ -1204,9 +1234,9 @@ void ShowUpdateDialog() {
     swprintf_s(ver, _countof(ver), L"%u.%u.%u", g_upd.version[0], g_upd.version[1], g_upd.version[2]);
     StrCopy(notes, 600, g_upd.notes);
     if (StrLen(g_upd.notes) > 599) Appendf(notes, _countof(notes), L" …");
-    swprintf_s(text, _countof(text),
-               T(L"WG-AutoSwitch %ls ist verfügbar (installiert: %ls).\n\n%ls\n\nJa = herunterladen und installieren\nNein = Release-Seite öffnen\nAbbrechen = später"),
-               ver, WGAS_VERSION_WSTR, notes);
+    FormatBuf(text, _countof(text),
+              T(L"WG-AutoSwitch %ls ist verfügbar (installiert: %ls).\n\n%ls\n\nJa = herunterladen und installieren\nNein = Release-Seite öffnen\nAbbrechen = später"),
+              ver, WGAS_VERSION_WSTR, notes);
     const int r = MessageBoxW(g_main, text, kTitle, MB_YESNOCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND);
     if (r == IDYES) StartUpdateInstall();
     else if (r == IDNO) OpenReleasePage();
@@ -1217,12 +1247,15 @@ void OnUpdateChecked(bool manual, DWORD e) {
     wchar_t text[400];
     if (e) {
         if (manual) {
-            swprintf_s(text, _countof(text), T(L"Die Update-Prüfung ist fehlgeschlagen (Fehler %lu)."), e);
+            if ((e & 0xFFFF0000u) == 0xE0020000u)
+                FormatBuf(text, _countof(text), T(L"Die Update-Prüfung ist fehlgeschlagen (HTTP %lu)."), e & 0xFFFFu);
+            else
+                FormatBuf(text, _countof(text), T(L"Die Update-Prüfung ist fehlgeschlagen (Fehler %lu)."), e);
             Msg(g_main, text, MB_ICONWARNING);
         }
         return;
     }
-    g_upd = g_updTmp;
+    if (!g_updDownloading) g_upd = g_updTmp;
     const ULONGLONG now = NowFileTime();
     SetUserValue(L"LastUpdateCheck", REG_QWORD, &now, sizeof now);
     if (!g_upd.available) {
@@ -1242,7 +1275,7 @@ void OnUpdateChecked(bool manual, DWORD e) {
     g_nid.uFlags = NIF_INFO;
     g_nid.dwInfoFlags = NIIF_INFO;
     StrCopy(g_nid.szInfoTitle, _countof(g_nid.szInfoTitle), T(L"Update verfügbar"));
-    swprintf_s(g_nid.szInfo, _countof(g_nid.szInfo), T(L"WG-AutoSwitch %ls ist verfügbar. Klicken zum Anzeigen."), g_upd.tag);
+    FormatBuf(g_nid.szInfo, _countof(g_nid.szInfo), T(L"WG-AutoSwitch %ls ist verfügbar. Klicken zum Anzeigen."), g_upd.tag);
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 
@@ -1251,23 +1284,28 @@ void OnUpdateDownloaded(DWORD e) {
     UpdateTray(NIM_MODIFY);
     wchar_t text[800];
     if (e == kUpdateUnsigned) {
-        swprintf_s(text, _countof(text),
-                   T(L"Dieses Release ist nicht signiert oder nicht von %ls signiert (gefunden: %ls).\n\nAutomatisch installiert werden nur signierte Releases. Release-Seite öffnen?"),
-                   WGAS_PUBLISHER_WSTR, g_updSigner[0] ? g_updSigner : L"–");
+        FormatBuf(text, _countof(text),
+                  T(L"Dieses Release ist nicht signiert oder nicht von %ls signiert (gefunden: %ls).\n\nAutomatisch installiert werden nur signierte Releases. Release-Seite öffnen?"),
+                  WGAS_PUBLISHER_WSTR, g_updSigner[0] ? g_updSigner : L"–");
         if (MessageBoxW(g_main, text, kTitle, MB_YESNO | MB_ICONWARNING) == IDYES) OpenReleasePage();
         return;
     }
     if (e) {
         wchar_t code[32];
-        swprintf_s(code, _countof(code), L"%lu", e);
-        swprintf_s(text, _countof(text), T(L"Das Update konnte nicht heruntergeladen oder geprüft werden: %ls"),
-                   g_updMsg[0] ? g_updMsg : code);
+        FormatBuf(code, _countof(code), L"%lu", e);
+        FormatBuf(text, _countof(text), T(L"Das Update konnte nicht heruntergeladen oder geprüft werden: %ls"),
+                  g_updMsg[0] ? g_updMsg : code);
         Msg(g_main, text, MB_ICONERROR);
         return;
     }
     wchar_t params[MAX_PATH + 32];
-    swprintf_s(params, _countof(params), L"update \"%ls\"", g_updDir);
-    RunWgasElevated(g_main, params, Op::Update);
+    if (!FormatExact(params, _countof(params), L"update \"%ls\"", g_updDir)) {
+        CleanupUpdateDir(g_updDir);
+        FormatBuf(text, _countof(text), T(L"Das Update konnte nicht heruntergeladen oder geprüft werden: %ls"), L"path too long");
+        Msg(g_main, text, MB_ICONERROR);
+        return;
+    }
+    RunWgasElevated(g_main, params, Op::Update, g_updDir);
 }
 
 // Automatische Pruefung: hoechstens alle 20 Stunden; Timer laeuft danach im 24-h-Takt.
@@ -1286,9 +1324,13 @@ void OnUpdateTimer() {
 // Oberflaeche neu starten (nach Sprachwechsel oder Update). exe = nullptr: dieselbe Datei.
 void RestartGui(const wchar_t* path) {
     wchar_t exe[MAX_PATH], cmd[MAX_PATH + 8];
-    if (path) StrCopy(exe, MAX_PATH, path);
-    else GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    swprintf_s(cmd, _countof(cmd), L"\"%ls\"", exe);
+    if (path) {
+        StrCopy(exe, MAX_PATH, path);
+    } else {
+        const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (!n || n >= MAX_PATH) return;
+    }
+    if (!FormatExact(cmd, _countof(cmd), L"\"%ls\"", exe)) return;
     if (g_mutex) { CloseHandle(g_mutex); g_mutex = nullptr; }   // neue Instanz darf starten
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof si);
@@ -1297,8 +1339,11 @@ void RestartGui(const wchar_t* path) {
     if (CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        DestroyWindow(g_main);
+    } else {
+        g_mutex = CreateMutexW(nullptr, TRUE, L"Local\\WgAutoSwitchGui");
+        Msg(g_main, T(L"Die Oberfläche konnte nicht neu gestartet werden."), MB_ICONWARNING);
     }
-    DestroyWindow(g_main);
 }
 
 // Sprache speichern und die Oberflaeche auf Wunsch neu starten (Texte werden beim Start gesetzt).
@@ -1448,7 +1493,6 @@ struct FlyState {
     wchar_t  netTitle[160];      // Netzname
     wchar_t  netSub[160];        // "WLAN, Internet verfuegbar"
     wchar_t  netRule[kRuleLen];  // passende Regel; leer = unbekanntes Netz
-    bool     showTrust;
     int      nTun;
     int      tunIdx[kFlyMaxTun]; // Index in g_m.tun
     int      tunState[kFlyMaxTun];
@@ -1641,10 +1685,25 @@ void BuildFlyState(FlyState& s) {
         }
         // Grund als Satz: warum ist der Tunnel an oder aus?
         const wchar_t* rule = g_m.nIf > 0 ? g_m.ifRule[0] : L"";
+        // Bei mehreren Schnittstellen: die Regel suchen, die den laufenden Tunnel tatsaechlich auswaehlt.
+        const wchar_t* runRule = L"";
+        if (run) {
+            for (int k = 0; k < g_m.nIf && !runRule[0]; ++k) {
+                if (!g_m.ifRule[k][0]) continue;
+                for (int ri = 0; ri < g_m.cfg.ruleCount; ++ri) {
+                    const Rule& rr = g_m.cfg.rules[ri];
+                    if (StrIEq(rr.name, g_m.ifRule[k]) && rr.tunnel >= 0 &&
+                        rr.tunnel < g_m.cfg.tunnelCount && StrIEq(g_m.cfg.tunnels[rr.tunnel], run->name)) {
+                        runRule = g_m.ifRule[k];
+                        break;
+                    }
+                }
+            }
+        }
         if (paused) {
             wchar_t t[16];
             FormatLocalTime(g_m.pausedUntil, t, _countof(t));
-            swprintf_s(s.reason, _countof(s.reason), T(L"Automatik pausiert bis %ls. Danach entscheidet sie wieder selbst."), t);
+            FormatBuf(s.reason, _countof(s.reason), T(L"Automatik pausiert bis %ls. Danach entscheidet sie wieder selbst."), t);
         } else if (manual) {
             StrCopy(s.reason, _countof(s.reason), run ? T(L"Von dir eingeschaltet. Beim nächsten Netzwechsel entscheidet wieder die Automatik.")
                                                       : T(L"Von dir ausgeschaltet. Beim nächsten Netzwechsel entscheidet wieder die Automatik."));
@@ -1654,10 +1713,10 @@ void BuildFlyState(FlyState& s) {
             StrCopy(s.reason, _countof(s.reason), T(L"Zustand unklar – Tunnel zur Sicherheit an."));
         } else if (g_m.nIf == 0) {
             StrCopy(s.reason, _countof(s.reason), T(L"Kein Netz verbunden – der Tunnel bleibt aus und spart Strom."));
-        } else if (rule[0] && run) {
-            swprintf_s(s.reason, _countof(s.reason), T(L"Die Regel %ls leitet dieses Netz über %ls."), rule, run->name);
-        } else if (rule[0]) {
-            swprintf_s(s.reason, _countof(s.reason), T(L"Vertrautes Netz (Regel %ls) – kein Tunnel nötig."), rule);
+        } else if (runRule[0] && run) {
+            FormatBuf(s.reason, _countof(s.reason), T(L"Die Regel %ls leitet dieses Netz über %ls."), runRule, run->name);
+        } else if (rule[0] && !run) {
+            FormatBuf(s.reason, _countof(s.reason), T(L"Vertrautes Netz (Regel %ls) – kein Tunnel nötig."), rule);
         } else if (run) {
             StrCopy(s.reason, _countof(s.reason), T(L"Unbekanntes Netz – der Standardtunnel schützt dich."));
         } else {
@@ -1699,7 +1758,6 @@ void BuildFlyState(FlyState& s) {
                 Appendf(s.netSub, _countof(s.netSub), L", %ls", more);
             }
             StrCopy(s.netRule, kRuleLen, rule);
-            s.showTrust = !rule[0];
         }
         // Tunnel
         for (int i = 0; i < g_m.nTun && s.nTun < kFlyMaxTun; ++i)
@@ -1830,7 +1888,7 @@ void FlyoutLayout() {
 
     // Fenstertitel = Zustand (wird von Bildschirmlesern beim Oeffnen vorgelesen)
     wchar_t title[320];
-    swprintf_s(title, _countof(title), L"%ls – %ls. %ls", kTitle, g_fs.head, g_fs.reason);
+    FormatBuf(title, _countof(title), L"%ls – %ls. %ls", kTitle, g_fs.head, g_fs.reason);
     SetWindowTextW(g_flyout, title);
     PlaceFlyout(W, y);
 }
@@ -2222,6 +2280,8 @@ void CreateMainFonts() {
     g_fontTitle = CreateFontIndirectW(&lf);
     if (!g_brBg) g_brBg = CreateSolidBrush(fc::Bg);
     if (!g_brSurface) g_brSurface = CreateSolidBrush(fc::Surface);
+    if (!g_brWarn) g_brWarn = CreateSolidBrush(fc::WarnBg);
+    if (!g_brInfo) g_brInfo = CreateSolidBrush(fc::BlueSoft);
 }
 
 // Text nur setzen, wenn er sich aendert: sonst springt die Schreibmarke und es flackert.
@@ -2305,9 +2365,13 @@ const wchar_t* ReadRuleFields(HWND h, Config& cfg, int editIndex, Rule& out) {
     StrCopy(r.name, kRuleLen, v);
     const LRESULT type = SendMessageW(GetDlgItem(h, IDC_F_TYPE), CB_GETCURSEL, 0, 0);
     if (type >= 1 && type <= 4) { r.hasKind = true; r.kind = kKinds[type - 1]; }
-    if (GetText(GetDlgItem(h, IDC_F_SSID), v, kDnsLen)) {
+    // SSID unveraendert lesen (fuehrende/abschliessende Leerzeichen koennen Teil der SSID sein).
+    GetWindowTextW(GetDlgItem(h, IDC_F_SSID), v, kDnsLen);
+    if (v[0]) {
         const int utf8 = WideCharToMultiByte(CP_UTF8, 0, v, -1, nullptr, 0, nullptr, nullptr);
-        if (utf8 - 1 > 32 || wcschr(v, L'"')) return T(L"SSID: höchstens 32 Byte, ohne Anführungszeichen.");
+        bool badChar = false;
+        for (const wchar_t* p = v; *p; ++p) if (*p == L'"' || *p < 0x20) { badChar = true; break; }
+        if (utf8 <= 1 || utf8 - 1 > 32 || badChar) return T(L"SSID: höchstens 32 Byte, ohne Anführungszeichen.");
         r.hasSsid = true;
         StrCopy(r.ssid, kSsidLen, v);
     }
@@ -2401,7 +2465,10 @@ void ReadServiceLog() {
             const EVENTLOGRECORD* r = reinterpret_cast<const EVENTLOGRECORD*>(buf + off);
             if (r->Length < sizeof(EVENTLOGRECORD) || off + r->Length > read) { off = read; break; }
             const wchar_t* source = reinterpret_cast<const wchar_t*>(buf + off + sizeof(EVENTLOGRECORD));
-            if (StrIEq(source, L"WgAutoSwitch") && r->NumStrings >= 1 && r->StringOffset < r->Length) {
+            const size_t srcMax = (r->Length - sizeof(EVENTLOGRECORD)) / sizeof(wchar_t);
+            size_t srcLen = 0;
+            while (srcLen < srcMax && source[srcLen]) ++srcLen;
+            if (srcLen < srcMax && StrIEq(source, L"WgAutoSwitch") && r->NumStrings >= 1 && r->StringOffset < r->Length) {
                 LogEntry& e = g_log[g_logN++];
                 // TimeGenerated: Sekunden seit 1970 (UTC) -> FILETIME
                 const ULONGLONG ft = (static_cast<ULONGLONG>(r->TimeGenerated) + 11644473600ull) * 10000000ull;
@@ -2423,14 +2490,15 @@ void ReadServiceLog() {
 }
 
 void FormatLogTime(const FILETIME& ft, wchar_t* out, int cap) {
-    FILETIME local;
-    SYSTEMTIME st;
-    FileTimeToLocalFileTime(&ft, &local);
-    FileTimeToSystemTime(&local, &st);
+    SYSTEMTIME utc, st;
+    if (!FileTimeToSystemTime(&ft, &utc) || !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &st)) {
+        FormatBuf(out, static_cast<size_t>(cap), L"?");
+        return;
+    }
     wchar_t d[32] = L"", t[32] = L"";
     GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &st, nullptr, d, _countof(d), nullptr);
     GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, nullptr, t, _countof(t));
-    swprintf_s(out, static_cast<size_t>(cap), L"%ls %ls", d, t);
+    FormatBuf(out, static_cast<size_t>(cap), L"%ls %ls", d, t);
 }
 
 const wchar_t* LogTypeName(WORD type) {
@@ -2443,7 +2511,7 @@ void ShowLogDetail() {
     if (i >= 0 && i < g_logN) {
         wchar_t when[64];
         FormatLogTime(g_log[i].time, when, _countof(when));
-        swprintf_s(text, _countof(text), L"%ls  ·  %ls\r\n%ls", when, LogTypeName(g_log[i].type), g_log[i].text);
+        FormatBuf(text, _countof(text), L"%ls  ·  %ls\r\n%ls", when, LogTypeName(g_log[i].type), g_log[i].text);
     } else {
         StrCopy(text, _countof(text), g_logN ? T(L"Eintrag auswählen, um den ganzen Text zu sehen.")
                                              : T(L"Noch keine Einträge. Der Dienst schreibt nur Zustandswechsel ins Protokoll."));
@@ -2605,7 +2673,8 @@ void FillTunnels() {
     HWND lb = Item(IDC_TUNLIST);
     const int before = TunSel();
     wchar_t selName[kNameLen] = L"";
-    if (before >= 0) SendMessageW(lb, LB_GETTEXT, static_cast<WPARAM>(before), reinterpret_cast<LPARAM>(selName));
+    if (before >= 0 && SendMessageW(lb, LB_GETTEXTLEN, static_cast<WPARAM>(before), 0) < static_cast<LRESULT>(_countof(selName)))
+        SendMessageW(lb, LB_GETTEXT, static_cast<WPARAM>(before), reinterpret_cast<LPARAM>(selName));
     SyncListNames(lb, g_m.nTun, TunName);
     int sel = -1;   // Auswahl am Namen festhalten (Reihenfolge kann sich aendern)
     for (int i = 0; i < g_m.nTun && selName[0]; ++i) if (StrIEq(g_m.tun[i].name, selName)) sel = i;
@@ -2773,7 +2842,7 @@ void UpdateUi() {
     FlyState fs;
     BuildFlyState(fs);
     wchar_t tt[320];
-    swprintf_s(tt, _countof(tt), L"%ls. %ls", fs.head, fs.reason);
+    FormatBuf(tt, _countof(tt), L"%ls. %ls", fs.head, fs.reason);
     SetTextIfChanged(Item(IDC_TILE), tt);
     InvalidateRect(Item(IDC_TILE), nullptr, FALSE);
 
@@ -3542,19 +3611,40 @@ void ApplyConfig() {
     const LRESULT sel = SendMessageW(Item(IDC_DEFAULT), CB_GETCURSEL, 0, 0);
     if (sel < 0) { ShowPage(1); Msg(g_main, T(L"Bitte einen Standardtunnel wählen (zuerst einen Tunnel importieren)."), MB_ICONWARNING); return; }
     wchar_t def[kNameLen];
-    if (SendMessageW(Item(IDC_DEFAULT), CB_GETLBTEXTLEN, static_cast<WPARAM>(sel), 0) >= kNameLen) return;
+    if (SendMessageW(Item(IDC_DEFAULT), CB_GETLBTEXTLEN, static_cast<WPARAM>(sel), 0) >= kNameLen) {
+        Msg(g_main, T(L"Zu viele Tunnel."), MB_ICONWARNING);
+        return;
+    }
     SendMessageW(Item(IDC_DEFAULT), CB_GETLBTEXT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(def));
-    g_edit.defaultTunnel = AddTunnel(g_edit, def);
-    if (g_edit.defaultTunnel < 0) return;
+    // Tunnel-Tabelle neu aufbauen, damit geloeschte/gewechselte Tunnel keinen Platz belegen.
+    Config compacted = g_edit;
+    compacted.tunnelCount = 0;
+    compacted.defaultTunnel = AddTunnel(compacted, def);
+    for (int i = 0; i < compacted.ruleCount && compacted.defaultTunnel >= 0; ++i) {
+        const int oldIdx = compacted.rules[i].tunnel;
+        if (oldIdx >= 0 && oldIdx < g_edit.tunnelCount) {
+            compacted.rules[i].tunnel = AddTunnel(compacted, g_edit.tunnels[oldIdx]);
+            if (compacted.rules[i].tunnel < 0) { Msg(g_main, T(L"Zu viele Tunnel."), MB_ICONWARNING); return; }
+        }
+    }
+    if (compacted.defaultTunnel < 0) { Msg(g_main, T(L"Zu viele Tunnel."), MB_ICONWARNING); return; }
+    g_edit = compacted;
 
     static wchar_t text[48 * 1024];
     if (!WriteConfigText(g_edit, text, _countof(text))) { Msg(g_main, T(L"Die Konfiguration enthält ungültige Werte."), MB_ICONERROR); return; }
-    wchar_t dir[MAX_PATH], tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, dir);
-    swprintf_s(tmp, _countof(tmp), L"%lswgas-config-%lu.ini", dir, GetTickCount());
-    if (!WriteUtf16File(tmp, text, false)) { Msg(g_main, T(L"Temporäre Datei konnte nicht geschrieben werden."), MB_ICONERROR); return; }
-    wchar_t params[MAX_PATH + 32];
-    swprintf_s(params, _countof(params), L"setconfig \"%ls\"", tmp);
+    wchar_t dir[MAX_PATH], tmp[MAX_PATH], params[MAX_PATH + 32];
+    const DWORD tn = GetTempPathW(MAX_PATH, dir);
+    if (!tn || tn >= MAX_PATH ||
+        !FormatExact(tmp, _countof(tmp), L"%lswgas-config-%lu-%lu.ini", dir, GetCurrentProcessId(), GetTickCount()) ||
+        !WriteUtf16File(tmp, text, false)) {
+        Msg(g_main, T(L"Temporäre Datei konnte nicht geschrieben werden."), MB_ICONERROR);
+        return;
+    }
+    if (!FormatExact(params, _countof(params), L"setconfig \"%ls\"", tmp)) {
+        DeleteFileW(tmp);
+        Msg(g_main, T(L"Temporäre Datei konnte nicht geschrieben werden."), MB_ICONERROR);
+        return;
+    }
     RunWgasElevated(g_main, params, Op::SetConfig, tmp);
 }
 
@@ -3577,28 +3667,38 @@ void OnCommand(int id) {
         break;
     case IDC_CONNECT:   // Verbinden bzw. Trennen der gewaehlten Tunnelzeile
         if (tun && tun->state == static_cast<int>(TState::Running)) SendCommand(L"disconnect");
-        else if (tun) { swprintf_s(req, _countof(req), L"connect\t%ls", tun->name); SendCommand(req); }
-        break;
-    case IDC_DISCONNECT:
-        SendCommand(L"disconnect");
+        else if (tun) { FormatBuf(req, _countof(req), L"connect\t%ls", tun->name); SendCommand(req); }
         break;
     case IDC_AUTO:
         SendCommand(StrEq(g_m.mode, L"paused") ? L"resume" : L"auto");
         break;
     case IDC_IMPORT: {
         wchar_t file[MAX_PATH] = L"";
+        wchar_t filter[256];
+        {
+            // Doppelt-NUL-terminierte Filterliste aus normalen Schluesseln zusammensetzen
+            wchar_t* p = filter;
+            const wchar_t* end = filter + _countof(filter) - 1;
+            auto addPart = [&](const wchar_t* s) {
+                while (*s && p < end) *p++ = *s++;
+                if (p < end) *p++ = 0;
+            };
+            addPart(T(L"WireGuard-Konfiguration (*.conf)"));
+            addPart(L"*.conf");
+            addPart(T(L"Alle Dateien"));
+            addPart(L"*.*");
+            *p = 0;
+        }
         OPENFILENAMEW ofn;
         ZeroMemory(&ofn, sizeof ofn);
         ofn.lStructSize = sizeof ofn;
         ofn.hwndOwner = g_main;
-        ofn.lpstrFilter = T(L"WireGuard-Konfiguration (*.conf)\0*.conf\0Alle Dateien\0*.*\0");
+        ofn.lpstrFilter = filter;
         ofn.lpstrFile = file;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if (GetOpenFileNameW(&ofn)) {
-            swprintf_s(params, _countof(params), L"--new \"%ls\"", file);
+        if (GetOpenFileNameW(&ofn) && FormatExact(params, _countof(params), L"--new \"%ls\"", file))
             RunSelfElevated(g_main, params);
-        }
         break;
     }
     case IDC_CLIP:
@@ -3840,12 +3940,14 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (p && p->process) {
             DWORD code = 1;
             GetExitCodeProcess(p->process, &code);
-            if (p->wait) UnregisterWait(p->wait);
+            if (p->wait) UnregisterWaitEx(p->wait, INVALID_HANDLE_VALUE);
             CloseHandle(p->process);
             const bool updated = p->op == Op::Update && code == 0;
             if (p->op == Op::SetConfig) {
                 if (code == 0) g_dirty = false;
                 if (p->tmp[0]) DeleteFileW(p->tmp);   // falls wgas.exe sie nicht schon geloescht hat
+            } else if (p->op == Op::Update) {
+                if (p->tmp[0]) CleanupUpdateDir(p->tmp);
             }
             ZeroBytes(p, sizeof *p);
             if (updated) {   // neue Oberflaeche aus dem Programmordner starten
@@ -3860,6 +3962,11 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HideMain();
         return 0;
     case WM_DESTROY:
+        for (Pending& p : g_pending) {
+            if (p.wait) UnregisterWaitEx(p.wait, INVALID_HANDLE_VALUE);
+            if (p.process) CloseHandle(p.process);
+            ZeroBytes(&p, sizeof p);
+        }
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
         return 0;
@@ -3929,16 +4036,22 @@ int RunMain(bool startHidden) {
     ShowPrivacyNoticeOnce();
     SetTimer(g_main, TIMER_UPDATE, 60u * 1000u, nullptr);   // erste automatische Pruefung nach 1 Minute
 
-    // Nachrichtenschleife: wartet zusaetzlich auf das Zustandssignal des Dienstes.
+    // Nachrichtenschleife: wartet zusaetzlich auf das naechste Ping-Pong-Zustandssignal des Dienstes.
     MSG msg;
     for (;;) {
-        const DWORD n = g_stateEv ? 1 : 0;
-        const DWORD r = MsgWaitForMultipleObjectsEx(n, &g_stateEv, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        HANDLE waitEv = (g_m.connected && g_stateEv[0] && g_stateEv[1])
+                            ? g_stateEv[(g_m.stateSeq + 1ull) & 1ull]
+                            : nullptr;
+        const DWORD n = waitEv ? 1 : 0;
+        const DWORD r = MsgWaitForMultipleObjectsEx(n, waitEv ? &waitEv : nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (n && r == WAIT_OBJECT_0) { Refresh(); continue; }
-        if (r == WAIT_FAILED) { CloseHandle(g_stateEv); g_stateEv = nullptr; Sleep(100); }
+        if (r == WAIT_FAILED) {
+            for (HANDLE& ev : g_stateEv) if (ev) { CloseHandle(ev); ev = nullptr; }
+            Sleep(100);
+        }
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
-                if (g_stateEv) CloseHandle(g_stateEv);
+                for (HANDLE& ev : g_stateEv) if (ev) { CloseHandle(ev); ev = nullptr; }
                 if (g_mutex) CloseHandle(g_mutex);
                 return static_cast<int>(msg.wParam);
             }

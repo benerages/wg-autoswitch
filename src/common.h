@@ -39,7 +39,8 @@ inline constexpr wchar_t kSvcAccount[]   = L"NT SERVICE\\WgAutoSwitch";
 inline constexpr wchar_t kRegKey[]       = L"SOFTWARE\\WgAutoSwitch";
 inline constexpr wchar_t kTunnelPrefix[] = L"WireGuardTunnel$";
 inline constexpr wchar_t kPipeName[]     = L"\\\\.\\pipe\\WgAutoSwitch";
-inline constexpr wchar_t kStateEvent[]   = L"Global\\WgAutoSwitchState";  // Signal "Zustand geaendert"
+inline constexpr wchar_t kStateEvent[]   = L"Global\\WgAutoSwitchState";   // Ping-Pong-Signal 0
+inline constexpr wchar_t kStateEvent1[]  = L"Global\\WgAutoSwitchState1";  // Ping-Pong-Signal 1
 
 constexpr int   kMaxKnown     = 32;      // Tunnel-Dienste insgesamt (Konfiguration + installiert)
 constexpr DWORD kPipeReqChars = 512;     // Anfrage an den Dienst (Zeichen)
@@ -59,6 +60,8 @@ extern Paths g_paths;
 bool InitPaths(Paths& p);
 
 // ------------------------------------------------------------------ Text
+void FormatBuf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...);    // kuerzt bei Ueberlauf, nie Absturz
+bool FormatExact(wchar_t* buf, size_t cap, const wchar_t* fmt, ...);  // false bei Ueberlauf (fuer Pfade/Befehle)
 void Appendf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...);
 void MacToStr(const unsigned char* m, wchar_t* out, size_t cap);
 void SanitizeField(const wchar_t* in, wchar_t* out, size_t cap);   // Tab/Zeilenumbruch -> '?'
@@ -129,6 +132,8 @@ bool ReadFileVersion(const wchar_t* path, unsigned out[3]);
 // Authenticode-Signatur gueltig (inkl. Sperrpruefung) UND Herausgeber (CN) == expected.
 // 0 = in Ordnung, sonst Fehlercode (z. B. TRUST_E_NOSIGNATURE). signer: gefundener Herausgeber.
 DWORD VerifyPublisher(const wchar_t* path, const wchar_t* expected, wchar_t* signer, size_t cap);
+// Prueft die (mit-signierten) Versionsressourcen ProductName ("WG-AutoSwitch") und OriginalFilename.
+bool VerifyPeIdentity(const wchar_t* path, const wchar_t* expectedOriginalName);
 // SHA-256 einer Datei als 64 Kleinbuchstaben-Hexziffern.
 bool Sha256File(const wchar_t* path, wchar_t* hex, size_t cap);
 // Native Architektur des Geraets ("arm64" oder "x64"), auch wenn ein x64-Build emuliert laeuft.

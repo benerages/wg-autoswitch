@@ -31,16 +31,34 @@ bool InitPaths(Paths& p) {
     const DWORD a = ExpandEnvironmentStringsW(L"%ProgramFiles%", pf, MAX_PATH);
     const DWORD b = ExpandEnvironmentStringsW(L"%ProgramData%", pd, MAX_PATH);
     if (!a || a > MAX_PATH || !b || b > MAX_PATH || pf[0] == L'%' || pd[0] == L'%') return false;
-    swprintf_s(p.progDir, MAX_PATH, L"%ls\\WgAutoSwitch", pf);
-    swprintf_s(p.exe,     MAX_PATH, L"%ls\\WgAutoSwitch\\wgas.exe", pf);
-    swprintf_s(p.guiExe,  MAX_PATH, L"%ls\\WgAutoSwitch\\wgas-gui.exe", pf);
-    swprintf_s(p.dataDir, MAX_PATH, L"%ls\\WgAutoSwitch", pd);
-    swprintf_s(p.cfg,     MAX_PATH, L"%ls\\WgAutoSwitch\\config.ini", pd);
-    swprintf_s(p.tunDir,  MAX_PATH, L"%ls\\WgAutoSwitch\\tunnels", pd);
     // Das WireGuard-MSI installiert fest nach %ProgramFiles%\WireGuard (kein waehlbarer Ordner);
     // %ProgramFiles% zeigt auch dann richtig, wenn Windows nicht auf C: liegt.
-    swprintf_s(p.wgExe,   MAX_PATH, L"%ls\\WireGuard\\wireguard.exe", pf);
-    return true;
+    return FormatExact(p.progDir, MAX_PATH, L"%ls\\WgAutoSwitch", pf) &&
+           FormatExact(p.exe,     MAX_PATH, L"%ls\\WgAutoSwitch\\wgas.exe", pf) &&
+           FormatExact(p.guiExe,  MAX_PATH, L"%ls\\WgAutoSwitch\\wgas-gui.exe", pf) &&
+           FormatExact(p.dataDir, MAX_PATH, L"%ls\\WgAutoSwitch", pd) &&
+           FormatExact(p.cfg,     MAX_PATH, L"%ls\\WgAutoSwitch\\config.ini", pd) &&
+           FormatExact(p.tunDir,  MAX_PATH, L"%ls\\WgAutoSwitch\\tunnels", pd) &&
+           FormatExact(p.wgExe,   MAX_PATH, L"%ls\\WireGuard\\wireguard.exe", pf);
+}
+
+void FormatBuf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
+    if (!cap) return;
+    buf[0] = 0;
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf_s(buf, cap, _TRUNCATE, fmt, ap);
+    va_end(ap);
+}
+
+bool FormatExact(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
+    if (!cap) return false;
+    buf[0] = 0;
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = _vsnwprintf_s(buf, cap, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    return n >= 0;
 }
 
 void Appendf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
@@ -190,17 +208,16 @@ void CleanValue(wchar_t* v) {
     if (s != v) memmove(v, s, (wcslen(s) + 1) * sizeof(wchar_t));
 }
 
-// Ganze Sektion roh lesen ("key=value\0key=value\0\0"). GetPrivateProfileSection liefert
-// die Werte unveraendert (inkl. Anfuehrungszeichen), anders als GetPrivateProfileString.
-wchar_t g_sec[16384];
+constexpr DWORD kSecBufChars   = 16384;
+constexpr DWORD kNamesBufChars = 8192;
 
-bool LoadSection(const wchar_t* path, const wchar_t* sec, wchar_t* err, size_t errCap) {
-    const DWORD n = GetPrivateProfileSectionW(sec, g_sec, static_cast<DWORD>(_countof(g_sec)), path);
-    if (n >= _countof(g_sec) - 2) {
-        swprintf_s(err, errCap, T(L"Sektion [%ls] ist zu gross."), sec);
+bool LoadSection(const wchar_t* path, const wchar_t* sec, wchar_t* secBuf, wchar_t* err, size_t errCap) {
+    const DWORD n = GetPrivateProfileSectionW(sec, secBuf, kSecBufChars, path);
+    if (n >= kSecBufChars - 2) {
+        FormatBuf(err, errCap, T(L"Sektion [%ls] ist zu gross."), sec);
         return false;
     }
-    if (n == 0) g_sec[0] = g_sec[1] = 0;
+    if (n == 0) secBuf[0] = secBuf[1] = 0;
     return true;
 }
 
@@ -217,24 +234,30 @@ bool SplitLine(const wchar_t* line, wchar_t* key, int keyCap, const wchar_t*& va
     return true;
 }
 
-bool CheckKeys(const wchar_t* sec, const wchar_t* const* allowed, int nAllowed, wchar_t* err, size_t errCap) {
-    for (const wchar_t* p = g_sec; *p; p += wcslen(p) + 1) {
+bool CheckKeys(const wchar_t* sec, const wchar_t* secBuf, const wchar_t* const* allowed, int nAllowed, wchar_t* err, size_t errCap) {
+    bool seen[16] = {};
+    for (const wchar_t* p = secBuf; *p; p += wcslen(p) + 1) {
         wchar_t key[64];
         const wchar_t* value = nullptr;
         if (!SplitLine(p, key, 64, value)) continue;
-        bool known = false;
-        for (int i = 0; i < nAllowed; ++i) if (StrIEq(key, allowed[i])) known = true;
-        if (!known) {
-            swprintf_s(err, errCap, T(L"Unbekannter Schluessel \"%ls\" in [%ls]."), key, sec);
+        int idx = -1;
+        for (int i = 0; i < nAllowed; ++i) if (StrIEq(key, allowed[i])) { idx = i; break; }
+        if (idx < 0) {
+            FormatBuf(err, errCap, T(L"Unbekannter Schluessel \"%ls\" in [%ls]."), key, sec);
             return false;
         }
+        if (idx < static_cast<int>(_countof(seen)) && seen[idx]) {
+            FormatBuf(err, errCap, T(L"Doppelter Schluessel \"%ls\" in [%ls]."), key, sec);
+            return false;
+        }
+        if (idx < static_cast<int>(_countof(seen))) seen[idx] = true;
     }
     return true;
 }
 
 // 0 = fehlt, 1 = gelesen, -1 = zu lang. Liest aus der zuletzt geladenen Sektion.
-int ReadKey(const wchar_t* key, wchar_t* out, int cap) {
-    for (const wchar_t* p = g_sec; *p; p += wcslen(p) + 1) {
+int ReadKey(const wchar_t* secBuf, const wchar_t* key, wchar_t* out, int cap) {
+    for (const wchar_t* p = secBuf; *p; p += wcslen(p) + 1) {
         wchar_t k[64];
         const wchar_t* value = nullptr;
         if (!SplitLine(p, k, 64, value) || !StrIEq(k, key)) continue;
@@ -264,116 +287,154 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
     ResetConfig(c);
     err[0] = 0;
 
+    // Absoluten Pfad aufloesen: GetPrivateProfile* sucht blosse Dateinamen sonst in %SystemRoot%.
+    wchar_t fullPath[MAX_PATH];
+    const DWORD fp = GetFullPathNameW(path, MAX_PATH, fullPath, nullptr);
+    if (!fp || fp >= MAX_PATH) {
+        FormatBuf(err, errCap, T(L"%ls nicht gefunden (Fehler %lu)."), path, fp ? ERROR_FILENAME_EXCED_RANGE : GetLastError());
+        return false;
+    }
+
     // Lesbarkeit pruefen: die Profile-API meldet fehlenden Zugriff nicht.
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+    HANDLE f = CreateFileW(fullPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
         const DWORD e = GetLastError();
-        if (e == ERROR_ACCESS_DENIED) swprintf_s(err, errCap, T(L"Kein Lesezugriff auf %ls (als Administrator ausfuehren)."), path);
-        else swprintf_s(err, errCap, T(L"%ls nicht gefunden (Fehler %lu)."), path, e);
+        if (e == ERROR_ACCESS_DENIED) FormatBuf(err, errCap, T(L"Kein Lesezugriff auf %ls (als Administrator ausfuehren)."), fullPath);
+        else FormatBuf(err, errCap, T(L"%ls nicht gefunden (Fehler %lu)."), fullPath, e);
         return false;
     }
     CloseHandle(f);
 
+    HANDLE heap = GetProcessHeap();
+    wchar_t* secBuf = static_cast<wchar_t*>(HeapAlloc(heap, 0, kSecBufChars * sizeof(wchar_t)));
+    wchar_t* names = static_cast<wchar_t*>(HeapAlloc(heap, 0, kNamesBufChars * sizeof(wchar_t)));
+    if (!secBuf || !names) {
+        if (secBuf) HeapFree(heap, 0, secBuf);
+        if (names) HeapFree(heap, 0, names);
+        FormatBuf(err, errCap, T(L"Nicht genug Speicher."));
+        return false;
+    }
+    auto done = [&](bool ok) {
+        HeapFree(heap, 0, secBuf);
+        HeapFree(heap, 0, names);
+        return ok;
+    };
+
     static const wchar_t* const kGeneralKeys[] = { L"default_tunnel", L"debounce_ms", L"no_network", L"captive_portal" };
     static const wchar_t* const kRuleKeys[] = { L"type", L"ssid", L"bssid", L"gateway_mac", L"dns_suffix", L"tunnel" };
 
-    if (!LoadSection(path, L"general", err, errCap) || !CheckKeys(L"general", kGeneralKeys, 4, err, errCap)) return false;
+    if (!LoadSection(fullPath, L"general", secBuf, err, errCap) ||
+        !CheckKeys(L"general", secBuf, kGeneralKeys, 4, err, errCap))
+        return done(false);
     wchar_t v[kDnsLen];
-    int r = ReadKey(L"default_tunnel", v, kNameLen);
+    int r = ReadKey(secBuf, L"default_tunnel", v, kNameLen);
     if (r != 1 || !IsValidTunnelName(v)) {
-        swprintf_s(err, errCap, T(L"[general] default_tunnel fehlt oder ist ungueltig (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen, nicht \"none\")."));
-        return false;
+        FormatBuf(err, errCap, T(L"[general] default_tunnel fehlt oder ist ungueltig (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen, nicht \"none\")."));
+        return done(false);
     }
     c.defaultTunnel = AddTunnel(c, v);
-    if ((r = ReadKey(L"debounce_ms", v, 16)) != 0) {
+    if ((r = ReadKey(secBuf, L"debounce_ms", v, 16)) != 0) {
         unsigned ms = 0;
         if (r < 0 || !ParseUInt(v, ms) || ms < 500 || ms > 10000) {
-            swprintf_s(err, errCap, T(L"[general] debounce_ms muss zwischen 500 und 10000 liegen."));
-            return false;
+            FormatBuf(err, errCap, T(L"[general] debounce_ms muss zwischen 500 und 10000 liegen."));
+            return done(false);
         }
         c.debounceMs = ms;
     }
-    if ((r = ReadKey(L"no_network", v, 8)) != 0) {
+    if ((r = ReadKey(secBuf, L"no_network", v, 8)) != 0) {
         if (r > 0 && StrIEq(v, L"on")) c.noNetworkOn = true;
-        else if (r < 0 || !StrIEq(v, L"off")) { swprintf_s(err, errCap, T(L"[general] no_network: on oder off.")); return false; }
+        else if (r < 0 || !StrIEq(v, L"off")) { FormatBuf(err, errCap, T(L"[general] no_network: on oder off.")); return done(false); }
     }
-    if ((r = ReadKey(L"captive_portal", v, 8)) != 0) {
+    if ((r = ReadKey(secBuf, L"captive_portal", v, 8)) != 0) {
         if (r > 0 && StrIEq(v, L"ignore")) c.captiveWait = false;
-        else if (r < 0 || !StrIEq(v, L"wait")) { swprintf_s(err, errCap, T(L"[general] captive_portal: wait oder ignore.")); return false; }
+        else if (r < 0 || !StrIEq(v, L"wait")) { FormatBuf(err, errCap, T(L"[general] captive_portal: wait oder ignore.")); return done(false); }
     }
 
-    static wchar_t names[8192];
-    const DWORD n = GetPrivateProfileSectionNamesW(names, static_cast<DWORD>(_countof(names)), path);
-    if (n >= _countof(names) - 2) { swprintf_s(err, errCap, T(L"Zu viele Sektionen.")); return false; }
+    const DWORD n = GetPrivateProfileSectionNamesW(names, kNamesBufChars, fullPath);
+    if (n >= kNamesBufChars - 2) { FormatBuf(err, errCap, T(L"Zu viele Sektionen.")); return done(false); }
+    if (n == 0) names[0] = names[1] = 0;
 
+    bool seenGeneral = false;
     for (const wchar_t* sec = names; *sec; sec += wcslen(sec) + 1) {
-        if (StrIEq(sec, L"general")) continue;
+        if (StrIEq(sec, L"general")) {
+            if (seenGeneral) { FormatBuf(err, errCap, T(L"Doppelte Sektion [%ls]."), sec); return done(false); }
+            seenGeneral = true;
+            continue;
+        }
         if (!StartsWithI(sec, L"network.")) {
-            swprintf_s(err, errCap, T(L"Unbekannte Sektion [%ls] (erlaubt: [general], [network.<name>])."), sec);
-            return false;
+            FormatBuf(err, errCap, T(L"Unbekannte Sektion [%ls] (erlaubt: [general], [network.<name>])."), sec);
+            return done(false);
         }
         const wchar_t* rname = sec + 8;
-        if (!IsValidRuleName(rname)) { swprintf_s(err, errCap, T(L"Ungueltiger Regelname [%ls]."), sec); return false; }
-        if (c.ruleCount >= kMaxRules) { swprintf_s(err, errCap, T(L"Mehr als %d Regeln."), kMaxRules); return false; }
-        if (!LoadSection(path, sec, err, errCap) || !CheckKeys(sec, kRuleKeys, 6, err, errCap)) return false;
+        if (!IsValidRuleName(rname)) { FormatBuf(err, errCap, T(L"Ungueltiger Regelname [%ls]."), sec); return done(false); }
+        for (int i = 0; i < c.ruleCount; ++i) {
+            if (StrIEq(c.rules[i].name, rname)) {
+                FormatBuf(err, errCap, T(L"Doppelte Sektion [%ls]."), sec);
+                return done(false);
+            }
+        }
+        if (c.ruleCount >= kMaxRules) { FormatBuf(err, errCap, T(L"Mehr als %d Regeln."), kMaxRules); return done(false); }
+        if (!LoadSection(fullPath, sec, secBuf, err, errCap) ||
+            !CheckKeys(sec, secBuf, kRuleKeys, 6, err, errCap))
+            return done(false);
 
         Rule& rule = c.rules[c.ruleCount];
         ZeroBytes(&rule, sizeof rule);
         StrCopy(rule.name, kRuleLen, rname);
         rule.tunnel = kNoTunnel;
 
-        if ((r = ReadKey(L"type", v, 16)) != 0) {
-            if (r < 0 || !ParseKind(v, rule.kind)) { swprintf_s(err, errCap, T(L"[%ls] type: ethernet, wifi, mobile oder other."), sec); return false; }
+        if ((r = ReadKey(secBuf, L"type", v, 16)) != 0) {
+            if (r < 0 || !ParseKind(v, rule.kind)) { FormatBuf(err, errCap, T(L"[%ls] type: ethernet, wifi, mobile oder other."), sec); return done(false); }
             rule.hasKind = true;
         }
-        if ((r = ReadKey(L"gateway_mac", v, 32)) != 0) {
+        if ((r = ReadKey(secBuf, L"gateway_mac", v, 32)) != 0) {
             if (r < 0 || !ParseMac(v, rule.gwMac) || MacIsZero(rule.gwMac)) {
-                swprintf_s(err, errCap, T(L"[%ls] gateway_mac: Format 00:11:22:33:44:55."), sec);
-                return false;
+                FormatBuf(err, errCap, T(L"[%ls] gateway_mac: Format 00:11:22:33:44:55."), sec);
+                return done(false);
             }
             rule.hasMac = true;
         }
-        if ((r = ReadKey(L"bssid", v, 32)) != 0) {
+        if ((r = ReadKey(secBuf, L"bssid", v, 32)) != 0) {
             if (r < 0 || !ParseMac(v, rule.bssid) || MacIsZero(rule.bssid)) {
-                swprintf_s(err, errCap, T(L"[%ls] bssid: Format 00:11:22:33:44:55."), sec);
-                return false;
+                FormatBuf(err, errCap, T(L"[%ls] bssid: Format 00:11:22:33:44:55."), sec);
+                return done(false);
             }
             rule.hasBssid = true;
         }
-        r = ReadKey(L"dns_suffix", v, kDnsLen);
+        r = ReadKey(secBuf, L"dns_suffix", v, kDnsLen);
         if (r < 0 || (r > 0 && v[0])) {
-            if (r < 0 || !IsValidDnsSuffix(v)) { swprintf_s(err, errCap, T(L"[%ls] dns_suffix ungueltig (A-Z a-z 0-9 . -)."), sec); return false; }
+            if (r < 0 || !IsValidDnsSuffix(v)) { FormatBuf(err, errCap, T(L"[%ls] dns_suffix ungueltig (A-Z a-z 0-9 . -)."), sec); return done(false); }
             StrCopy(rule.dnsSuffix, kDnsLen, v);
             rule.hasDns = true;
         }
-        r = ReadKey(L"ssid", v, kSsidLen);
+        r = ReadKey(secBuf, L"ssid", v, kSsidLen);
         if (r < 0 || (r > 0 && v[0])) {
             const int utf8 = r > 0 ? WideCharToMultiByte(CP_UTF8, 0, v, -1, nullptr, 0, nullptr, nullptr) : 0;
-            if (r < 0 || utf8 <= 1 || utf8 - 1 > 32) { swprintf_s(err, errCap, T(L"[%ls] ssid: 1-32 Byte."), sec); return false; }
+            if (r < 0 || utf8 <= 1 || utf8 - 1 > 32) { FormatBuf(err, errCap, T(L"[%ls] ssid: 1-32 Byte."), sec); return done(false); }
             StrCopy(rule.ssid, kSsidLen, v);
             rule.hasSsid = true;
         }
-        if (ReadKey(L"tunnel", v, kNameLen) != 1) {
-            swprintf_s(err, errCap, T(L"[%ls] tunnel fehlt (Tunnelname oder none)."), sec);
-            return false;
+        if (ReadKey(secBuf, L"tunnel", v, kNameLen) != 1) {
+            FormatBuf(err, errCap, T(L"[%ls] tunnel fehlt (Tunnelname oder none)."), sec);
+            return done(false);
         }
         if (!StrIEq(v, L"none")) {
-            if (!IsValidTunnelName(v)) { swprintf_s(err, errCap, T(L"[%ls] tunnel: ungueltiger Name."), sec); return false; }
+            if (!IsValidTunnelName(v)) { FormatBuf(err, errCap, T(L"[%ls] tunnel: ungueltiger Name."), sec); return done(false); }
             rule.tunnel = AddTunnel(c, v);
-            if (rule.tunnel < 0) { swprintf_s(err, errCap, T(L"Mehr als %d Tunnel."), kMaxTunnels); return false; }
+            if (rule.tunnel < 0) { FormatBuf(err, errCap, T(L"Mehr als %d Tunnel."), kMaxTunnels); return done(false); }
         }
         if (!RuleStrongEnough(rule)) {
-            swprintf_s(err, errCap,
-                       rule.tunnel == kNoTunnel
-                           ? T(L"[%ls] tunnel = none braucht gateway_mac UND dns_suffix, ssid oder bssid (eine SSID allein ist faelschbar).")
-                           : T(L"[%ls] braucht mindestens ein Merkmal (type, ssid, bssid, gateway_mac, dns_suffix)."),
-                       sec);
-            return false;
+            FormatBuf(err, errCap,
+                      rule.tunnel == kNoTunnel
+                          ? T(L"[%ls] tunnel = none braucht gateway_mac UND dns_suffix, ssid oder bssid (eine SSID allein ist faelschbar).")
+                          : T(L"[%ls] braucht mindestens ein Merkmal (type, ssid, bssid, gateway_mac, dns_suffix)."),
+                      sec);
+            return done(false);
         }
         ++c.ruleCount;
     }
-    return true;
+    return done(true);
 }
 
 void BuildFailsafeConfig(Config& c) {
@@ -423,9 +484,10 @@ bool WriteUtf16File(const wchar_t* path, const wchar_t* text, bool createNew) {
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     const wchar_t bom = 0xFEFF;   // UTF-16 LE: so liest die Profile-API Umlaute korrekt
-    DWORD w = 0;
-    const bool ok = WriteFile(f, &bom, sizeof bom, &w, nullptr) &&
-                    WriteFile(f, text, static_cast<DWORD>(wcslen(text) * sizeof(wchar_t)), &w, nullptr);
+    const DWORD bytes = static_cast<DWORD>(wcslen(text) * sizeof(wchar_t));
+    DWORD w1 = 0, w2 = 0;
+    const bool ok = WriteFile(f, &bom, sizeof bom, &w1, nullptr) && w1 == sizeof bom &&
+                    (bytes == 0 || (WriteFile(f, text, bytes, &w2, nullptr) && w2 == bytes));
     CloseHandle(f);
     return ok;
 }
@@ -473,7 +535,7 @@ bool IsSecureObject(const wchar_t* path) {
 
 bool ConfigIsSecure(const Paths& p, wchar_t* err, size_t errCap) {
     if (!IsSecureObject(p.dataDir) || !IsSecureObject(p.cfg)) {
-        swprintf_s(err, errCap, T(L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren duerfen schreiben). \"wgas reload\" korrigiert das."), p.cfg);
+        FormatBuf(err, errCap, T(L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren duerfen schreiben). \"wgas reload\" korrigiert das."), p.cfg);
         return false;
     }
     return true;
@@ -504,20 +566,20 @@ bool GetServiceSidString(wchar_t* out, size_t cap) {
     if (!LookupAccountNameW(nullptr, kSvcAccount, sid, &cbSid, dom, &cchDom, &use)) return false;
     LPWSTR s = nullptr;
     if (!ConvertSidToStringSidW(sid, &s)) return false;
-    swprintf_s(out, cap, L"%ls", s);
+    const bool ok = FormatExact(out, cap, L"%ls", s);
     LocalFree(s);
-    return true;
+    return ok;
 }
 
 // Datenordner: SYSTEM + Admins Vollzugriff, Dienstkonto nur Lesen.
 // Tunnelordner (private Schluessel): nur SYSTEM + Admins.
 bool SecureDataDir(const Paths& p, const wchar_t* svcSid) {
     wchar_t sddl[256];
-    swprintf_s(sddl, _countof(sddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", svcSid);
+    if (!FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", svcSid)) return false;
     bool ok = ApplySddl(p.dataDir, sddl);
     if (FileExists(p.cfg)) {
-        swprintf_s(sddl, _countof(sddl), L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;%ls)", svcSid);
-        ok = ApplySddl(p.cfg, sddl) && ok;
+        ok = FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;%ls)", svcSid) &&
+             ApplySddl(p.cfg, sddl) && ok;
     }
     ok = ApplySddl(p.tunDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") && ok;
     return ok;
@@ -604,7 +666,7 @@ bool CollectInterfaces(const Config* cfg, Snapshot& s) {
         if (a->OperStatus != IfOperStatusUp) continue;
         if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL) continue;
         if (!a->FirstGatewayAddress) continue;
-        if (a->Description && wcsstr(a->Description, L"WireGuard")) continue;     // F7
+        if (a->Description && ContainsI(a->Description, L"WireGuard")) continue;  // F7
         if (cfg && a->FriendlyName && IsManagedAlias(*cfg, a->FriendlyName)) continue;
 
         IfInfo& f = s.ifs[s.n];
@@ -618,11 +680,14 @@ bool CollectInterfaces(const Config* cfg, Snapshot& s) {
         }
         StrCopy(f.alias, kAliasLen, a->FriendlyName ? a->FriendlyName : L"?");
         StrCopy(f.dnsSuffix, kDnsLen, a->DnsSuffix ? a->DnsSuffix : L"");
-        // IPv4-Gateway bevorzugen, sonst erstes (IPv6) - Dual-Stack und IPv6-only.
-        const IP_ADAPTER_GATEWAY_ADDRESS_LH* gw = a->FirstGatewayAddress;
-        for (const IP_ADAPTER_GATEWAY_ADDRESS_LH* g = a->FirstGatewayAddress; g; g = g->Next)
-            if (g->Address.lpSockaddr && g->Address.lpSockaddr->sa_family == AF_INET) { gw = g; break; }
-        f.hasMac = GatewayMac(a->Luid, gw->Address.lpSockaddr, f.gwMac);
+        // IPv4-Gateway bevorzugen; schlaegt ARP fehl, uebrige Gateways (IPv6) versuchen.
+        for (int pass = 0; pass < 2 && !f.hasMac; ++pass) {
+            for (const IP_ADAPTER_GATEWAY_ADDRESS_LH* g = a->FirstGatewayAddress; g && !f.hasMac; g = g->Next) {
+                if (!g->Address.lpSockaddr) continue;
+                const bool isV4 = g->Address.lpSockaddr->sa_family == AF_INET;
+                if ((pass == 0) == isV4) f.hasMac = GatewayMac(a->Luid, g->Address.lpSockaddr, f.gwMac);
+            }
+        }
         if (f.kind == IfKind::Wifi) QueryWlan(wlan, a->Luid, f);
         ++s.n;
     }
@@ -740,17 +805,28 @@ void EnumTunnels(SC_HANDLE scm, const Config* cfg, KnownTunnels& k) {
     EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, probe, 0, &need, &count,
                           &resume, nullptr);
     if (!need) return;
-    BYTE* buf = static_cast<BYTE*>(HeapAlloc(heap, 0, need + 4096));
-    if (!buf) return;
-    resume = 0;
-    if (EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, buf, need + 4096, &need,
-                              &count, &resume, nullptr)) {
+    DWORD cap = need + 4096;
+    BYTE* buf = nullptr;
+    BOOL ok = FALSE;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (buf) HeapFree(heap, 0, buf);
+        buf = static_cast<BYTE*>(HeapAlloc(heap, 0, cap));
+        if (!buf) return;
+        resume = 0;
+        count = 0;
+        need = 0;
+        ok = EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, buf, cap, &need,
+                                   &count, &resume, nullptr);
+        if (ok || GetLastError() != ERROR_MORE_DATA) break;
+        cap += need + 4096;
+    }
+    if (ok) {
         const ENUM_SERVICE_STATUS_PROCESSW* e = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(buf);
         const size_t plen = wcslen(kTunnelPrefix);
         for (DWORD i = 0; i < count; ++i)
             if (StartsWithI(e[i].lpServiceName, kTunnelPrefix)) AddKnown(k, e[i].lpServiceName + plen);
     }
-    HeapFree(heap, 0, buf);
+    if (buf) HeapFree(heap, 0, buf);
 }
 
 bool TunnelTraffic(const wchar_t* tunnel, ULONG64& rx, ULONG64& tx) {
@@ -867,7 +943,7 @@ bool ReadFileVersion(const wchar_t* path, unsigned out[3]) {
 }
 
 DWORD VerifyPublisher(const wchar_t* path, const wchar_t* expected, wchar_t* signer, size_t cap) {
-    signer[0] = 0;
+    if (cap) signer[0] = 0;
     // 1. Signatur und Zertifikatskette (inkl. Sperrpruefung) durch Windows pruefen lassen.
     WINTRUST_FILE_INFO fi;
     ZeroMemory(&fi, sizeof fi);
@@ -883,37 +959,43 @@ DWORD VerifyPublisher(const wchar_t* path, const wchar_t* expected, wchar_t* sig
     wd.dwStateAction = WTD_STATEACTION_VERIFY;
     GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     const LONG trust = WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
+
+    // 2. Herausgeber (Common Name) direkt aus den geprueften Daten lesen (kein TOCTOU).
+    if (wd.hWVTStateData && cap) {
+        CRYPT_PROVIDER_DATA* pdata = WTHelperProvDataFromStateData(wd.hWVTStateData);
+        CRYPT_PROVIDER_SGNR* psgnr = pdata ? WTHelperGetProvSignerFromChain(pdata, 0, FALSE, 0) : nullptr;
+        CRYPT_PROVIDER_CERT* pcert = (psgnr && psgnr->csCertChain > 0) ? WTHelperGetProvCertFromChain(psgnr, 0) : nullptr;
+        if (pcert && pcert->pCert) {
+            CertGetNameStringW(pcert->pCert, CERT_NAME_ATTR_TYPE, 0, const_cast<LPSTR>(szOID_COMMON_NAME),
+                               signer, static_cast<DWORD>(cap));
+        }
+    }
     wd.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
 
-    // 2. Herausgeber (Common Name des Signaturzertifikats) auslesen.
-    HCERTSTORE store = nullptr;
-    HCRYPTMSG msg = nullptr;
-    if (CryptQueryObject(CERT_QUERY_OBJECT_FILE, path, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-                         CERT_QUERY_FORMAT_FLAG_BINARY, 0, nullptr, nullptr, nullptr, &store, &msg, nullptr)) {
-        DWORD n = 0;
-        HANDLE heap = GetProcessHeap();
-        if (CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, nullptr, &n) && n) {
-            CMSG_SIGNER_INFO* si = static_cast<CMSG_SIGNER_INFO*>(HeapAlloc(heap, 0, n));
-            if (si && CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, si, &n)) {
-                CERT_INFO ci;
-                ZeroMemory(&ci, sizeof ci);
-                ci.Issuer = si->Issuer;
-                ci.SerialNumber = si->SerialNumber;
-                PCCERT_CONTEXT cert = CertFindCertificateInStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
-                                                                 CERT_FIND_SUBJECT_CERT, &ci, nullptr);
-                if (cert) {
-                    CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, signer, static_cast<DWORD>(cap));
-                    CertFreeCertificateContext(cert);
-                }
-            }
-            if (si) HeapFree(heap, 0, si);
-        }
-        CryptMsgClose(msg);
-        CertCloseStore(store, 0);
-    }
     if (trust != ERROR_SUCCESS) return static_cast<DWORD>(trust);
     return StrEq(signer, expected) ? NO_ERROR : static_cast<DWORD>(TRUST_E_SUBJECT_NOT_TRUSTED);
+}
+
+bool VerifyPeIdentity(const wchar_t* path, const wchar_t* expectedOriginalName) {
+    DWORD dummy = 0;
+    const DWORD size = GetFileVersionInfoSizeW(path, &dummy);
+    if (!size || size > 64 * 1024) return false;
+    HANDLE heap = GetProcessHeap();
+    void* buf = HeapAlloc(heap, 0, size);
+    bool ok = false;
+    if (buf && GetFileVersionInfoW(path, 0, size, buf)) {
+        wchar_t* prod = nullptr;
+        wchar_t* orig = nullptr;
+        UINT prodLen = 0, origLen = 0;
+        if (VerQueryValueW(buf, L"\\StringFileInfo\\040904b0\\ProductName", reinterpret_cast<LPVOID*>(&prod), &prodLen) &&
+            VerQueryValueW(buf, L"\\StringFileInfo\\040904b0\\OriginalFilename", reinterpret_cast<LPVOID*>(&orig), &origLen) &&
+            prod && orig && prodLen > 0 && origLen > 0) {
+            ok = StrEq(prod, L"WG-AutoSwitch") && StrIEq(orig, expectedOriginalName);
+        }
+    }
+    if (buf) HeapFree(heap, 0, buf);
+    return ok;
 }
 
 bool Sha256File(const wchar_t* path, wchar_t* hex, size_t cap) {
@@ -921,18 +1003,25 @@ bool Sha256File(const wchar_t* path, wchar_t* hex, size_t cap) {
     hex[0] = 0;
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
+    HANDLE heap = GetProcessHeap();
+    constexpr DWORD kBufBytes = 64 * 1024;
+    BYTE* buf = static_cast<BYTE*>(HeapAlloc(heap, 0, kBufBytes));
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_HASH_HANDLE h = nullptr;
-    bool ok = BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) &&
+    bool ok = buf != nullptr &&
+              BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) &&
               BCRYPT_SUCCESS(BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0));
-    static BYTE buf[64 * 1024];
-    DWORD n = 0;
-    while (ok && ReadFile(f, buf, sizeof buf, &n, nullptr) && n > 0)
+    while (ok) {
+        DWORD n = 0;
+        if (!ReadFile(f, buf, kBufBytes, &n, nullptr)) { ok = false; break; }
+        if (n == 0) break;
         ok = BCRYPT_SUCCESS(BCryptHashData(h, buf, n, 0));
-    BYTE digest[32];
+    }
+    BYTE digest[32] = {};
     ok = ok && BCRYPT_SUCCESS(BCryptFinishHash(h, digest, sizeof digest, 0));
     if (h) BCryptDestroyHash(h);
     if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    if (buf) HeapFree(heap, 0, buf);
     CloseHandle(f);
     if (!ok) return false;
     for (int i = 0; i < 32; ++i) swprintf_s(hex + i * 2, cap - static_cast<size_t>(i) * 2, L"%02x", static_cast<unsigned>(digest[i]));
