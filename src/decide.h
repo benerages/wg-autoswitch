@@ -88,6 +88,7 @@ inline void ResetConfig(Config& c) {
 inline int StrLen(const wchar_t* s) { int n = 0; while (s[n]) ++n; return n; }
 
 inline void StrCopy(wchar_t* dst, int cap, const wchar_t* src) {
+    if (cap <= 0) return;
     int i = 0;
     for (; i < cap - 1 && src[i]; ++i) dst[i] = src[i];
     dst[i] = 0;
@@ -160,7 +161,34 @@ inline bool ParseUInt(const wchar_t* s, unsigned& out) {
     return true;
 }
 
+inline bool ContainsI(const wchar_t* s, const wchar_t* needle) {
+    if (!s || !needle) return false;
+    if (!*needle) return true;
+    for (; *s; ++s)
+        if (StartsWithI(s, needle)) return true;
+    return false;
+}
+
+inline bool IsReservedDosName(const wchar_t* s) {
+    // Basisname vor dem ersten Punkt (z. B. "NUL" oder "CON.txt")
+    wchar_t base[8];
+    int n = 0;
+    while (s[n] && s[n] != L'.') {
+        if (n >= 5) return false;
+        base[n] = AsciiLower(s[n]);
+        ++n;
+    }
+    base[n] = 0;
+    if (n == 3)
+        return StrEq(base, L"con") || StrEq(base, L"prn") || StrEq(base, L"aux") || StrEq(base, L"nul");
+    if (n == 4 && base[3] >= L'1' && base[3] <= L'9')
+        return (base[0] == L'c' && base[1] == L'o' && base[2] == L'm') ||
+               (base[0] == L'l' && base[1] == L'p' && base[2] == L't');
+    return false;
+}
+
 // Erlaubte Zeichen fuer Tunnelnamen von WireGuard fuer Windows: [A-Za-z0-9_=+.-], 1..32
+// Ohne ".", "..", abschliessenden Punkt und reservierte Windows-Geraetenamen (CON, NUL, ...).
 inline bool IsValidTunnelName(const wchar_t* s) {
     int n = 0;
     for (; s[n]; ++n) {
@@ -170,7 +198,10 @@ inline bool IsValidTunnelName(const wchar_t* s) {
                         c == L'+' || c == L'.' || c == L'-';
         if (!ok || n >= kNameLen - 1) return false;
     }
-    return n > 0 && !StrIEq(s, L"none");
+    if (n == 0 || StrIEq(s, L"none")) return false;
+    if (s[n - 1] == L'.') return false;   // schliesst ".", ".." und "foo." aus
+    if (IsReservedDosName(s)) return false;
+    return true;
 }
 
 inline bool IsValidRuleName(const wchar_t* s) {
@@ -255,22 +286,31 @@ inline int MatchRule(const Config& c, const IfInfo& f) {
     return -1;
 }
 
-// Fingerabdruck der verbundenen Netze (FNV-1a, 64 Bit). Manuelles Schalten gilt,
-// bis sich dieser Wert aendert. Die BSSID fliesst bewusst NICHT ein: WLAN-Roaming
-// zwischen Access Points ist kein Netzwechsel.
+// Fingerabdruck der verbundenen Netze (FNV-1a, 64 Bit, reihenfolgeunabhaengig).
+// Manuelles Schalten gilt, bis sich dieser Wert aendert. Die BSSID fliesst bewusst NICHT
+// ein: WLAN-Roaming zwischen Access Points ist kein Netzwechsel.
 inline unsigned long long NetFingerprint(const IfInfo* ifs, int n) {
-    unsigned long long h = 1469598103934665603ull;
-    auto mix = [&h](unsigned v) { h ^= v; h *= 1099511628211ull; };
+    unsigned long long acc = 14695981039346656037ull ^ (static_cast<unsigned long long>(n) * 0x9e3779b97f4a7c15ull);
     for (int i = 0; i < n; ++i) {
         const IfInfo& f = ifs[i];
+        unsigned long long h = 14695981039346656037ull;
+        auto mix = [&h](unsigned v) { h ^= v; h *= 1099511628211ull; };
         mix(static_cast<unsigned>(f.kind) + 1u);
+        mix(f.hasMac ? 1u : 0u);
         if (f.hasMac) for (int k = 0; k < 6; ++k) mix(f.gwMac[k]);
+        mix(0xFDu);
         for (const wchar_t* p = f.dnsSuffix; *p; ++p) mix(static_cast<unsigned>(AsciiLower(*p)));
         mix(0xFFu);
+        mix(f.hasSsid ? 1u : 0u);
         if (f.hasSsid) for (const wchar_t* p = f.ssid; *p; ++p) mix(static_cast<unsigned>(*p));
         mix(0xFEu);
+        // Kommutative Kombination ohne XOR-Ausloeschung identischer Schnittstellen
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33;
+        acc += h;
     }
-    return h;
+    return acc;
 }
 
 // Kernentscheid (F2-F5, Captive Portal).

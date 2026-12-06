@@ -51,7 +51,8 @@ KnownTunnels g_known;
 SERVICE_STATUS_HANDLE g_ssh;
 SERVICE_STATUS        g_ss;
 HANDLE g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmPipe, g_evPipe;
-HANDLE g_stateEvent;   // "Global\WgAutoSwitchState": weckt wgas-gui.exe bei Zustandswechseln
+HANDLE g_stateEv[2];       // Ping-Pong-Signale "Global\WgAutoSwitchState[1]" fuer wgas-gui.exe
+ULONGLONG g_stateSeq;      // monotoner Zaehler; ev[seq & 1] ist gesetzt, ev[(seq+1) & 1] frei
 
 // Ausgabe: Konsole, oder im --gui-Modus Sammelpuffer fuer ein Meldungsfenster.
 bool    g_guiMode;
@@ -133,7 +134,11 @@ void ArmTimer(HANDLE t, LONGLONG ms) {
 }
 
 void PulseState() {
-    if (g_stateEvent) PulseEvent(g_stateEvent);
+    const size_t prev = static_cast<size_t>(g_stateSeq & 1ull);
+    ++g_stateSeq;
+    const size_t next = static_cast<size_t>(g_stateSeq & 1ull);
+    if (g_stateEv[prev]) ResetEvent(g_stateEv[prev]);
+    if (g_stateEv[next]) SetEvent(g_stateEv[next]);
 }
 
 void EnterLowPowerMode() {
@@ -205,16 +210,18 @@ void Evaluate(SvcState& st, bool fromRetry) {
     st.lastDecision = d;
     Describe(g_cfg, g_snap, conn, st.lastWhy, _countof(st.lastWhy));
 
-    // Manuelle Wahl gilt bis zum naechsten echten Netzwechsel.
-    if (st.manual && fp != st.manualFp) {
+    // Manuelle Wahl gilt bis zum naechsten echten Netzwechsel; bei unklarem Zustand gewinnt Fail-safe.
+    const bool stateKnown = ok && st.cfgValid;
+    if (st.manual && stateKnown && fp != st.manualFp) {
         st.manual = false;
         Log(EVENTLOG_INFORMATION_TYPE, T(L"Netzwechsel: manuelle Wahl aufgehoben, Automatik entscheidet wieder."));
     }
-    const wchar_t* target = st.manual ? st.manualTunnel
+    const bool useManual = st.manual && stateKnown;
+    const wchar_t* target = useManual ? st.manualTunnel
                           : (d.tunnel >= 0 ? g_cfg.tunnels[d.tunnel] : L"");
     StrCopy(st.lastTarget, kNameLen, target);
 
-    if (!st.manual && d.captiveHold) {
+    if (!useManual && d.captiveHold) {
         if (!st.captiveLogged) {
             Log(EVENTLOG_WARNING_TYPE, T(L"Captive Portal erkannt: Tunnel wartet, bis Internetzugang besteht. %ls"), st.lastWhy);
             st.captiveLogged = true;
@@ -223,7 +230,7 @@ void Evaluate(SvcState& st, bool fromRetry) {
         st.captiveLogged = false;
     }
 
-    const DWORD err = ApplyTunnel(target, st.manual ? T(L"(manuell)") : st.lastWhy);
+    const DWORD err = ApplyTunnel(target, useManual ? T(L"(manuell)") : st.lastWhy);
     PulseState();
     if (err == NO_ERROR) { st.retryStage = 0; return; }
     if (st.retryStage < 3) {
@@ -293,6 +300,11 @@ void PipeListen();
 void PipeReset() {
     CancelWaitableTimer(g_tmPipe);
     if (g_pipe.h == INVALID_HANDLE_VALUE) return;
+    if (g_pipe.state != PipeState::Off) {
+        CancelIo(g_pipe.h);
+        DWORD dummy = 0;
+        GetOverlappedResult(g_pipe.h, &g_pipe.ov, &dummy, TRUE);
+    }
     DisconnectNamedPipe(g_pipe.h);
     PipeListen();
 }
@@ -334,7 +346,8 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     out[0] = 0;
     const wchar_t* mode = st.pausedUntil ? L"paused" : st.manual ? L"manual" : L"auto";
     wchar_t f1[kDnsLen], f2[kDnsLen], f3[kDnsLen];
-    Appendf(out, cap, L"V\t2\nVER\t%ls\nSVC\t%ls\t%llu\t%ls\n", WGAS_VERSION_WSTR, mode, st.pausedUntil, st.manual ? st.manualTunnel : L"");
+    Appendf(out, cap, L"V\t2\nSEQ\t%llu\nVER\t%ls\nSVC\t%ls\t%llu\t%ls\n", g_stateSeq, WGAS_VERSION_WSTR, mode, st.pausedUntil,
+            st.manual ? st.manualTunnel : L"");
     SanitizeField(st.cfgErr, f1, _countof(f1));
     Appendf(out, cap, L"CFG\t%d\t%ls\n", st.cfgValid ? 1 : 0, f1);
     Appendf(out, cap, L"OPT\t%u\t%d\t%d\t%ls\n", g_cfg.debounceMs, g_cfg.noNetworkOn ? 1 : 0, g_cfg.captiveWait ? 1 : 0,
@@ -380,7 +393,7 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     }
 }
 
-// Bearbeitet eine Anfrage. Erlaubt: status, connect <tunnel>, disconnect, auto, pause <min>, resume, reload.
+// Bearbeitet eine Anfrage. Erlaubt: status, connect <tunnel>, disconnect, auto, pause <min>, resume.
 void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
     wchar_t* p = req;
     const wchar_t* cmd = NextField(p);
@@ -395,7 +408,7 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
             EnumTunnels(scm, &g_cfg, g_known);
             if (scm) CloseServiceHandle(scm);
             if (!IsValidTunnelName(arg) || FindKnown(g_known, arg) < 0) {
-                swprintf_s(rsp, cap, T(L"ERR\tUnbekannter Tunnel."));
+                FormatBuf(rsp, cap, T(L"ERR\tUnbekannter Tunnel."));
                 return;
             }
         }
@@ -406,36 +419,34 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
         Log(EVENTLOG_INFORMATION_TYPE, connect ? T(L"Manuell verbunden: \"%ls\" (gilt bis zum naechsten Netzwechsel).")
                                                : T(L"Manuell getrennt%ls (gilt bis zum naechsten Netzwechsel)."), st.manualTunnel);
         const DWORD e = ApplyTunnel(st.manualTunnel, T(L"(manuell)"));
-        if (e == NO_ERROR) swprintf_s(rsp, cap, L"OK");
-        else swprintf_s(rsp, cap, T(L"ERR\tTunnel konnte nicht geschaltet werden (Fehler %lu)."), e);
+        if (e == NO_ERROR) FormatBuf(rsp, cap, L"OK");
+        else FormatBuf(rsp, cap, T(L"ERR\tTunnel konnte nicht geschaltet werden (Fehler %lu)."), e);
         PulseState();
         return;
     }
     if (StrEq(cmd, L"auto")) {
         st.manual = false;
         if (!st.pausedUntil) Evaluate(st, false);
-        swprintf_s(rsp, cap, L"OK");
+        else PulseState();
+        FormatBuf(rsp, cap, L"OK");
         return;
     }
     if (StrEq(cmd, L"pause") || StrEq(cmd, L"resume")) {
         unsigned minutes = 0;
         if (StrEq(cmd, L"pause") && (!ParseUInt(arg, minutes) || minutes > 1440)) {
-            swprintf_s(rsp, cap, T(L"ERR\tMinuten 0..1440."));
+            FormatBuf(rsp, cap, T(L"ERR\tMinuten 0..1440."));
             return;
         }
         SetPause(st, minutes);
-        if (!st.pausedUntil) Evaluate(st, false);
+        if (!st.pausedUntil) {
+            st.manual = false;   // Automatik fortsetzen hebt auch eine manuelle Wahl auf
+            Evaluate(st, false);
+        }
         PulseState();
-        swprintf_s(rsp, cap, L"OK");
+        FormatBuf(rsp, cap, L"OK");
         return;
     }
-    if (StrEq(cmd, L"reload")) {
-        LoadState(st);
-        if (!st.pausedUntil) ArmTimer(g_tmDebounce, g_cfg.debounceMs);
-        swprintf_s(rsp, cap, L"OK");
-        return;
-    }
-    swprintf_s(rsp, cap, T(L"ERR\tUnbekannter Befehl."));
+    FormatBuf(rsp, cap, T(L"ERR\tUnbekannter Befehl."));
 }
 
 void PipeOnEvent(SvcState& st) {
@@ -455,8 +466,7 @@ void PipeOnEvent(SvcState& st) {
         PipeStartWrite();
         return;
     case PipeState::Writing:
-        if (!ok) { PipeReset(); return; }
-        PipeStartRead();                     // weitere Anfrage oder Verbindungsende abwarten
+        PipeReset();                         // eine Transaktion pro Verbindung (verhindert Blockieren)
         return;
     default:
         return;
@@ -485,7 +495,7 @@ bool IsWireGuardLuid(const NET_LUID& luid) {
     ZeroMemory(&r, sizeof r);
     r.InterfaceLuid = luid;
     if (GetIfEntry2(&r) != NO_ERROR) return false;
-    return wcsstr(r.Description, L"WireGuard") != nullptr;
+    return ContainsI(r.Description, L"WireGuard");
 }
 
 // Benachrichtigungen laufen auf Threads des Systems: nur filtern und Ereignis setzen.
@@ -510,19 +520,27 @@ DWORD WINAPI CtrlHandler(DWORD ctrl, DWORD type, LPVOID, LPVOID) {
     switch (ctrl) {
     case SERVICE_CONTROL_STOP:
     case SERVICE_CONTROL_SHUTDOWN:
-        SetEvent(g_evStop);
+        if (g_evStop) SetEvent(g_evStop);
         return NO_ERROR;
     case SERVICE_CONTROL_INTERROGATE:
         return NO_ERROR;
     case SERVICE_CONTROL_POWEREVENT:
-        if (type == PBT_APMRESUMEAUTOMATIC) SetEvent(g_evNet);              // einmal neu bewerten
-        else if (type == PBT_APMSUSPEND) CancelWaitableTimer(g_tmDebounce); // im Standby nichts tun
+        if (type == PBT_APMRESUMEAUTOMATIC && g_evNet) SetEvent(g_evNet);              // einmal neu bewerten
+        else if (type == PBT_APMSUSPEND && g_tmDebounce) CancelWaitableTimer(g_tmDebounce); // im Standby nichts tun
         return NO_ERROR;
     case kCtrlReload:
-        SetEvent(g_evReload);
+        if (g_evReload) SetEvent(g_evReload);
         return NO_ERROR;
     default:
         return ERROR_CALL_NOT_IMPLEMENTED;
+    }
+}
+
+void CloseServiceHandles() {
+    HANDLE* all[] = { &g_evStop, &g_evNet, &g_evReload, &g_evPipe, &g_tmDebounce, &g_tmRetry, &g_tmPause,
+                      &g_tmPipe, &g_stateEv[0], &g_stateEv[1] };
+    for (HANDLE* h : all) {
+        if (*h) { CloseHandle(*h); *h = nullptr; }
     }
 }
 
@@ -543,12 +561,15 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
     g_tmPipe     = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     if (!g_evStop || !g_evNet || !g_evReload || !g_evPipe || !g_tmDebounce || !g_tmRetry || !g_tmPause ||
         !g_tmPipe || !InitPaths(g_paths)) {
+        CloseServiceHandles();
         SetSvcStatus(SERVICE_STOPPED, ERROR_NOT_ENOUGH_MEMORY);
         return;
     }
     SECURITY_ATTRIBUTES sa;
     if (CreateSa(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;IU)", sa)) {   // IU: nur SYNCHRONIZE
-        g_stateEvent = CreateEventW(&sa, TRUE, FALSE, kStateEvent);
+        g_stateSeq = 0;
+        g_stateEv[0] = CreateEventW(&sa, TRUE, TRUE, kStateEvent);    // seq=0 gesetzt
+        g_stateEv[1] = CreateEventW(&sa, TRUE, FALSE, kStateEvent1);  // seq=1 frei
         LocalFree(sa.lpSecurityDescriptor);
     }
 
@@ -588,6 +609,7 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
         case WAIT_OBJECT_0 + 4: if (!st.pausedUntil) Evaluate(st, true); break;      // Wiederholung
         case WAIT_OBJECT_0 + 5:                                                       // Pause vorbei
             st.pausedUntil = 0;
+            st.manual = false;
             Log(EVENTLOG_INFORMATION_TYPE, T(L"Pause beendet."));
             Evaluate(st, false);
             break;
@@ -601,8 +623,9 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
     if (hIf)   CancelMibChangeNotify2(hIf);
     if (hAddr) CancelMibChangeNotify2(hAddr);
     if (hHint) CancelMibChangeNotify2(hHint);
-    if (g_pipe.h != INVALID_HANDLE_VALUE) { CancelIo(g_pipe.h); CloseHandle(g_pipe.h); }
+    if (g_pipe.h != INVALID_HANDLE_VALUE) { CancelIo(g_pipe.h); CloseHandle(g_pipe.h); g_pipe.h = INVALID_HANDLE_VALUE; }
     PulseState();
+    CloseServiceHandles();
     Log(EVENTLOG_INFORMATION_TYPE, T(L"WG-AutoSwitch beendet."));
     SetSvcStatus(SERVICE_STOPPED);
 }
@@ -663,7 +686,7 @@ void NotifyService() {
 DWORD RunWireGuard(const wchar_t* verb, const wchar_t* arg) {
     if (!FileExists(g_paths.wgExe)) return ERROR_FILE_NOT_FOUND;
     wchar_t cmd[MAX_PATH * 2 + 64];
-    swprintf_s(cmd, _countof(cmd), L"\"%ls\" %ls \"%ls\"", g_paths.wgExe, verb, arg);
+    if (!FormatExact(cmd, _countof(cmd), L"\"%ls\" %ls \"%ls\"", g_paths.wgExe, verb, arg)) return ERROR_FILENAME_EXCED_RANGE;
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof si);
     si.cb = sizeof si;
@@ -679,35 +702,39 @@ DWORD RunWireGuard(const wchar_t* verb, const wchar_t* arg) {
 
 // Dienst-ACL des Tunnel-Dienstes um Start/Stop/Status fuer NT SERVICE\WgAutoSwitch ergaenzen.
 bool GrantServiceControl(SC_HANDLE svc, const wchar_t* sid) {
+    PSID psid = nullptr;
+    if (!ConvertStringSidToSidW(sid, &psid)) return false;
     DWORD need = 0;
     BYTE probe[8];
     QueryServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, probe, 0, &need);
-    if (!need) return false;
     HANDLE heap = GetProcessHeap();
-    PSECURITY_DESCRIPTOR sd = HeapAlloc(heap, 0, need);
-    LPWSTR str = nullptr;
+    PSECURITY_DESCRIPTOR sd = need ? HeapAlloc(heap, 0, need) : nullptr;
     bool ok = false;
-    if (sd && QueryServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, sd, need, &need) &&
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &str, nullptr)) {
-        if (wcsstr(str, sid)) {
-            ok = true;
-        } else {
-            const size_t len = wcslen(str) + wcslen(sid) + 32;
-            wchar_t* ns = static_cast<wchar_t*>(HeapAlloc(heap, 0, len * sizeof(wchar_t)));
-            if (ns) {
-                // RP = SERVICE_START, WP = SERVICE_STOP, LC = SERVICE_QUERY_STATUS - nicht mehr.
-                swprintf_s(ns, len, L"%ls(A;;RPWPLC;;;%ls)", str, sid);
-                PSECURITY_DESCRIPTOR nsd = nullptr;
-                if (ConvertStringSecurityDescriptorToSecurityDescriptorW(ns, SDDL_REVISION_1, &nsd, nullptr)) {
-                    ok = SetServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, nsd) != FALSE;
-                    LocalFree(nsd);
+    if (sd && QueryServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, sd, need, &need)) {
+        BOOL present = FALSE, defaulted = FALSE;
+        PACL oldDacl = nullptr;
+        if (GetSecurityDescriptorDacl(sd, &present, &oldDacl, &defaulted)) {
+            EXPLICIT_ACCESSW ea;
+            ZeroMemory(&ea, sizeof ea);
+            ea.grfAccessPermissions = SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS;
+            ea.grfAccessMode = GRANT_ACCESS;
+            ea.grfInheritance = NO_INHERITANCE;
+            ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+            ea.Trustee.ptstrName = static_cast<LPWSTR>(psid);
+            PACL newDacl = nullptr;
+            if (SetEntriesInAclW(1, &ea, present ? oldDacl : nullptr, &newDacl) == ERROR_SUCCESS) {
+                SECURITY_DESCRIPTOR nsd;
+                if (InitializeSecurityDescriptor(&nsd, SECURITY_DESCRIPTOR_REVISION) &&
+                    SetSecurityDescriptorDacl(&nsd, TRUE, newDacl, FALSE)) {
+                    ok = SetServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, &nsd) != FALSE;
                 }
-                HeapFree(heap, 0, ns);
+                LocalFree(newDacl);
             }
         }
     }
-    if (str) LocalFree(str);
     if (sd) HeapFree(heap, 0, sd);
+    LocalFree(psid);
     return ok;
 }
 
@@ -863,21 +890,25 @@ int CmdInstall() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE | SC_MANAGER_ENUMERATE_SERVICE);
     if (!scm) { PrintError(T(L"Dienststeuerung oeffnen"), GetLastError()); return 1; }
     SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_ALL_ACCESS);
+    auto fail = [&]() {
+        if (svc) CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return 1;
+    };
     if (svc) StopAndWait(svc, 15000);   // Aktualisierung: alte Version anhalten
 
     // 1. Programme nach %ProgramFiles%\WgAutoSwitch (nur Admins duerfen dort schreiben)
     wchar_t self[MAX_PATH];
     const DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH);
-    if (!n || n >= MAX_PATH) { PrintError(T(L"Eigener Pfad"), GetLastError()); return 1; }
+    if (!n || n >= MAX_PATH) { PrintError(T(L"Eigener Pfad"), GetLastError()); return fail(); }
     CreateDirectoryW(g_paths.progDir, nullptr);
     if (_wcsicmp(self, g_paths.exe) != 0) {
-        if (!CopyFileW(self, g_paths.exe, FALSE)) { PrintError(T(L"Kopieren nach Programme"), GetLastError()); return 1; }
+        if (!CopyFileW(self, g_paths.exe, FALSE)) { PrintError(T(L"Kopieren nach Programme"), GetLastError()); return fail(); }
         // Oberflaeche aus demselben Ordner mitnehmen, falls vorhanden.
         wchar_t gui[MAX_PATH];
         StrCopy(gui, MAX_PATH, self);
         wchar_t* slash = wcsrchr(gui, L'\\');
-        if (slash) {
-            swprintf_s(slash + 1, static_cast<size_t>(MAX_PATH - (slash + 1 - gui)), L"wgas-gui.exe");
+        if (slash && FormatExact(slash + 1, static_cast<size_t>(MAX_PATH - (slash + 1 - gui)), L"wgas-gui.exe")) {
             if (FileExists(gui) && !CopyFileW(gui, g_paths.guiExe, FALSE))
                 Out(T(L"WARNUNG: wgas-gui.exe liess sich nicht kopieren (laeuft sie noch? Im Tray beenden).\n"));
         }
@@ -885,23 +916,26 @@ int CmdInstall() {
 
     // 2. Dienst anlegen: zuerst ohne Konto, dann Dienst-SID + virtuelles Konto
     wchar_t bin[MAX_PATH + 32];
-    swprintf_s(bin, _countof(bin), L"\"%ls\" service", g_paths.exe);
+    if (!FormatExact(bin, _countof(bin), L"\"%ls\" service", g_paths.exe)) { PrintError(T(L"Dienst anlegen"), ERROR_FILENAME_EXCED_RANGE); return fail(); }
     if (!svc) {
         svc = CreateServiceW(scm, kSvcName, kSvcDisplay, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
                              SERVICE_ERROR_NORMAL, bin, nullptr, nullptr, nullptr, nullptr, nullptr);
-        if (!svc) { PrintError(T(L"Dienst anlegen"), GetLastError()); return 1; }
+        if (!svc) { PrintError(T(L"Dienst anlegen"), GetLastError()); return fail(); }
     } else if (!ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, bin,
                                      nullptr, nullptr, nullptr, nullptr, nullptr, kSvcDisplay)) {
         PrintError(T(L"Dienst aktualisieren"), GetLastError());
-        return 1;
+        return fail();
     }
     SERVICE_SID_INFO sidInfo;
     sidInfo.dwServiceSidType = SERVICE_SID_TYPE_UNRESTRICTED;
-    ChangeServiceConfig2W(svc, SERVICE_CONFIG_SERVICE_SID_INFO, &sidInfo);
+    if (!ChangeServiceConfig2W(svc, SERVICE_CONFIG_SERVICE_SID_INFO, &sidInfo)) {
+        PrintError(T(L"Dienst-SID setzen"), GetLastError());
+        return fail();
+    }
     if (!ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, nullptr, nullptr, nullptr,
                               nullptr, kSvcAccount, nullptr, nullptr)) {
         PrintError(T(L"Virtuelles Dienstkonto setzen"), GetLastError());
-        return 1;
+        return fail();
     }
     SERVICE_DESCRIPTIONW desc;
     desc.lpDescription = const_cast<LPWSTR>(T(kSvcDescription));
@@ -909,7 +943,8 @@ int CmdInstall() {
     // Mindestrechte; SeCreateGlobalPrivilege fuer das Zustandssignal an die Oberflaeche.
     SERVICE_REQUIRED_PRIVILEGES_INFOW priv;
     priv.pmszRequiredPrivileges = const_cast<LPWSTR>(L"SeChangeNotifyPrivilege\0SeCreateGlobalPrivilege\0");
-    ChangeServiceConfig2W(svc, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &priv);
+    if (!ChangeServiceConfig2W(svc, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &priv))
+        Out(T(L"WARNUNG: Dienst-Privilegien konnten nicht eingeschraenkt werden (Fehler %lu).\n"), GetLastError());
     SC_ACTION acts[2] = { { SC_ACTION_RESTART, 60000 }, { SC_ACTION_RESTART, 60000 } };
     SERVICE_FAILURE_ACTIONSW fa;
     ZeroMemory(&fa, sizeof fa);
@@ -932,7 +967,7 @@ int CmdInstall() {
 
     // 4. Datenordner, Beispielkonfiguration, Dateirechte
     wchar_t sid[128];
-    if (!GetServiceSidString(sid, _countof(sid))) { PrintError(T(L"Dienst-SID ermitteln"), GetLastError()); return 1; }
+    if (!GetServiceSidString(sid, _countof(sid))) { PrintError(T(L"Dienst-SID ermitteln"), GetLastError()); return fail(); }
     CreateDirectoryW(g_paths.dataDir, nullptr);
     CreateDirectoryW(g_paths.tunDir, nullptr);
     if (!FileExists(g_paths.cfg)) {
@@ -980,7 +1015,7 @@ int CmdUninstall(bool purge) {
 
     if (purge) {
         wchar_t pattern[MAX_PATH];
-        swprintf_s(pattern, _countof(pattern), L"%ls\\*.conf", g_paths.tunDir);
+        if (FormatExact(pattern, _countof(pattern), L"%ls\\*.conf", g_paths.tunDir)) {
         WIN32_FIND_DATAW fd;
         HANDLE f = FindFirstFileW(pattern, &fd);
         if (f != INVALID_HANDLE_VALUE) {
@@ -994,14 +1029,30 @@ int CmdUninstall(bool purge) {
                     RunWireGuard(L"/uninstalltunnelservice", stem);
                     Out(T(L"Tunnel \"%ls\" entfernt.\n"), stem);
                 }
-                swprintf_s(file, _countof(file), L"%ls\\%ls", g_paths.tunDir, fd.cFileName);
-                DeleteFileW(file);
+                if (FormatExact(file, _countof(file), L"%ls\\%ls", g_paths.tunDir, fd.cFileName)) DeleteFileW(file);
             } while (FindNextFileW(f, &fd));
             FindClose(f);
         }
-        wchar_t editDir[MAX_PATH];
-        swprintf_s(editDir, _countof(editDir), L"%ls\\edit", g_paths.tunDir);
-        RemoveDirectoryW(editDir);
+        }
+        auto cleanDir = [](const wchar_t* dir) {
+            wchar_t pat[MAX_PATH];
+            if (!FormatExact(pat, _countof(pat), L"%ls\\*", dir)) return;
+            WIN32_FIND_DATAW d;
+            HANDLE h = FindFirstFileW(pat, &d);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if (StrEq(d.cFileName, L".") || StrEq(d.cFileName, L"..")) continue;
+                    wchar_t child[MAX_PATH];
+                    if (FormatExact(child, _countof(child), L"%ls\\%ls", dir, d.cFileName)) DeleteFileW(child);
+                } while (FindNextFileW(h, &d));
+                FindClose(h);
+            }
+            RemoveDirectoryW(dir);
+        };
+        wchar_t editDir[MAX_PATH], updDir[MAX_PATH], tmpCfg[MAX_PATH];
+        if (FormatExact(editDir, _countof(editDir), L"%ls\\edit", g_paths.tunDir)) cleanDir(editDir);
+        if (FormatExact(updDir, _countof(updDir), L"%ls\\update", g_paths.dataDir)) cleanDir(updDir);
+        if (FormatExact(tmpCfg, _countof(tmpCfg), L"%ls.tmp", g_paths.cfg)) DeleteFileW(tmpCfg);
         DeleteFileW(g_paths.cfg);
         RemoveDirectoryW(g_paths.tunDir);
         RemoveDirectoryW(g_paths.dataDir);
@@ -1013,14 +1064,18 @@ int CmdUninstall(bool purge) {
 
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
+    auto deleteOrDefer = [](const wchar_t* path) {
+        if (!DeleteFileW(path) && GetLastError() != ERROR_FILE_NOT_FOUND)
+            MoveFileExW(path, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    };
     if (_wcsicmp(self, g_paths.exe) == 0) {
         MoveFileExW(g_paths.exe, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);   // laufende Datei: beim Neustart
-        if (!DeleteFileW(g_paths.guiExe)) MoveFileExW(g_paths.guiExe, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        deleteOrDefer(g_paths.guiExe);
         MoveFileExW(g_paths.progDir, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
         Out(T(L"%ls wird beim naechsten Neustart geloescht.\n"), g_paths.progDir);
     } else {
-        DeleteFileW(g_paths.exe);
-        if (!DeleteFileW(g_paths.guiExe)) MoveFileExW(g_paths.guiExe, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        deleteOrDefer(g_paths.exe);
+        deleteOrDefer(g_paths.guiExe);
         RemoveDirectoryW(g_paths.progDir);
     }
     return 0;
@@ -1061,8 +1116,36 @@ bool ReadTunnelConf(const wchar_t* path, unsigned char* buf, DWORD& len) {
     const bool ok = GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart <= kMaxConfBytes &&
                     ReadFile(f, buf, static_cast<DWORD>(size.QuadPart), &len, nullptr) && len == size.QuadPart;
     CloseHandle(f);
-    if (!ok) { Err(T(L"Fehler: %ls ist leer, zu gross oder nicht lesbar.\n"), path); return false; }
-    return CheckTunnelConf(path, buf, len);
+    if (!ok) {
+        SecureZeroMemory(buf, kMaxConfBytes);
+        Err(T(L"Fehler: %ls ist leer, zu gross oder nicht lesbar.\n"), path);
+        return false;
+    }
+    if (!CheckTunnelConf(path, buf, len)) {
+        SecureZeroMemory(buf, kMaxConfBytes);
+        return false;
+    }
+    return true;
+}
+
+void WipeFile(const wchar_t* path) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER size;
+        if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < 1024 * 1024) {
+            static const BYTE zero[4096] = {};
+            LONGLONG left = size.QuadPart;
+            DWORD w = 0;
+            while (left > 0) {
+                const DWORD chunk = static_cast<DWORD>(left > 4096 ? 4096 : left);
+                if (!WriteFile(f, zero, chunk, &w, nullptr)) break;
+                left -= chunk;
+            }
+            FlushFileBuffers(f);
+        }
+        CloseHandle(f);
+    }
+    DeleteFileW(path);
 }
 
 int CmdImport(int count, wchar_t** files) {
@@ -1101,16 +1184,26 @@ int CmdImport(int count, wchar_t** files) {
 
         // Kopie im geschuetzten Tunnelordner (private Schluessel: nur SYSTEM/Admins)
         wchar_t dst[MAX_PATH];
-        swprintf_s(dst, _countof(dst), L"%ls\\%ls.conf", g_paths.tunDir, stem);
+        if (!FormatExact(dst, _countof(dst), L"%ls\\%ls.conf", g_paths.tunDir, stem)) {
+            SecureZeroMemory(buf, sizeof buf);
+            PrintError(stem, ERROR_FILENAME_EXCED_RANGE);
+            ++failures;
+            continue;
+        }
         HANDLE f = CreateFileW(dst, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         DWORD written = 0;
         const bool wrote = f != INVALID_HANDLE_VALUE && WriteFile(f, buf + skip, len - skip, &written, nullptr) &&
                            written == len - skip;
-        const DWORD writeErr = GetLastError();
+        const DWORD writeErr = wrote ? NO_ERROR : (GetLastError() ? GetLastError() : ERROR_WRITE_FAULT);
         if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
         SecureZeroMemory(buf, sizeof buf);
-        if (!wrote) { PrintError(dst, writeErr); ++failures; continue; }
-        ApplySddl(dst, L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)");
+        if (!wrote) { WipeFile(dst); PrintError(dst, writeErr); ++failures; continue; }
+        if (!ApplySddl(dst, L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")) {
+            WipeFile(dst);
+            PrintError(T(L"Dateirechte setzen"), GetLastError());
+            ++failures;
+            continue;
+        }
 
         if (QueryTunnel(scm, stem) != TState::Missing) {   // Tunnel gleichen Namens ersetzen
             StopTunnel(scm, stem);
@@ -1120,6 +1213,7 @@ int CmdImport(int count, wchar_t** files) {
         }
         const DWORD rc = RunWireGuard(L"/installtunnelservice", dst);
         if (rc != 0 || !WaitServiceExists(scm, stem, true)) {
+            WipeFile(dst);
             PrintError(L"wireguard.exe /installtunnelservice", rc ? rc : ERROR_SERVICE_DOES_NOT_EXIST);
             ++failures;
             continue;
@@ -1162,8 +1256,7 @@ int CmdRemove(const wchar_t* name) {
     }
     CloseServiceHandle(scm);
     wchar_t file[MAX_PATH];
-    swprintf_s(file, _countof(file), L"%ls\\%ls.conf", g_paths.tunDir, name);
-    DeleteFileW(file);
+    if (FormatExact(file, _countof(file), L"%ls\\%ls.conf", g_paths.tunDir, name)) WipeFile(file);
     Out(T(L"Tunnel \"%ls\" entfernt.\n"), name);
     wchar_t err[512];
     if (LoadConfig(g_paths.cfg, g_cfg, err, _countof(err)))
@@ -1175,13 +1268,40 @@ int CmdRemove(const wchar_t* name) {
 }
 
 // Uebernimmt eine von der Oberflaeche erzeugte Konfiguration (keine Geheimnisse darin).
+// Kopiert zuerst in den geschuetzten Datenordner, prueft DORT (kein TOCTOU) und tauscht atomar.
 int CmdSetConfig(const wchar_t* src) {
     if (!RequireAdmin()) return 1;
-    if (!ValidateConfig(src)) return 1;
     CreateDirectoryW(g_paths.dataDir, nullptr);
-    if (!CopyFileW(src, g_paths.cfg, FALSE)) { PrintError(T(L"config.ini schreiben"), GetLastError()); return 1; }
-    wchar_t sid[128];
-    if (GetServiceSidString(sid, _countof(sid))) SecureDataDir(g_paths, sid);
+    wchar_t sid[128] = L"";
+    const bool haveSid = GetServiceSidString(sid, _countof(sid));
+    if (haveSid && !SecureDataDir(g_paths, sid)) { PrintError(T(L"Dateirechte setzen"), GetLastError()); return 1; }
+
+    wchar_t staged[MAX_PATH];
+    if (!FormatExact(staged, _countof(staged), L"%ls.tmp", g_paths.cfg)) {
+        PrintError(T(L"config.ini schreiben"), ERROR_FILENAME_EXCED_RANGE);
+        return 1;
+    }
+    DeleteFileW(staged);
+    if (!CopyFileW(src, staged, FALSE)) { PrintError(T(L"config.ini schreiben"), GetLastError()); return 1; }
+    if (haveSid) {
+        wchar_t sddl[256];
+        if (!FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;%ls)", sid) || !ApplySddl(staged, sddl)) {
+            DeleteFileW(staged);
+            PrintError(T(L"Dateirechte setzen"), GetLastError());
+            return 1;
+        }
+    } else if (!ApplySddl(staged, L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")) {
+        DeleteFileW(staged);
+        PrintError(T(L"Dateirechte setzen"), GetLastError());
+        return 1;
+    }
+    if (!ValidateConfig(staged)) { DeleteFileW(staged); return 1; }
+    if (!MoveFileExW(staged, g_paths.cfg, MOVEFILE_REPLACE_EXISTING)) {
+        const DWORD e = GetLastError();
+        DeleteFileW(staged);
+        PrintError(T(L"config.ini schreiben"), e);
+        return 1;
+    }
     wchar_t err[512];
     if (LoadConfig(g_paths.cfg, g_cfg, err, _countof(err))) RegWriteFailsafe(g_cfg.tunnels[g_cfg.defaultTunnel]);
     DeleteFileW(src);
@@ -1192,7 +1312,7 @@ int CmdSetConfig(const wchar_t* src) {
 // Installiert ein heruntergeladenes Update (von wgas-gui.exe per UAC gestartet).
 // Sicherheit: laeuft nur als installierte wgas.exe (Admin-geschuetzter Ordner). Die Dateien werden
 // zuerst in einen nur fuer Admins/SYSTEM beschreibbaren Ordner kopiert und DORT geprueft:
-// gueltige Signatur des erwarteten Herausgebers, gleiche Version beider Programme, neuer als jetzt.
+// gueltige Signatur des erwarteten Herausgebers, passende PE-Identitaet, gleiche Version, neuer als jetzt.
 int CmdUpdate(const wchar_t* srcDir) {
     if (!RequireAdmin()) return 1;
     wchar_t self[MAX_PATH];
@@ -1203,29 +1323,60 @@ int CmdUpdate(const wchar_t* srcDir) {
     }
     static const wchar_t* const kFiles[] = { L"wgas.exe", L"wgas-gui.exe" };
     wchar_t staging[MAX_PATH];
-    swprintf_s(staging, _countof(staging), L"%ls\\update", g_paths.dataDir);
+    if (!FormatExact(staging, _countof(staging), L"%ls\\update", g_paths.dataDir)) {
+        PrintError(T(L"Update-Ordner"), ERROR_FILENAME_EXCED_RANGE);
+        return 1;
+    }
     CreateDirectoryW(g_paths.dataDir, nullptr);
     CreateDirectoryW(staging, nullptr);
-    ApplySddl(staging, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    if (!ApplySddl(staging, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
+        PrintError(T(L"Dateirechte setzen"), GetLastError());
+        return 1;
+    }
+    auto cleanStaging = [&]() {
+        for (const wchar_t* f : kFiles) {
+            wchar_t p[MAX_PATH];
+            if (FormatExact(p, _countof(p), L"%ls\\%ls", staging, f)) DeleteFileW(p);
+        }
+        RemoveDirectoryW(staging);
+    };
+    for (const wchar_t* f : kFiles) {
+        wchar_t p[MAX_PATH];
+        if (FormatExact(p, _countof(p), L"%ls\\%ls", staging, f)) DeleteFileW(p);
+    }
 
     unsigned versions[2][3] = {};
     for (int i = 0; i < 2; ++i) {
         wchar_t src[MAX_PATH], dst[MAX_PATH], signer[256];
-        swprintf_s(src, _countof(src), L"%ls\\%ls", srcDir, kFiles[i]);
-        swprintf_s(dst, _countof(dst), L"%ls\\%ls", staging, kFiles[i]);
-        if (!CopyFileW(src, dst, FALSE)) { Err(T(L"Fehler: %ls fehlt im Update-Paket.\n"), kFiles[i]); return 1; }
-        const DWORD v = VerifyPublisher(dst, WGAS_PUBLISHER_WSTR, signer, _countof(signer));
-        if (v != NO_ERROR) {
-            Err(T(L"Fehler: %ls ist nicht gültig signiert (Herausgeber: %ls, Fehler 0x%08lx).\n"), kFiles[i],
-                signer[0] ? signer : L"-", static_cast<unsigned long>(v));
+        if (!FormatExact(src, _countof(src), L"%ls\\%ls", srcDir, kFiles[i]) ||
+            !FormatExact(dst, _countof(dst), L"%ls\\%ls", staging, kFiles[i]) ||
+            !CopyFileW(src, dst, FALSE)) {
+            cleanStaging();
+            Err(T(L"Fehler: %ls fehlt im Update-Paket.\n"), kFiles[i]);
             return 1;
         }
-        if (!ReadFileVersion(dst, versions[i])) { Err(T(L"Fehler: Programmversionen im Paket passen nicht zusammen.\n")); return 1; }
+        const DWORD v = VerifyPublisher(dst, WGAS_PUBLISHER_WSTR, signer, _countof(signer));
+        if (v != NO_ERROR || !VerifyPeIdentity(dst, kFiles[i])) {
+            cleanStaging();
+            Err(T(L"Fehler: %ls ist nicht gültig signiert (Herausgeber: %ls, Fehler 0x%08lx).\n"), kFiles[i],
+                signer[0] ? signer : L"-", static_cast<unsigned long>(v != NO_ERROR ? v : TRUST_E_SUBJECT_NOT_TRUSTED));
+            return 1;
+        }
+        if (!ReadFileVersion(dst, versions[i])) {
+            cleanStaging();
+            Err(T(L"Fehler: Programmversionen im Paket passen nicht zusammen.\n"));
+            return 1;
+        }
     }
     unsigned cur[3];
     CurrentVersion(cur);
-    if (CompareVersion(versions[0], versions[1]) != 0) { Err(T(L"Fehler: Programmversionen im Paket passen nicht zusammen.\n")); return 1; }
+    if (CompareVersion(versions[0], versions[1]) != 0) {
+        cleanStaging();
+        Err(T(L"Fehler: Programmversionen im Paket passen nicht zusammen.\n"));
+        return 1;
+    }
     if (CompareVersion(versions[0], cur) <= 0) {
+        cleanStaging();
         Err(T(L"Fehler: Update-Version %u.%u.%u ist nicht neuer als %ls.\n"), versions[0][0], versions[0][1], versions[0][2],
             WGAS_VERSION_WSTR);
         return 1;
@@ -1234,40 +1385,53 @@ int CmdUpdate(const wchar_t* srcDir) {
     // Dienst anhalten, Dateien tauschen. Laufende Programme (dieser Prozess, die Oberflaeche)
     // lassen sich nicht ueberschreiben, aber umbenennen: alt -> *.old, neu an den Originalnamen.
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    SC_HANDLE svc = scm ? OpenServiceW(scm, kSvcName, SERVICE_STOP | SERVICE_QUERY_STATUS) : nullptr;
+    SC_HANDLE svc = scm ? OpenServiceW(scm, kSvcName, SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS) : nullptr;
     if (svc) StopAndWait(svc, 15000);
     bool ok = true;
     int done = 0;
+    DWORD replaceErr = NO_ERROR;
+    wchar_t oldPaths[2][MAX_PATH] = {};
     for (int i = 0; i < 2 && ok; ++i) {
-        wchar_t target[MAX_PATH], old[MAX_PATH], staged[MAX_PATH];
-        swprintf_s(target, _countof(target), L"%ls\\%ls", g_paths.progDir, kFiles[i]);
-        swprintf_s(old, _countof(old), L"%ls.old", target);
-        swprintf_s(staged, _countof(staged), L"%ls\\%ls", staging, kFiles[i]);
-        if (FileExists(old) && !DeleteFileW(old)) {
-            // Rest eines frueheren Updates, noch in Gebrauch: zufaelligen Namen verwenden
-            swprintf_s(old, _countof(old), L"%ls.%lu.old", target, GetTickCount());
+        wchar_t target[MAX_PATH], staged[MAX_PATH];
+        if (!FormatExact(target, _countof(target), L"%ls\\%ls", g_paths.progDir, kFiles[i]) ||
+            !FormatExact(oldPaths[i], _countof(oldPaths[i]), L"%ls.old", target) ||
+            !FormatExact(staged, _countof(staged), L"%ls\\%ls", staging, kFiles[i])) {
+            replaceErr = ERROR_FILENAME_EXCED_RANGE;
+            ok = false;
+            break;
         }
-        if (FileExists(target) && !MoveFileExW(target, old, MOVEFILE_REPLACE_EXISTING)) ok = false;
+        if (FileExists(oldPaths[i]) && !DeleteFileW(oldPaths[i])) {
+            // Rest eines frueheren Updates, noch in Gebrauch: eindeutigen Namen verwenden
+            if (!FormatExact(oldPaths[i], _countof(oldPaths[i]), L"%ls.%lu.old", target, GetTickCount())) {
+                replaceErr = ERROR_FILENAME_EXCED_RANGE;
+                ok = false;
+                break;
+            }
+        }
+        if (FileExists(target) && !MoveFileExW(target, oldPaths[i], MOVEFILE_REPLACE_EXISTING)) {
+            replaceErr = GetLastError();
+            ok = false;
+        }
         if (ok && !CopyFileW(staged, target, FALSE)) {
-            MoveFileExW(old, target, MOVEFILE_REPLACE_EXISTING);   // zurueck
+            replaceErr = GetLastError();
+            MoveFileExW(oldPaths[i], target, MOVEFILE_REPLACE_EXISTING);   // zurueck
             ok = false;
         }
         if (ok) {
-            MoveFileExW(old, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);   // alte Datei beim Neustart loeschen
+            MoveFileExW(oldPaths[i], nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);   // alte Datei beim Neustart loeschen
             ++done;
         }
     }
     if (!ok) {
-        const DWORD e = GetLastError();
         // Bereits getauschte Datei(en) zuruecksetzen
         for (int i = 0; i < done; ++i) {
-            wchar_t target[MAX_PATH], old[MAX_PATH];
-            swprintf_s(target, _countof(target), L"%ls\\%ls", g_paths.progDir, kFiles[i]);
-            swprintf_s(old, _countof(old), L"%ls.old", target);
-            MoveFileExW(old, target, MOVEFILE_REPLACE_EXISTING);
+            wchar_t target[MAX_PATH];
+            if (FormatExact(target, _countof(target), L"%ls\\%ls", g_paths.progDir, kFiles[i]))
+                MoveFileExW(oldPaths[i], target, MOVEFILE_REPLACE_EXISTING);
         }
         if (svc) StartServiceW(svc, 0, nullptr);
-        Err(T(L"Fehler: Dateien konnten nicht ersetzt werden (Fehler %lu); alte Version wiederhergestellt.\n"), e);
+        cleanStaging();
+        Err(T(L"Fehler: Dateien konnten nicht ersetzt werden (Fehler %lu); alte Version wiederhergestellt.\n"), replaceErr);
         if (svc) CloseServiceHandle(svc);
         if (scm) CloseServiceHandle(scm);
         return 1;
@@ -1277,24 +1441,19 @@ int CmdUpdate(const wchar_t* srcDir) {
 
     // Die NEUE wgas.exe richtet den Dienst ein (Konfiguration ggf. geaendert) und startet ihn.
     wchar_t cmd[MAX_PATH + 32];
-    swprintf_s(cmd, _countof(cmd), L"\"%ls\" --gui install", g_paths.exe);
+    DWORD code = 1;
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof si);
     si.cb = sizeof si;
     PROCESS_INFORMATION pi;
-    DWORD code = 1;
-    if (CreateProcessW(g_paths.exe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 120000);
-        GetExitCodeProcess(pi.hProcess, &code);
+    if (FormatExact(cmd, _countof(cmd), L"\"%ls\" --gui install", g_paths.exe) &&
+        CreateProcessW(g_paths.exe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (WaitForSingleObject(pi.hProcess, 120000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+        else code = ERROR_TIMEOUT;
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
-    for (const wchar_t* f : kFiles) {
-        wchar_t staged[MAX_PATH];
-        swprintf_s(staged, _countof(staged), L"%ls\\%ls", staging, f);
-        DeleteFileW(staged);
-    }
-    RemoveDirectoryW(staging);
+    cleanStaging();
     if (code != 0) { PrintError(L"wgas install", code); return 1; }
     Out(T(L"Update auf %u.%u.%u installiert.\n"), versions[0][0], versions[0][1], versions[0][2]);
     return 0;
@@ -1451,7 +1610,10 @@ int Dispatch(int argc, wchar_t** argv) {
     if (StrIEq(cmd, L"resume"))    return PipeCommand(L"resume");
     if ((StrIEq(cmd, L"connect") || StrIEq(cmd, L"pause")) && argc == 2) {
         wchar_t req[64];
-        swprintf_s(req, _countof(req), L"%ls\t%ls", StrIEq(cmd, L"connect") ? L"connect" : L"pause", argv[1]);
+        if (!FormatExact(req, _countof(req), L"%ls\t%ls", StrIEq(cmd, L"connect") ? L"connect" : L"pause", argv[1])) {
+            Err(T(L"Ungueltiges Argument.\n"));
+            return 2;
+        }
         return PipeCommand(req);
     }
     Usage();

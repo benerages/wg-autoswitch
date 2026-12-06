@@ -37,4 +37,7 @@ DWORD DownloadUpdate(const UpdateInfo& u, wchar_t* dir, size_t dirCap, wchar_t* 
 // true, wenn url zur Release-Seite dieses Projekts gehoert (vor dem Oeffnen im Browser pruefen).
 bool IsProjectUrl(const wchar_t* url);
 
+// Loescht den von DownloadUpdate angelegten temporaeren Ordner (pkg + uebergeordneter Ordner).
+void CleanupUpdateDir(const wchar_t* pkgDir);
+
 } // namespace wgas

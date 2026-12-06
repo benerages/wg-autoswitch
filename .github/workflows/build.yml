@@ -25,7 +25,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Version steht nur in src/version.h; ein Release-Tag muss dazu passen (SignPath verlangt
       # korrekte Versionsangaben in den signierten Programmen).
@@ -33,8 +33,16 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $v = (Select-String -Path src/version.h -Pattern '#define WGAS_VERSION_STR\s+"([0-9]+\.[0-9]+\.[0-9]+)"').Matches[0].Groups[1].Value
+          $hdr = Get-Content -Raw src/version.h
+          $v = ([regex]::Match($hdr, '#define\s+WGAS_VERSION_STR\s+"([0-9]+\.[0-9]+\.[0-9]+)"')).Groups[1].Value
+          $vw = ([regex]::Match($hdr, '#define\s+WGAS_VERSION_WSTR\s+L"([0-9]+\.[0-9]+\.[0-9]+)"')).Groups[1].Value
+          $maj = ([regex]::Match($hdr, '#define\s+WGAS_VERSION_MAJOR\s+([0-9]+)')).Groups[1].Value
+          $min = ([regex]::Match($hdr, '#define\s+WGAS_VERSION_MINOR\s+([0-9]+)')).Groups[1].Value
+          $pat = ([regex]::Match($hdr, '#define\s+WGAS_VERSION_PATCH\s+([0-9]+)')).Groups[1].Value
           if (-not $v) { throw 'WGAS_VERSION_STR in src/version.h nicht gefunden' }
+          if ($vw -ne $v -or "$maj.$min.$pat" -ne $v) {
+            throw "Versionen in src/version.h stimmen nicht ueberein (STR=$v, WSTR=$vw, MAJOR.MINOR.PATCH=$maj.$min.$pat)."
+          }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v") {
             throw "Tag $env:GITHUB_REF_NAME passt nicht zu src/version.h ($v). Version erhoehen oder Tag v$v verwenden."
           }
@@ -64,7 +72,7 @@ jobs:
       # SignPath holt das Artefakt direkt von GitHub und prueft dabei, dass es aus diesem Workflow stammt.
       - name: Upload unsigned binaries
         id: upload-unsigned
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: unsigned-binaries
           path: unsigned/
@@ -72,7 +80,7 @@ jobs:
 
       - name: Sign with SignPath
         if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
         with:
           api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
           organization-id: '${{ vars.SIGNPATH_ORGANIZATION_ID }}'
@@ -119,7 +127,7 @@ jobs:
           "Signiert: $($src -eq 'signed')" | Out-Host
 
       - name: Upload packages
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: packages
           path: dist/
@@ -132,7 +140,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: packages
           path: dist
