@@ -89,12 +89,17 @@ int  AddTunnel(Config& c, const wchar_t* name);
 bool WriteConfigText(const Config& c, wchar_t* out, size_t cap);
 bool WriteUtf16File(const wchar_t* path, const wchar_t* text, bool createNew);
 
-// ------------------------------------------------------------------ Dateirechte
+// ------------------------------------------------------------------ Dateirechte & Prozesse
+bool IsReparsePoint(const wchar_t* path);
 bool IsSecureObject(const wchar_t* path);
 bool ConfigIsSecure(const Paths& p, wchar_t* err, size_t errCap);
 bool ApplySddl(const wchar_t* path, const wchar_t* sddl);
+bool CreateSecureDir(const wchar_t* path, const wchar_t* sddl);
 bool GetServiceSidString(wchar_t* out, size_t cap);
 bool SecureDataDir(const Paths& p, const wchar_t* svcSid);
+bool IsElevatedAdmin();
+void WipeFile(const wchar_t* path);
+DWORD RunProcessWait(const wchar_t* exe, wchar_t* cmd, DWORD timeoutMs, bool terminateOnTimeout);
 
 // ------------------------------------------------------------------ Netz
 struct Snapshot {
@@ -134,12 +139,46 @@ bool ReadFileVersion(const wchar_t* path, unsigned out[3]);
 DWORD VerifyPublisher(const wchar_t* path, const wchar_t* expected, wchar_t* signer, size_t cap);
 // Prueft die (mit-signierten) Versionsressourcen ProductName ("WG-AutoSwitch") und OriginalFilename.
 bool VerifyPeIdentity(const wchar_t* path, const wchar_t* expectedOriginalName);
+// Prueft, dass der PE-Header die erwartete Architektur ("arm64" oder "x64") hat.
+bool VerifyPeArch(const wchar_t* path, const wchar_t* expectedArch);
 // SHA-256 einer Datei als 64 Kleinbuchstaben-Hexziffern.
 bool Sha256File(const wchar_t* path, wchar_t* hex, size_t cap);
 // Native Architektur des Geraets ("arm64" oder "x64"), auch wenn ein x64-Build emuliert laeuft.
 const wchar_t* NativeArch();
 
-// ------------------------------------------------------------------ Named Pipe (Client)
+// ------------------------------------------------------------------ Named Pipe (Client + Statusmodell)
+struct TunInfo {
+    wchar_t name[kNameLen];
+    int     state;          // TState
+    ULONG64 rx, tx;
+};
+
+struct StatusModel {
+    bool      connected;    // Pipe erreichbar
+    DWORD     err;
+    bool      installed;    // Dienst vorhanden
+    wchar_t   mode[16];     // auto | paused | manual
+    ULONGLONG pausedUntil;
+    wchar_t   manualTunnel[kNameLen];
+    bool      cfgValid;
+    wchar_t   cfgErr[512];
+    wchar_t   target[kNameLen];
+    bool      captive, failsafe, conflict;
+    int       conn;
+    wchar_t   why[768];
+    int       nIf;
+    IfInfo    ifs[kMaxIfs];
+    wchar_t   ifRule[kMaxIfs][kRuleLen];
+    int       nTun;
+    TunInfo   tun[kMaxKnown];
+    Config    cfg;          // Regeln und Optionen, wie der Dienst sie verwendet
+    wchar_t   svcVersion[16];
+    ULONGLONG stateSeq;     // Ping-Pong-Zaehler fuer Global\WgAutoSwitchState[1]
+};
+
+// Zerlegt die Tab-getrennte "status"-Antwort des Dienstes in m (veraendert rsp in place).
+void ParseStatus(wchar_t* rsp, StatusModel& m);
+
 // Sendet eine Anfrage an den Dienst. Prueft, dass der Pipe-Server wirklich der
 // Dienst WgAutoSwitch ist (Schutz vor vorgetaeuschten Pipes). Zeitlimit 5 s.
 DWORD PipeTransact(const wchar_t* req, wchar_t* resp, DWORD respChars);

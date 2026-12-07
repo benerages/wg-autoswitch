@@ -74,6 +74,7 @@ DWORD HttpGet(const wchar_t* url, DWORD maxBytes, BYTE** data, DWORD* size) {
         }
         DWORD got = 0;
         if (!WinHttpReadData(req, buf + used, avail, &got)) { err = GetLastError(); break; }
+        if (!got) break;
         used += got;
     }
     if (req) WinHttpCloseHandle(req);
@@ -95,9 +96,48 @@ DWORD HttpGet(const wchar_t* url, DWORD maxBytes, BYTE** data, DWORD* size) {
 // Objekte (z. B. author.html_url) keine Schluessel vortaeuschen koennen.
 
 void AppendUtf8(char* out, size_t cap, size_t& o, unsigned cp) {
-    if (cp < 0x80) { if (o + 1 < cap) out[o++] = static_cast<char>(cp); }
-    else if (cp < 0x800) { if (o + 2 < cap) { out[o++] = static_cast<char>(0xC0 | (cp >> 6)); out[o++] = static_cast<char>(0x80 | (cp & 0x3F)); } }
-    else { if (o + 3 < cap) { out[o++] = static_cast<char>(0xE0 | (cp >> 12)); out[o++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); out[o++] = static_cast<char>(0x80 | (cp & 0x3F)); } }
+    if (cp == 0) cp = '?';
+    if (cp < 0x80) {
+        if (o + 1 < cap) out[o++] = static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        if (o + 2 < cap) {
+            out[o++] = static_cast<char>(0xC0 | (cp >> 6));
+            out[o++] = static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    } else if (cp < 0x10000) {
+        if (o + 3 < cap) {
+            out[o++] = static_cast<char>(0xE0 | (cp >> 12));
+            out[o++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out[o++] = static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    } else if (cp <= 0x10FFFF) {
+        if (o + 4 < cap) {
+            out[o++] = static_cast<char>(0xF0 | (cp >> 18));
+            out[o++] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+            out[o++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out[o++] = static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    }
+}
+
+int JsonHex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool ReadHex4(const char* js, size_t len, size_t& p, unsigned& out) {
+    if (p + 4 > len) return false;
+    unsigned cp = 0;
+    for (int k = 0; k < 4; ++k) {
+        const int v = JsonHex(js[p + static_cast<size_t>(k)]);
+        if (v < 0) return false;
+        cp = cp * 16 + static_cast<unsigned>(v);
+    }
+    p += 4;
+    out = cp;
+    return true;
 }
 
 void SkipWs(const char* js, size_t len, size_t& p) {
@@ -120,17 +160,27 @@ bool ReadJsonRawString(const char* js, size_t len, size_t& p, char* out, size_t 
             case 'b': case 'f': c = ' '; break;
             case 'u': {
                 unsigned cp = 0;
-                for (int k = 0; k < 4 && p < len; ++k, ++p) {
-                    const char h = js[p];
-                    cp = cp * 16 + static_cast<unsigned>(h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : 0);
+                if (!ReadHex4(js, len, p, cp)) {
+                    cp = '?';
+                } else if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= len && js[p] == '\\' && js[p + 1] == 'u') {
+                    size_t p2 = p + 2;
+                    unsigned lo = 0;
+                    if (ReadHex4(js, len, p2, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        p = p2;
+                        cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                    } else {
+                        cp = '?';
+                    }
+                } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+                    cp = '?';
                 }
-                if (cp >= 0xD800 && cp <= 0xDFFF) cp = '?';
                 if (out) AppendUtf8(out, outCap, o, cp);
                 continue;
             }
             default: c = e; break;
             }
         }
+        if (c == 0) c = '?';
         if (out && o + 1 < outCap) out[o++] = c;
     }
     if (out && outCap) out[o] = 0;
@@ -154,7 +204,7 @@ void Utf8ToWideTrunc(const char* src, wchar_t* out, size_t cap) {
     wchar_t* full = static_cast<wchar_t*>(HeapAlloc(heap, 0, static_cast<size_t>(need) * sizeof(wchar_t)));
     if (!full) return;
     if (MultiByteToWideChar(CP_UTF8, 0, src, -1, full, need) > 0)
-        StrCopy(out, static_cast<int>(cap), full);
+        StrCopy(out, cap, full);
     HeapFree(heap, 0, full);
 }
 
@@ -197,15 +247,51 @@ bool IsSafeAssetName(const wchar_t* s) {
     return n > 0 && s[0] != L'.' && s[n - 1] != L'.';
 }
 
+DWORD WriteFileAll(const wchar_t* path, const BYTE* data, DWORD size) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return GetLastError();
+    DWORD w = 0;
+    const BOOL ok = WriteFile(f, data, size, &w, nullptr) && w == size;
+    const DWORD e = ok ? NO_ERROR : (GetLastError() ? GetLastError() : ERROR_WRITE_FAULT);
+    CloseHandle(f);
+    return e;
+}
+
+void DeleteDirRecursive(const wchar_t* dir) {
+    wchar_t pattern[MAX_PATH];
+    if (!FormatExact(pattern, _countof(pattern), L"%ls\\*", dir)) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW(pattern, &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            if (StrEq(fd.cFileName, L".") || StrEq(fd.cFileName, L"..")) continue;
+            wchar_t child[MAX_PATH];
+            if (!FormatExact(child, _countof(child), L"%ls\\%ls", dir, fd.cFileName)) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                RemoveDirectoryW(child);
+                DeleteFileW(child);
+            } else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                DeleteDirRecursive(child);
+            } else {
+                DeleteFileW(child);
+            }
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    RemoveDirectoryW(dir);
+}
+
+} // namespace
+
 // Liest ein Release-Objekt (Top-Level-Felder tag_name, html_url, body sowie assets[].browser_download_url).
-void ParseReleaseJson(const char* js, size_t len, UpdateInfo& u) {
+void ParseReleaseJson(const char* js, size_t len, const wchar_t* arch, UpdateInfo& u) {
     HANDLE heap = GetProcessHeap();
     constexpr size_t kTmpCap = 16384;
     char* tmp = static_cast<char*>(HeapAlloc(heap, 0, kTmpCap));
     if (!tmp) return;
 
-    wchar_t arch[32], prefix[200];
-    FormatBuf(arch, _countof(arch), L"-windows-%ls.zip", NativeArch());
+    wchar_t archSuffix[32], prefix[200];
+    FormatBuf(archSuffix, _countof(archSuffix), L"-windows-%ls.zip", arch);
     FormatBuf(prefix, _countof(prefix), L"https://github.com/%ls/releases/download/", WGAS_REPO_WSTR);
 
     size_t p = 0;
@@ -255,11 +341,11 @@ void ParseReleaseJson(const char* js, size_t len, UpdateInfo& u) {
                                 if (StartsWithI(asset, prefix)) {
                                     const wchar_t* slash = wcsrchr(asset, L'/');
                                     const wchar_t* fname = slash ? slash + 1 : asset;
-                                    if (EndsWithI(asset, arch) && IsSafeAssetName(fname)) {
-                                        StrCopy(u.zipUrl, static_cast<int>(_countof(u.zipUrl)), asset);
-                                        StrCopy(u.zipName, static_cast<int>(_countof(u.zipName)), fname);
+                                    if (EndsWithI(asset, archSuffix) && IsSafeAssetName(fname)) {
+                                        StrCopy(u.zipUrl, _countof(u.zipUrl), asset);
+                                        StrCopy(u.zipName, _countof(u.zipName), fname);
                                     } else if (EndsWithI(asset, L"/SHA256SUMS.txt")) {
-                                        StrCopy(u.sumsUrl, static_cast<int>(_countof(u.sumsUrl)), asset);
+                                        StrCopy(u.sumsUrl, _countof(u.sumsUrl), asset);
                                     }
                                 }
                             }
@@ -276,55 +362,44 @@ void ParseReleaseJson(const char* js, size_t len, UpdateInfo& u) {
     HeapFree(heap, 0, tmp);
 }
 
-DWORD WriteFileAll(const wchar_t* path, const BYTE* data, DWORD size) {
-    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return GetLastError();
-    DWORD w = 0;
-    const BOOL ok = WriteFile(f, data, size, &w, nullptr) && w == size;
-    const DWORD e = ok ? NO_ERROR : (GetLastError() ? GetLastError() : ERROR_WRITE_FAULT);
-    CloseHandle(f);
-    return e;
-}
+bool ParseSha256Sums(const char* text, const wchar_t* fileName, wchar_t* hexOut, size_t hexCap) {
+    if (!text || !fileName || !hexOut || hexCap < 65) return false;
+    hexOut[0] = 0;
+    // Optionales UTF-8-BOM am Dateianfang ueberspringen
+    const unsigned char* u = reinterpret_cast<const unsigned char*>(text);
+    if (u[0] == 0xEF && u[1] == 0xBB && u[2] == 0xBF) text += 3;
 
-DWORD RunAndWait(wchar_t* cmd, const wchar_t* exe) {
-    STARTUPINFOW si;
-    ZeroMemory(&si, sizeof si);
-    si.cb = sizeof si;
-    PROCESS_INFORMATION pi;
-    if (!CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return GetLastError();
-    DWORD code = ERROR_TIMEOUT;
-    if (WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
-    else TerminateProcess(pi.hProcess, 1);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return code;
-}
+    char nameA[128] = "";
+    WideCharToMultiByte(CP_UTF8, 0, fileName, -1, nameA, sizeof nameA, nullptr, nullptr);
+    const size_t nameLen = strlen(nameA);
+    if (!nameLen) return false;
 
-void DeleteDirRecursive(const wchar_t* dir) {
-    wchar_t pattern[MAX_PATH];
-    if (!FormatExact(pattern, _countof(pattern), L"%ls\\*", dir)) return;
-    WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileW(pattern, &fd);
-    if (f != INVALID_HANDLE_VALUE) {
-        do {
-            if (StrEq(fd.cFileName, L".") || StrEq(fd.cFileName, L"..")) continue;
-            wchar_t child[MAX_PATH];
-            if (!FormatExact(child, _countof(child), L"%ls\\%ls", dir, fd.cFileName)) continue;
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-                RemoveDirectoryW(child);
-                DeleteFileW(child);
-            } else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                DeleteDirRecursive(child);
-            } else {
-                DeleteFileW(child);
+    for (const char* line = text; *line;) {
+        const char* end = line;
+        while (*end && *end != '\n') ++end;
+        const char* sp = line;
+        while (sp < end && *sp != ' ' && *sp != '\t') ++sp;
+        const char* name = sp;
+        while (name < end && (*name == ' ' || *name == '\t')) ++name;
+        if (name < end && *name == '*') ++name;   // sha256sum-Binaermodus
+        size_t nl = static_cast<size_t>(end - name);
+        while (nl && (name[nl - 1] == '\r' || name[nl - 1] == ' ')) --nl;
+        if (sp - line == 64 && nl == nameLen && memcmp(name, nameA, nl) == 0) {
+            bool allHex = true;
+            for (int i = 0; i < 64; ++i) {
+                if (JsonHex(line[i]) < 0) { allHex = false; break; }
+                hexOut[i] = static_cast<wchar_t>(line[i]);
             }
-        } while (FindNextFileW(f, &fd));
-        FindClose(f);
+            if (allHex) {
+                hexOut[64] = 0;
+                return true;
+            }
+            hexOut[0] = 0;
+        }
+        line = *end ? end + 1 : end;
     }
-    RemoveDirectoryW(dir);
+    return false;
 }
-
-} // namespace
 
 bool IsProjectUrl(const wchar_t* url) {
     wchar_t prefix[160];
@@ -335,7 +410,7 @@ bool IsProjectUrl(const wchar_t* url) {
 void CleanupUpdateDir(const wchar_t* pkgDir) {
     if (!pkgDir || !pkgDir[0]) return;
     wchar_t base[MAX_PATH];
-    StrCopy(base, static_cast<int>(_countof(base)), pkgDir);
+    StrCopy(base, _countof(base), pkgDir);
     wchar_t* slash = wcsrchr(base, L'\\');
     if (slash && StrIEq(slash + 1, L"pkg")) *slash = 0;
     DeleteDirRecursive(base);
@@ -351,7 +426,7 @@ DWORD CheckLatest(UpdateInfo& u) {
     if (e) return e;
     const char* js = reinterpret_cast<const char*>(data);
 
-    ParseReleaseJson(js, size, u);
+    ParseReleaseJson(js, size, NativeArch(), u);
     if (!IsProjectUrl(u.pageUrl)) u.pageUrl[0] = 0;
     HeapFree(GetProcessHeap(), 0, data);
 
@@ -375,14 +450,13 @@ DWORD DownloadUpdate(const UpdateInfo& u, wchar_t* dir, size_t dirCap, wchar_t* 
     wchar_t temp[MAX_PATH], base[MAX_PATH], zip[MAX_PATH], pkg[MAX_PATH];
     const DWORD tn = GetTempPathW(MAX_PATH, temp);
     if (!tn || tn >= MAX_PATH) return tn ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
-    if (!FormatExact(base, _countof(base), L"%lswgas-update-%u.%u.%u-%lu-%lu", temp, u.version[0], u.version[1],
-                     u.version[2], GetCurrentProcessId(), GetTickCount()) ||
+    if (!FormatExact(base, _countof(base), L"%lswgas-update-%u.%u.%u-%lu-%llu", temp, u.version[0], u.version[1],
+                     u.version[2], GetCurrentProcessId(), GetTickCount64()) ||
         !FormatExact(zip, _countof(zip), L"%ls\\%ls", base, u.zipName) ||
         !FormatExact(pkg, _countof(pkg), L"%ls\\pkg", base)) {
         FormatBuf(msg, msgCap, T(L"Download fehlgeschlagen (Fehler %lu)."), static_cast<unsigned long>(ERROR_FILENAME_EXCED_RANGE));
         return ERROR_FILENAME_EXCED_RANGE;
     }
-    DeleteDirRecursive(base);
     if (!CreateDirectoryW(base, nullptr) || !CreateDirectoryW(pkg, nullptr)) {
         const DWORD ce = GetLastError();
         DeleteDirRecursive(base);
@@ -407,31 +481,10 @@ DWORD DownloadUpdate(const UpdateInfo& u, wchar_t* dir, size_t dirCap, wchar_t* 
     }
 
     // 2. SHA-256 gegen die Zeile "<hash>  <zipName>" in SHA256SUMS.txt
-    wchar_t actual[80];
-    char want[65] = "";
-    char nameA[128] = "";
-    WideCharToMultiByte(CP_UTF8, 0, u.zipName, -1, nameA, sizeof nameA, nullptr, nullptr);
-    const char* text = reinterpret_cast<const char*>(sums);
-    for (const char* line = text; *line;) {
-        const char* end = line;
-        while (*end && *end != '\n') ++end;
-        const char* sp = line;
-        while (sp < end && *sp != ' ' && *sp != '\t') ++sp;
-        const char* name = sp;
-        while (name < end && (*name == ' ' || *name == '\t')) ++name;
-        if (name < end && *name == '*') ++name;   // sha256sum-Binaermodus
-        size_t nl = static_cast<size_t>(end - name);
-        while (nl && (name[nl - 1] == '\r' || name[nl - 1] == ' ')) --nl;
-        if (sp - line == 64 && nl == strlen(nameA) && memcmp(name, nameA, nl) == 0) {
-            memcpy(want, line, 64);
-            want[64] = 0;
-        }
-        line = *end ? end + 1 : end;
-    }
+    wchar_t actual[80], wantW[80] = L"";
+    const bool foundHash = ParseSha256Sums(reinterpret_cast<const char*>(sums), u.zipName, wantW, _countof(wantW));
     HeapFree(GetProcessHeap(), 0, sums);
-    wchar_t wantW[80] = L"";
-    MultiByteToWideChar(CP_UTF8, 0, want, -1, wantW, 80);
-    if (!want[0] || !Sha256File(zip, actual, _countof(actual)) || !StrIEq(actual, wantW)) {
+    if (!foundHash || !Sha256File(zip, actual, _countof(actual)) || !StrIEq(actual, wantW)) {
         DeleteDirRecursive(base);
         FormatBuf(msg, msgCap, L"%ls", T(L"SHA-256-Prüfsumme stimmt nicht überein."));
         return ERROR_INVALID_DATA;
@@ -445,18 +498,23 @@ DWORD DownloadUpdate(const UpdateInfo& u, wchar_t* dir, size_t dirCap, wchar_t* 
         !FormatExact(cmd, _countof(cmd), L"\"%ls\" -xf \"%ls\" -C \"%ls\"", tar, zip, pkg) ||
         !FormatExact(exe, _countof(exe), L"%ls\\wgas.exe", pkg) ||
         !FormatExact(gui, _countof(gui), L"%ls\\wgas-gui.exe", pkg) ||
-        RunAndWait(cmd, tar) != 0 || !FileExists(exe) || !FileExists(gui)) {
+        RunProcessWait(tar, cmd, 60000, true) != 0 || !FileExists(exe) || !FileExists(gui)) {
         DeleteDirRecursive(base);
         FormatBuf(msg, msgCap, L"%ls", T(L"Entpacken fehlgeschlagen."));
         return ERROR_INVALID_DATA;
     }
 
-    // 4. Signatur und Programmidentitaet vorpruefen (der Admin-Prozess prueft spaeter verbindlich).
+    // 4. Signatur, Programmidentitaet und Architektur vorpruefen (der Admin-Prozess prueft spaeter verbindlich).
     if (VerifyPublisher(exe, WGAS_PUBLISHER_WSTR, signer, signerCap) != NO_ERROR ||
-        VerifyPublisher(gui, WGAS_PUBLISHER_WSTR, signer, signerCap) != NO_ERROR ||
-        !VerifyPeIdentity(exe, L"wgas.exe") || !VerifyPeIdentity(gui, L"wgas-gui.exe")) {
+        VerifyPublisher(gui, WGAS_PUBLISHER_WSTR, signer, signerCap) != NO_ERROR) {
         DeleteDirRecursive(base);
         return kUpdateUnsigned;
+    }
+    if (!VerifyPeIdentity(exe, L"wgas.exe") || !VerifyPeIdentity(gui, L"wgas-gui.exe") ||
+        !VerifyPeArch(exe, NativeArch()) || !VerifyPeArch(gui, NativeArch())) {
+        DeleteDirRecursive(base);
+        FormatBuf(msg, msgCap, L"%ls", T(L"Das Update-Paket passt nicht zu dieser Anwendung oder Architektur."));
+        return ERROR_INVALID_DATA;
     }
 
     if (!FormatExact(dir, dirCap, L"%ls", pkg)) {

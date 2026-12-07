@@ -1068,6 +1068,21 @@ inline constexpr TrEntry kTrTable[] = {
     { L"WireGuard-Konfiguration (*.conf)",
       nullptr,
       L"WireGuard configuration (*.conf)" },
+    { L"config.ini ist als UTF-8 mit BOM gespeichert. Bitte als UTF-16 LE oder UTF-8 ohne BOM speichern.",
+      nullptr,
+      L"config.ini is saved as UTF-8 with BOM. Please save as UTF-16 LE or UTF-8 without BOM." },
+    { L"Ungueltige Zeile in [%ls] (erwartet: schluessel = wert).",
+      L"Ungültige Zeile in [%ls] (erwartet: schluessel = wert).",
+      L"Invalid line in [%ls] (expected: key = value)." },
+    { L"Regelkonflikt zwischen Netzen – der Standardtunnel schützt dich.",
+      nullptr,
+      L"Rule conflict between networks – the default tunnel protects you." },
+    { L"Das Update-Paket passt nicht zu dieser Anwendung oder Architektur.",
+      nullptr,
+      L"The update package does not match this application or architecture." },
+    { L" (Regelkonflikt -> Standard)",
+      nullptr,
+      L" (rule conflict -> default)" },
 };
 
 } // namespace wgas

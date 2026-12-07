@@ -129,12 +129,12 @@ int main() {
                         MakeIf(IfKind::Wifi, kHomeMac, L"", L"MeinWLAN") };
         CHECK(Decide(g_cfg, f, 2, Inet, true).tunnel == 1);
     }
-    // Konflikt Buero + unbekannt -> Standardtunnel
+    // Konflikt Buero + unbekannt -> Standardtunnel (conflict == true)
     {
         IfInfo f[2] = { MakeIf(IfKind::Ethernet, kOfficeMac, L"corp.example", nullptr),
                         MakeIf(IfKind::Mobile, kOtherMac, L"", nullptr) };
         Decision d = Decide(g_cfg, f, 2, Inet, true);
-        CHECK(d.tunnel == 0);
+        CHECK(d.tunnel == 0 && d.conflict && !d.failSafe);
     }
     // F4: Zustand unbekannt -> Standardtunnel, failSafe
     {
@@ -212,6 +212,14 @@ int main() {
         unsigned v = 0;
         CHECK(ParseUInt(L"2500", v) && v == 2500);
         CHECK(!ParseUInt(L"25x", v) && !ParseUInt(L"", v) && !ParseUInt(L"1234567890", v));
+        unsigned ms = 0;
+        CHECK(ParseSeconds(L"2,5", ms) && ms == 2500);
+        CHECK(ParseSeconds(L"2.5", ms) && ms == 2500);
+        CHECK(ParseSeconds(L" 0,5 ", ms) && ms == 500);
+        CHECK(ParseSeconds(L"10", ms) && ms == 10000);
+        CHECK(ParseSeconds(L"1.025", ms) && ms == 1025);
+        CHECK(!ParseSeconds(L"1.0005", ms));
+        CHECK(!ParseSeconds(L"", ms) && !ParseSeconds(L".", ms) && !ParseSeconds(L"101", ms));
     }
 
     // BSSID als zweites Merkmal

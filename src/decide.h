@@ -66,6 +66,7 @@ struct Decision {
     int  tunnel;        // Index oder kNoTunnel
     bool captiveHold;   // Tunnel wegen Captive Portal zurueckgehalten
     bool failSafe;      // Zustand nicht bestimmbar -> Standardtunnel
+    bool conflict;      // Schnittstellen verlangen verschiedene Tunnel -> Standardtunnel
 };
 
 // ------------------------------------------------------------ kleine Helfer
@@ -87,9 +88,9 @@ inline void ResetConfig(Config& c) {
 
 inline int StrLen(const wchar_t* s) { int n = 0; while (s[n]) ++n; return n; }
 
-inline void StrCopy(wchar_t* dst, int cap, const wchar_t* src) {
-    if (cap <= 0) return;
-    int i = 0;
+inline void StrCopy(wchar_t* dst, SizeT cap, const wchar_t* src) {
+    if (cap == 0) return;
+    SizeT i = 0;
     for (; i < cap - 1 && src[i]; ++i) dst[i] = src[i];
     dst[i] = 0;
 }
@@ -158,6 +159,29 @@ inline bool ParseUInt(const wchar_t* s, unsigned& out) {
     }
     if (n == 0) return false;
     out = v;
+    return true;
+}
+
+// "2,5", "2.5", "3" -> Millisekunden. Hoechstens drei Nachkommastellen, sonst false.
+inline bool ParseSeconds(const wchar_t* s, unsigned& ms) {
+    while (*s == L' ') ++s;
+    unsigned whole = 0, frac = 0, scale = 1000;
+    int digits = 0;
+    for (; *s >= L'0' && *s <= L'9'; ++s, ++digits) {
+        whole = whole * 10 + static_cast<unsigned>(*s - L'0');
+        if (whole > 100) return false;
+    }
+    if (*s == L',' || *s == L'.') {
+        ++s;
+        for (int n = 0; *s >= L'0' && *s <= L'9'; ++s, ++n, ++digits) {
+            if (n >= 3) return false;
+            scale /= 10;
+            frac += static_cast<unsigned>(*s - L'0') * scale;
+        }
+    }
+    while (*s == L' ') ++s;
+    if (*s || digits == 0) return false;
+    ms = whole * 1000 + frac;
     return true;
 }
 
@@ -319,7 +343,7 @@ inline unsigned long long NetFingerprint(const IfInfo* ifs, int n) {
 //   mehrere Schnittstellen (F5): Tunnel nur aus, wenn ALLE ein "none" ergeben.
 //     Verlangen Schnittstellen verschiedene Tunnel -> Standardtunnel (Konflikt = Fail-safe).
 inline Decision Decide(const Config& c, const IfInfo* ifs, int n, Connectivity conn, bool stateKnown) {
-    Decision d{ kNoTunnel, false, false };
+    Decision d{ kNoTunnel, false, false, false };
     if (!stateKnown || n < 0) {
         d.tunnel = c.defaultTunnel;
         d.failSafe = true;
@@ -338,6 +362,7 @@ inline Decision Decide(const Config& c, const IfInfo* ifs, int n, Connectivity c
         if (chosen == kNoTunnel) chosen = want;
         else if (chosen != want) conflict = true;
     }
+    d.conflict = conflict;
     d.tunnel = conflict ? c.defaultTunnel : chosen;
 
     // Captive Portal (Hotel, Zug): Anmeldung ist nur ohne Tunnel moeglich. Erst wenn

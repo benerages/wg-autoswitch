@@ -39,7 +39,8 @@ if /i "%ARCH%"=="x64" set "LFLAGS=%LFLAGS% /CETCOMPAT"
 rem Dienst + CLI
 cl %CFLAGS% /I %OUT% /Fo%OUT%\ /Fe%OUT%\wgas.exe src\wgas.cpp src\common.cpp src\i18n.cpp %OUT%\wgas.res /link %LFLAGS% /SUBSYSTEM:CONSOLE %LIBS% || goto :fail
 rem Oberflaeche
-cl %CFLAGS% /I %OUT% /Fo%OUT%\ /Fe%OUT%\wgas-gui.exe src\gui.cpp src\update.cpp src\common.cpp src\i18n.cpp %OUT%\gui.res /link %LFLAGS% /SUBSYSTEM:WINDOWS %LIBS% gdi32.lib comctl32.lib comdlg32.lib shell32.lib winhttp.lib || goto :fail
+set "GUI_SRCS=src\gui.cpp src\gui_theme.cpp src\gui_editor.cpp src\gui_eventlog.cpp src\gui_flyout.cpp src\update.cpp src\common.cpp src\i18n.cpp"
+cl %CFLAGS% /I %OUT% /Fo%OUT%\ /Fe%OUT%\wgas-gui.exe %GUI_SRCS% %OUT%\gui.res /link %LFLAGS% /SUBSYSTEM:WINDOWS %LIBS% gdi32.lib comctl32.lib comdlg32.lib shell32.lib winhttp.lib dwmapi.lib shcore.lib uxtheme.lib || goto :fail
 
 if defined WGAS_SIGN_THUMB (
   signtool sign /fd SHA256 /sha1 %WGAS_SIGN_THUMB% /tr http://timestamp.digicert.com /td SHA256 %OUT%\wgas.exe %OUT%\wgas-gui.exe || goto :fail
@@ -54,8 +55,10 @@ call :vsenv %HOSTARCH% || exit /b 1
 if not exist build mkdir build
 cl /nologo /std:c++20 /utf-8 /W4 /WX /EHsc /Fobuild\ /Febuild\test_decide.exe tests\test_decide.cpp || goto :fail
 cl /nologo /std:c++20 /utf-8 /W4 /WX /EHsc /Fobuild\ /Febuild\test_i18n.exe tests\test_i18n.cpp || goto :fail
+cl /nologo /std:c++20 /utf-8 /W4 /WX /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A00000C /Fobuild\ /Febuild\test_parsers.exe tests\test_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link iphlpapi.lib wlanapi.lib advapi32.lib user32.lib wintrust.lib crypt32.lib bcrypt.lib version.lib winhttp.lib || goto :fail
 build\test_decide.exe || goto :fail
 build\test_i18n.exe || goto :fail
+build\test_parsers.exe || goto :fail
 exit /b 0
 
 rem --- Visual-Studio-Umgebung laden, falls cl.exe nicht schon fuer das Ziel bereit ist

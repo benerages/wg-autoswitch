@@ -54,12 +54,19 @@ HANDLE g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmPi
 HANDLE g_stateEv[2];       // Ping-Pong-Signale "Global\WgAutoSwitchState[1]" fuer wgas-gui.exe
 ULONGLONG g_stateSeq;      // monotoner Zaehler; ev[seq & 1] ist gesetzt, ev[(seq+1) & 1] frei
 
-// Ausgabe: Konsole, oder im --gui-Modus Sammelpuffer fuer ein Meldungsfenster.
+// Ausgabe: Konsole, oder im --gui-Modus Sammelpuffer fuer ein Meldungsfenster (--silent: nur Exitcode).
 bool    g_guiMode;
+bool    g_silentMode;
 wchar_t g_guiOut[8192];
 
+// Thread-sicherer Cache der aktiven WireGuard-Adapter-LUIDs fuer die IP-Helper-Callbacks
+// (vermeidet GetIfEntry2 im Callback -> kein Deadlock, funktioniert auch bei MibDeleteInstance).
+volatile LONG64 g_wgLuids[kMaxKnown];
+volatile LONG   g_applyingTunnel;
+volatile LONG   g_stopping;
+
 void OutV(FILE* stream, const wchar_t* fmt, va_list ap) {
-    if (g_guiMode) {
+    if (g_guiMode || g_silentMode) {
         const size_t used = wcslen(g_guiOut);
         if (used + 1 < _countof(g_guiOut))
             _vsnwprintf_s(g_guiOut + used, _countof(g_guiOut) - used, _TRUNCATE, fmt, ap);
@@ -154,24 +161,43 @@ void EnterLowPowerMode() {
     SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
 }
 
+void RefreshWireGuardLuids() {
+    for (int i = 0; i < kMaxKnown; ++i) {
+        LONG64 val = 0;
+        if (i < g_known.n) {
+            NET_LUID luid;
+            ZeroMemory(&luid, sizeof luid);
+            if (ConvertInterfaceAliasToLuid(g_known.names[i], &luid) == NO_ERROR)
+                val = static_cast<LONG64>(luid.Value);
+        }
+        if (val != 0) InterlockedExchange64(&g_wgLuids[i], val);
+    }
+}
+
 // Setzt den Soll-Zustand: hoechstens ein Tunnel aktiv. Protokolliert nur echte Wechsel (F9).
 // want == nullptr oder "" -> alle Tunnel aus.
 DWORD ApplyTunnel(const wchar_t* want, const wchar_t* why) {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
     if (!scm) return GetLastError();
     EnumTunnels(scm, &g_cfg, g_known);
+    RefreshWireGuardLuids();
+    InterlockedExchange(&g_applyingTunnel, 1);
     const bool wantAny = want && want[0];
+    DWORD stopErr = NO_ERROR;
     for (int i = 0; i < g_known.n; ++i) {
         if (wantAny && StrIEq(g_known.names[i], want)) continue;
         const TState s = QueryTunnel(scm, g_known.names[i]);
         if (s == TState::Running || s == TState::StartPending) {
             const DWORD e = StopTunnel(scm, g_known.names[i]);
             if (e == NO_ERROR) Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" ausgeschaltet. %ls"), g_known.names[i], why);
-            else Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" liess sich nicht stoppen (Fehler %lu)."), g_known.names[i], e);
+            else {
+                if (stopErr == NO_ERROR) stopErr = e;
+                Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" liess sich nicht stoppen (Fehler %lu)."), g_known.names[i], e);
+            }
         }
     }
-    DWORD err = NO_ERROR;
-    if (wantAny) {
+    DWORD err = stopErr;
+    if (wantAny && stopErr == NO_ERROR) {
         const TState s = QueryTunnel(scm, want);
         if (s == TState::Missing) err = ERROR_SERVICE_DOES_NOT_EXIST;
         else if (s == TState::Error) err = ERROR_ACCESS_DENIED;
@@ -180,6 +206,8 @@ DWORD ApplyTunnel(const wchar_t* want, const wchar_t* why) {
             if (err == NO_ERROR) Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" eingeschaltet. %ls"), want, why);
         }
     }
+    RefreshWireGuardLuids();
+    InterlockedExchange(&g_applyingTunnel, 0);
     CloseServiceHandle(scm);
     return err;
 }
@@ -317,7 +345,10 @@ void PipeListen() {
     if (!ConnectNamedPipe(g_pipe.h, &g_pipe.ov)) {
         const DWORD e = GetLastError();
         if (e == ERROR_PIPE_CONNECTED) SetEvent(g_evPipe);
-        else if (e != ERROR_IO_PENDING) g_pipe.state = PipeState::Off;
+        else if (e != ERROR_IO_PENDING) {
+            g_pipe.state = PipeState::Off;
+            ArmTimer(g_tmPipe, kPipeIdleMs);   // spaeter erneut versuchen statt dauerhaft tot
+        }
     }
 }
 
@@ -352,8 +383,8 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     Appendf(out, cap, L"CFG\t%d\t%ls\n", st.cfgValid ? 1 : 0, f1);
     Appendf(out, cap, L"OPT\t%u\t%d\t%d\t%ls\n", g_cfg.debounceMs, g_cfg.noNetworkOn ? 1 : 0, g_cfg.captiveWait ? 1 : 0,
             g_cfg.defaultTunnel >= 0 ? g_cfg.tunnels[g_cfg.defaultTunnel] : L"");
-    Appendf(out, cap, L"TARGET\t%ls\t%d\t%d\nCONN\t%d\n", st.lastTarget, st.lastDecision.captiveHold ? 1 : 0,
-            st.lastDecision.failSafe ? 1 : 0, static_cast<int>(st.lastConn));
+    Appendf(out, cap, L"TARGET\t%ls\t%d\t%d\t%d\nCONN\t%d\n", st.lastTarget, st.lastDecision.captiveHold ? 1 : 0,
+            st.lastDecision.failSafe ? 1 : 0, st.lastDecision.conflict ? 1 : 0, static_cast<int>(st.lastConn));
     SanitizeField(st.lastWhy, f1, _countof(f1));
     Appendf(out, cap, L"WHY\t%ls\n", f1);
 
@@ -490,21 +521,25 @@ bool PipeCreate() {
 // Dienst: Rahmen
 // =====================================================================================
 
+// Kein GetIfEntry2 im IP-Helper-Callback (MSDN-Deadlock-Risiko): nur atomaren LUID-Cache pruefen.
 bool IsWireGuardLuid(const NET_LUID& luid) {
-    MIB_IF_ROW2 r;
-    ZeroMemory(&r, sizeof r);
-    r.InterfaceLuid = luid;
-    if (GetIfEntry2(&r) != NO_ERROR) return false;
-    return ContainsI(r.Description, L"WireGuard");
+    const LONG64 v = static_cast<LONG64>(luid.Value);
+    if (v != 0) {
+        for (int i = 0; i < kMaxKnown; ++i)
+            if (InterlockedCompareExchange64(&g_wgLuids[i], 0, 0) == v) return true;
+    }
+    return luid.Info.IfType == IF_TYPE_PROP_VIRTUAL && InterlockedCompareExchange(&g_applyingTunnel, 0, 0) != 0;
 }
 
 // Benachrichtigungen laufen auf Threads des Systems: nur filtern und Ereignis setzen.
 VOID WINAPI OnIpInterface(PVOID, PMIB_IPINTERFACE_ROW row, MIB_NOTIFICATION_TYPE) {
+    if (InterlockedCompareExchange(&g_stopping, 0, 0)) return;
     if (row && IsWireGuardLuid(row->InterfaceLuid)) return;    // F7: keine Rueckkopplung
     SetEvent(g_evNet);
 }
 
 VOID WINAPI OnUnicastAddress(PVOID, PMIB_UNICASTIPADDRESS_ROW row, MIB_NOTIFICATION_TYPE) {
+    if (InterlockedCompareExchange(&g_stopping, 0, 0)) return;
     if (row) {
         if (row->SuffixOrigin == IpSuffixOriginRandom) return;   // temporaere IPv6-Adressen
         if (IsWireGuardLuid(row->InterfaceLuid)) return;
@@ -513,10 +548,12 @@ VOID WINAPI OnUnicastAddress(PVOID, PMIB_UNICASTIPADDRESS_ROW row, MIB_NOTIFICAT
 }
 
 VOID WINAPI OnConnectivityHint(PVOID, NL_NETWORK_CONNECTIVITY_HINT) {
+    if (InterlockedCompareExchange(&g_stopping, 0, 0)) return;
     SetEvent(g_evNet);
 }
 
 DWORD WINAPI CtrlHandler(DWORD ctrl, DWORD type, LPVOID, LPVOID) {
+    if (InterlockedCompareExchange(&g_stopping, 0, 0)) return NO_ERROR;
     switch (ctrl) {
     case SERVICE_CONTROL_STOP:
     case SERVICE_CONTROL_SHUTDOWN:
@@ -545,6 +582,7 @@ void CloseServiceHandles() {
 }
 
 VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
+    InterlockedExchange(&g_stopping, 0);
     g_ssh = RegisterServiceCtrlHandlerExW(kSvcName, CtrlHandler, nullptr);
     if (!g_ssh) return;
     SetSvcStatus(SERVICE_START_PENDING, NO_ERROR, 5000);
@@ -603,7 +641,10 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
         case WAIT_OBJECT_0 + 1: if (!st.pausedUntil) ArmTimer(g_tmDebounce, g_cfg.debounceMs); break;  // F6
         case WAIT_OBJECT_0 + 2:                                                       // SCM-Reload
             LoadState(st);
-            if (!st.pausedUntil) ArmTimer(g_tmDebounce, g_cfg.debounceMs);
+            st.manual = false;   // neue Regeln/Konfiguration direkt anwenden
+            CancelWaitableTimer(g_tmDebounce);
+            if (!st.pausedUntil) Evaluate(st, false);
+            else PulseState();
             break;
         case WAIT_OBJECT_0 + 3: if (!st.pausedUntil) Evaluate(st, false); break;     // Ruhe erreicht
         case WAIT_OBJECT_0 + 4: if (!st.pausedUntil) Evaluate(st, true); break;      // Wiederholung
@@ -619,15 +660,16 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
         }
     }
 
+    InterlockedExchange(&g_stopping, 1);
     SetSvcStatus(SERVICE_STOP_PENDING, NO_ERROR, 3000);
     if (hIf)   CancelMibChangeNotify2(hIf);
     if (hAddr) CancelMibChangeNotify2(hAddr);
     if (hHint) CancelMibChangeNotify2(hHint);
     if (g_pipe.h != INVALID_HANDLE_VALUE) { CancelIo(g_pipe.h); CloseHandle(g_pipe.h); g_pipe.h = INVALID_HANDLE_VALUE; }
     PulseState();
-    CloseServiceHandles();
     Log(EVENTLOG_INFORMATION_TYPE, T(L"WG-AutoSwitch beendet."));
     SetSvcStatus(SERVICE_STOPPED);
+    CloseServiceHandles();
 }
 
 int RunService() {
@@ -645,14 +687,6 @@ int RunService() {
 // =====================================================================================
 // CLI-Helfer
 // =====================================================================================
-
-bool IsElevatedAdmin() {
-    BYTE sid[SECURITY_MAX_SID_SIZE];
-    DWORD cb = sizeof sid;
-    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &cb)) return false;
-    BOOL member = FALSE;
-    return CheckTokenMembership(nullptr, sid, &member) && member;
-}
 
 bool RequireAdmin() {
     if (IsElevatedAdmin()) return true;
@@ -687,17 +721,7 @@ DWORD RunWireGuard(const wchar_t* verb, const wchar_t* arg) {
     if (!FileExists(g_paths.wgExe)) return ERROR_FILE_NOT_FOUND;
     wchar_t cmd[MAX_PATH * 2 + 64];
     if (!FormatExact(cmd, _countof(cmd), L"\"%ls\" %ls \"%ls\"", g_paths.wgExe, verb, arg)) return ERROR_FILENAME_EXCED_RANGE;
-    STARTUPINFOW si;
-    ZeroMemory(&si, sizeof si);
-    si.cb = sizeof si;
-    PROCESS_INFORMATION pi;
-    if (!CreateProcessW(g_paths.wgExe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-        return GetLastError();
-    DWORD code = ERROR_TIMEOUT;
-    if (WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return code;
+    return RunProcessWait(g_paths.wgExe, cmd, 60000, false);
 }
 
 // Dienst-ACL des Tunnel-Dienstes um Start/Stop/Status fuer NT SERVICE\WgAutoSwitch ergaenzen.
@@ -965,13 +989,21 @@ int CmdInstall() {
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, kRegKey, 0, nullptr, 0, KEY_READ, nullptr, &k, nullptr) == ERROR_SUCCESS)
         RegCloseKey(k);
 
-    // 4. Datenordner, Beispielkonfiguration, Dateirechte
+    // 4. Datenordner, Beispielkonfiguration, Dateirechte (Reparse-Points/Junctions ablehnen)
     wchar_t sid[128];
     if (!GetServiceSidString(sid, _countof(sid))) { PrintError(T(L"Dienst-SID ermitteln"), GetLastError()); return fail(); }
-    CreateDirectoryW(g_paths.dataDir, nullptr);
-    CreateDirectoryW(g_paths.tunDir, nullptr);
+    wchar_t dataSddl[256];
+    if (!FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid) ||
+        !CreateSecureDir(g_paths.dataDir, dataSddl) ||
+        !CreateSecureDir(g_paths.tunDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
+        PrintError(T(L"Dateirechte setzen"), GetLastError());
+        return fail();
+    }
     if (!FileExists(g_paths.cfg)) {
-        WriteUtf16File(g_paths.cfg, kExampleConfig, true);
+        if (IsReparsePoint(g_paths.cfg) || !WriteUtf16File(g_paths.cfg, kExampleConfig, true)) {
+            PrintError(T(L"config.ini schreiben"), GetLastError());
+            return fail();
+        }
         Out(T(L"Beispielkonfiguration angelegt: %ls\n"), g_paths.cfg);
     }
     if (!SecureDataDir(g_paths, sid)) PrintError(T(L"Dateirechte setzen"), GetLastError());
@@ -1128,35 +1160,21 @@ bool ReadTunnelConf(const wchar_t* path, unsigned char* buf, DWORD& len) {
     return true;
 }
 
-void WipeFile(const wchar_t* path) {
-    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f != INVALID_HANDLE_VALUE) {
-        LARGE_INTEGER size;
-        if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < 1024 * 1024) {
-            static const BYTE zero[4096] = {};
-            LONGLONG left = size.QuadPart;
-            DWORD w = 0;
-            while (left > 0) {
-                const DWORD chunk = static_cast<DWORD>(left > 4096 ? 4096 : left);
-                if (!WriteFile(f, zero, chunk, &w, nullptr)) break;
-                left -= chunk;
-            }
-            FlushFileBuffers(f);
-        }
-        CloseHandle(f);
-    }
-    DeleteFileW(path);
-}
-
 int CmdImport(int count, wchar_t** files) {
     if (!RequireAdmin()) return 1;
     if (!FileExists(g_paths.wgExe)) { PrintError(T(L"WireGuard fuer Windows nicht installiert"), ERROR_FILE_NOT_FOUND); return 1; }
-    CreateDirectoryW(g_paths.dataDir, nullptr);
-    CreateDirectoryW(g_paths.tunDir, nullptr);
     wchar_t sid[128] = L"";
     const bool haveSid = GetServiceSidString(sid, _countof(sid));
+    wchar_t dataSddl[256];
+    const bool sddlOk = haveSid
+        ? FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid)
+        : FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    if (!sddlOk || !CreateSecureDir(g_paths.dataDir, dataSddl) ||
+        !CreateSecureDir(g_paths.tunDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
+        PrintError(T(L"Dateirechte setzen"), GetLastError());
+        return 1;
+    }
     if (haveSid) SecureDataDir(g_paths, sid);
-    else ApplySddl(g_paths.tunDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
 
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) { PrintError(T(L"Dienststeuerung oeffnen"), GetLastError()); return 1; }
@@ -1228,10 +1246,11 @@ int CmdImport(int count, wchar_t** files) {
 
     if (firstImported[0]) {
         // Ist der Standardtunnel noch nicht installiert (Beispielkonfiguration), den ersten Import eintragen.
+        // Eine fehlerhafte Benutzer-Konfiguration dabei nicht still ueberschreiben.
         wchar_t err[512];
         const bool cfgOk = LoadConfig(g_paths.cfg, g_cfg, err, _countof(err));
-        if (FileExists(g_paths.cfg) &&
-            (!cfgOk || QueryTunnel(scm, g_cfg.tunnels[g_cfg.defaultTunnel]) == TState::Missing)) {
+        if (FileExists(g_paths.cfg) && cfgOk &&
+            QueryTunnel(scm, g_cfg.tunnels[g_cfg.defaultTunnel]) == TState::Missing) {
             WritePrivateProfileStringW(L"general", L"default_tunnel", firstImported, g_paths.cfg);
             Out(T(L"default_tunnel = %ls in config.ini eingetragen.\n"), firstImported);
         }
@@ -1253,6 +1272,7 @@ int CmdRemove(const wchar_t* name) {
         StopTunnel(scm, name);
         const DWORD rc = RunWireGuard(L"/uninstalltunnelservice", name);
         if (rc) PrintError(L"wireguard.exe /uninstalltunnelservice", rc);
+        else WaitServiceExists(scm, name, false);
     }
     CloseServiceHandle(scm);
     wchar_t file[MAX_PATH];
@@ -1271,14 +1291,25 @@ int CmdRemove(const wchar_t* name) {
 // Kopiert zuerst in den geschuetzten Datenordner, prueft DORT (kein TOCTOU) und tauscht atomar.
 int CmdSetConfig(const wchar_t* src) {
     if (!RequireAdmin()) return 1;
-    CreateDirectoryW(g_paths.dataDir, nullptr);
     wchar_t sid[128] = L"";
     const bool haveSid = GetServiceSidString(sid, _countof(sid));
-    if (haveSid && !SecureDataDir(g_paths, sid)) { PrintError(T(L"Dateirechte setzen"), GetLastError()); return 1; }
+    wchar_t dataSddl[256];
+    const bool sddlOk = haveSid
+        ? FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid)
+        : FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    if (!sddlOk || !CreateSecureDir(g_paths.dataDir, dataSddl) ||
+        (haveSid && !SecureDataDir(g_paths, sid))) {
+        PrintError(T(L"Dateirechte setzen"), GetLastError());
+        return 1;
+    }
 
     wchar_t staged[MAX_PATH];
     if (!FormatExact(staged, _countof(staged), L"%ls.tmp", g_paths.cfg)) {
         PrintError(T(L"config.ini schreiben"), ERROR_FILENAME_EXCED_RANGE);
+        return 1;
+    }
+    if (IsReparsePoint(staged) || IsReparsePoint(g_paths.cfg)) {
+        PrintError(T(L"Dateirechte setzen"), ERROR_ACCESS_DENIED);
         return 1;
     }
     DeleteFileW(staged);
@@ -1327,9 +1358,14 @@ int CmdUpdate(const wchar_t* srcDir) {
         PrintError(T(L"Update-Ordner"), ERROR_FILENAME_EXCED_RANGE);
         return 1;
     }
-    CreateDirectoryW(g_paths.dataDir, nullptr);
-    CreateDirectoryW(staging, nullptr);
-    if (!ApplySddl(staging, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
+    wchar_t sid[128] = L"";
+    const bool haveSid = GetServiceSidString(sid, _countof(sid));
+    wchar_t dataSddl[256];
+    const bool sddlOk = haveSid
+        ? FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid)
+        : FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    if (!sddlOk || !CreateSecureDir(g_paths.dataDir, dataSddl) ||
+        !CreateSecureDir(staging, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
         return 1;
     }
@@ -1356,7 +1392,7 @@ int CmdUpdate(const wchar_t* srcDir) {
             return 1;
         }
         const DWORD v = VerifyPublisher(dst, WGAS_PUBLISHER_WSTR, signer, _countof(signer));
-        if (v != NO_ERROR || !VerifyPeIdentity(dst, kFiles[i])) {
+        if (v != NO_ERROR || !VerifyPeIdentity(dst, kFiles[i]) || !VerifyPeArch(dst, NativeArch())) {
             cleanStaging();
             Err(T(L"Fehler: %ls ist nicht gültig signiert (Herausgeber: %ls, Fehler 0x%08lx).\n"), kFiles[i],
                 signer[0] ? signer : L"-", static_cast<unsigned long>(v != NO_ERROR ? v : TRUST_E_SUBJECT_NOT_TRUSTED));
@@ -1422,39 +1458,38 @@ int CmdUpdate(const wchar_t* srcDir) {
             ++done;
         }
     }
-    if (!ok) {
-        // Bereits getauschte Datei(en) zuruecksetzen
+    auto rollback = [&]() {
         for (int i = 0; i < done; ++i) {
             wchar_t target[MAX_PATH];
             if (FormatExact(target, _countof(target), L"%ls\\%ls", g_paths.progDir, kFiles[i]))
                 MoveFileExW(oldPaths[i], target, MOVEFILE_REPLACE_EXISTING);
         }
         if (svc) StartServiceW(svc, 0, nullptr);
+    };
+    if (!ok) {
+        rollback();
         cleanStaging();
         Err(T(L"Fehler: Dateien konnten nicht ersetzt werden (Fehler %lu); alte Version wiederhergestellt.\n"), replaceErr);
         if (svc) CloseServiceHandle(svc);
         if (scm) CloseServiceHandle(scm);
         return 1;
     }
+
+    // Die NEUE wgas.exe richtet den Dienst ein (ohne modale Dialoge -> --silent) und startet ihn.
+    wchar_t cmd[MAX_PATH + 32];
+    DWORD code = ERROR_FILENAME_EXCED_RANGE;
+    if (FormatExact(cmd, _countof(cmd), L"\"%ls\" --silent install", g_paths.exe))
+        code = RunProcessWait(g_paths.exe, cmd, 120000, true);
+    cleanStaging();
+    if (code != 0) {
+        rollback();
+        if (svc) CloseServiceHandle(svc);
+        if (scm) CloseServiceHandle(scm);
+        PrintError(L"wgas install", code);
+        return 1;
+    }
     if (svc) CloseServiceHandle(svc);
     if (scm) CloseServiceHandle(scm);
-
-    // Die NEUE wgas.exe richtet den Dienst ein (Konfiguration ggf. geaendert) und startet ihn.
-    wchar_t cmd[MAX_PATH + 32];
-    DWORD code = 1;
-    STARTUPINFOW si;
-    ZeroMemory(&si, sizeof si);
-    si.cb = sizeof si;
-    PROCESS_INFORMATION pi;
-    if (FormatExact(cmd, _countof(cmd), L"\"%ls\" --gui install", g_paths.exe) &&
-        CreateProcessW(g_paths.exe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        if (WaitForSingleObject(pi.hProcess, 120000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
-        else code = ERROR_TIMEOUT;
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
-    cleanStaging();
-    if (code != 0) { PrintError(L"wgas install", code); return 1; }
     Out(T(L"Update auf %u.%u.%u installiert.\n"), versions[0][0], versions[0][1], versions[0][2]);
     return 0;
 }
@@ -1472,34 +1507,42 @@ int CmdStatus() {
                                     : ss.dwCurrentState == SERVICE_STOPPED ? T(L"gestoppt") : T(L"wechselt Zustand"));
         CloseServiceHandle(svc);
     }
-    // Modus vom Dienst (Pause/manuell)
+    // Ist der Dienst erreichbar, vollstaendigen Zustand ueber die Pipe anzeigen (klappt auch ohne Adminrechte).
     static wchar_t rsp[kPipeRspChars];
+    static StatusModel sm;
     if (PipeTransact(L"status", rsp, kPipeRspChars) == NO_ERROR) {
-        wchar_t* line = rsp;
-        while (*line) {
-            wchar_t* end = line;
-            while (*end && *end != L'\n') ++end;
-            const bool last = *end == 0;
-            *end = 0;
-            wchar_t* p = line;
-            const wchar_t* tag = NextField(p);
-            if (StrEq(tag, L"SVC")) {
-                const wchar_t* mode = NextField(p);
-                const wchar_t* until = NextField(p);
-                const wchar_t* man = NextField(p);
-                if (StrEq(mode, L"paused")) {
-                    wchar_t t[16];
-                    FormatLocalTime(_wcstoui64(until, nullptr, 10), t, _countof(t));
-                    Out(T(L"Automatik       : pausiert bis %ls\n"), t);
-                } else if (StrEq(mode, L"manual")) {
-                    Out(T(L"Automatik       : manuell %ls bis zum naechsten Netzwechsel\n"), man[0] ? man : T(L"getrennt"));
-                } else {
-                    Out(T(L"Automatik       : aktiv\n"));
-                }
-            }
-            if (last) break;
-            line = end + 1;
+        CloseServiceHandle(scm);
+        ZeroBytes(&sm, sizeof sm);
+        ParseStatus(rsp, sm);
+        if (StrEq(sm.mode, L"paused")) {
+            wchar_t t[16];
+            FormatLocalTime(sm.pausedUntil, t, _countof(t));
+            Out(T(L"Automatik       : pausiert bis %ls\n"), t);
+        } else if (StrEq(sm.mode, L"manual")) {
+            Out(T(L"Automatik       : manuell %ls bis zum naechsten Netzwechsel\n"), sm.manualTunnel[0] ? sm.manualTunnel : T(L"getrennt"));
+        } else {
+            Out(T(L"Automatik       : aktiv\n"));
         }
+        if (!sm.cfgValid && sm.cfgErr[0]) Out(T(L"Konfiguration   : %ls\n"), sm.cfgErr);
+        for (int i = 0; i < sm.nTun; ++i) {
+            const TState s = static_cast<TState>(sm.tun[i].state);
+            const bool isDef = sm.cfg.defaultTunnel >= 0 && sm.cfg.defaultTunnel < sm.cfg.tunnelCount &&
+                               StrIEq(sm.tun[i].name, sm.cfg.tunnels[sm.cfg.defaultTunnel]);
+            Out(L"Tunnel %-9ls: %ls%ls\n", sm.tun[i].name,
+                s == TState::Running ? T(L"AN") : s == TState::StartPending ? T(L"startet")
+                : s == TState::Missing ? T(L"nicht installiert") : s == TState::Error ? L"?" : T(L"aus"),
+                isDef ? T(L"  (Standard)") : L"");
+        }
+        Out(T(L"\nAktuelle Netze:\n"));
+        Snapshot snap;
+        snap.ok = !sm.failsafe || sm.nIf > 0;
+        snap.n = sm.nIf;
+        for (int i = 0; i < sm.nIf; ++i) snap.ifs[i] = sm.ifs[i];
+        PrintSnapshot(sm.cfgValid ? &sm.cfg : nullptr, snap, static_cast<Connectivity>(sm.conn));
+        Out(T(L"\nSoll-Zustand    : %ls%ls\n"), sm.target[0] ? sm.target : T(L"kein Tunnel"),
+            sm.captive ? T(L" (wartet auf Captive-Portal-Anmeldung)") : sm.failsafe ? T(L" (Fail-safe)")
+            : sm.conflict ? T(L" (Regelkonflikt -> Standard)") : L"");
+        return 0;
     }
 
     wchar_t err[512];
@@ -1522,7 +1565,8 @@ int CmdStatus() {
     if (cfgOk) {
         const Decision d = Decide(g_cfg, g_snap.ifs, g_snap.ok ? g_snap.n : 0, conn, g_snap.ok);
         Out(T(L"\nSoll-Zustand    : %ls%ls\n"), TunnelLabel(g_cfg, d.tunnel),
-            d.captiveHold ? T(L" (wartet auf Captive-Portal-Anmeldung)") : d.failSafe ? T(L" (Fail-safe)") : L"");
+            d.captiveHold ? T(L" (wartet auf Captive-Portal-Anmeldung)") : d.failSafe ? T(L" (Fail-safe)")
+            : d.conflict ? T(L" (Regelkonflikt -> Standard)") : L"");
     }
     return 0;
 }
@@ -1628,7 +1672,8 @@ int wmain(int argc, wchar_t** argv) {
     InitLanguage(false);
     int first = 1;
     if (argc >= 2 && StrIEq(argv[1], L"--gui")) { g_guiMode = true; first = 2; }
-    if (!g_guiMode) {
+    else if (argc >= 2 && StrIEq(argv[1], L"--silent")) { g_silentMode = true; first = 2; }
+    if (!g_guiMode && !g_silentMode) {
         _setmode(_fileno(stdout), _O_U16TEXT);
         _setmode(_fileno(stderr), _O_U16TEXT);
     }
@@ -1643,7 +1688,7 @@ int wmain(int argc, wchar_t** argv) {
         if (rc != 0 || wcsstr(g_guiOut, L"WARNUNG") || wcsstr(g_guiOut, L"WARNING"))
             MessageBoxW(nullptr, g_guiOut[0] ? g_guiOut : T(L"Unbekannter Fehler."), L"WG-AutoSwitch",
                         MB_OK | MB_SETFOREGROUND | (rc != 0 ? MB_ICONERROR : MB_ICONWARNING));
-    } else if (OwnsConsole()) {
+    } else if (!g_silentMode && OwnsConsole()) {
         Out(T(L"\nTaste druecken zum Schliessen ..."));
         _getwch();
     }

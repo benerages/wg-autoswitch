@@ -71,9 +71,9 @@ void Appendf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
 }
 
 void MacToStr(const unsigned char* m, wchar_t* out, size_t cap) {
-    swprintf_s(out, cap, L"%02x:%02x:%02x:%02x:%02x:%02x",
-               static_cast<unsigned>(m[0]), static_cast<unsigned>(m[1]), static_cast<unsigned>(m[2]),
-               static_cast<unsigned>(m[3]), static_cast<unsigned>(m[4]), static_cast<unsigned>(m[5]));
+    FormatBuf(out, cap, L"%02x:%02x:%02x:%02x:%02x:%02x",
+              static_cast<unsigned>(m[0]), static_cast<unsigned>(m[1]), static_cast<unsigned>(m[2]),
+              static_cast<unsigned>(m[3]), static_cast<unsigned>(m[4]), static_cast<unsigned>(m[5]));
 }
 
 void SanitizeField(const wchar_t* in, wchar_t* out, size_t cap) {
@@ -146,16 +146,16 @@ void FormatLocalTime(ULONGLONG t, wchar_t* out, size_t cap) {
     ft.dwHighDateTime = static_cast<DWORD>(t >> 32);
     SYSTEMTIME utc, loc;
     if (FileTimeToSystemTime(&ft, &utc) && SystemTimeToTzSpecificLocalTime(nullptr, &utc, &loc))
-        swprintf_s(out, cap, L"%02d:%02d", static_cast<int>(loc.wHour), static_cast<int>(loc.wMinute));
+        FormatBuf(out, cap, L"%02d:%02d", static_cast<int>(loc.wHour), static_cast<int>(loc.wMinute));
     else
-        swprintf_s(out, cap, L"?");
+        FormatBuf(out, cap, L"?");
 }
 
 void FormatBytes(ULONG64 v, wchar_t* out, size_t cap) {
-    if (v < 1024ull)                    swprintf_s(out, cap, L"%llu B", v);
-    else if (v < 1024ull * 1024)        swprintf_s(out, cap, L"%.1f KB", static_cast<double>(v) / 1024.0);
-    else if (v < 1024ull * 1024 * 1024) swprintf_s(out, cap, L"%.1f MB", static_cast<double>(v) / (1024.0 * 1024.0));
-    else                                swprintf_s(out, cap, L"%.2f GB", static_cast<double>(v) / (1024.0 * 1024.0 * 1024.0));
+    if (v < 1024ull)                    FormatBuf(out, cap, L"%llu B", v);
+    else if (v < 1024ull * 1024)        FormatBuf(out, cap, L"%.1f KB", static_cast<double>(v) / 1024.0);
+    else if (v < 1024ull * 1024 * 1024) FormatBuf(out, cap, L"%.1f MB", static_cast<double>(v) / (1024.0 * 1024.0));
+    else                                FormatBuf(out, cap, L"%.2f GB", static_cast<double>(v) / (1024.0 * 1024.0 * 1024.0));
 }
 
 // =====================================================================================
@@ -221,17 +221,19 @@ bool LoadSection(const wchar_t* path, const wchar_t* sec, wchar_t* secBuf, wchar
     return true;
 }
 
-// Zerlegt eine Zeile in Schluessel und Rohwert. false bei Kommentar/Leerzeile.
-bool SplitLine(const wchar_t* line, wchar_t* key, int keyCap, const wchar_t*& value) {
+// Zerlegt eine Zeile in Schluessel und Rohwert: 0 = Kommentar/Leerzeile, 1 = ok, -1 = fehlendes '=' / zu langer Schluessel.
+int SplitLine(const wchar_t* line, wchar_t* key, int keyCap, const wchar_t*& value) {
     const wchar_t* q = line;
     while (*q == L' ' || *q == L'\t') ++q;
-    if (*q == L';' || *q == L'#' || *q == 0) return false;
+    if (*q == L';' || *q == L'#' || *q == 0) return 0;
     int k = 0;
     while (*q && *q != L'=' && k < keyCap - 1) key[k++] = *q++;
+    if (*q != L'=') return -1;
     while (k && (key[k - 1] == L' ' || key[k - 1] == L'\t')) --k;
     key[k] = 0;
-    value = (*q == L'=') ? q + 1 : q;
-    return true;
+    if (k == 0) return -1;
+    value = q + 1;
+    return 1;
 }
 
 bool CheckKeys(const wchar_t* sec, const wchar_t* secBuf, const wchar_t* const* allowed, int nAllowed, wchar_t* err, size_t errCap) {
@@ -239,7 +241,12 @@ bool CheckKeys(const wchar_t* sec, const wchar_t* secBuf, const wchar_t* const* 
     for (const wchar_t* p = secBuf; *p; p += wcslen(p) + 1) {
         wchar_t key[64];
         const wchar_t* value = nullptr;
-        if (!SplitLine(p, key, 64, value)) continue;
+        const int sp = SplitLine(p, key, 64, value);
+        if (sp == 0) continue;
+        if (sp < 0) {
+            FormatBuf(err, errCap, T(L"Ungueltige Zeile in [%ls] (erwartet: schluessel = wert)."), sec);
+            return false;
+        }
         int idx = -1;
         for (int i = 0; i < nAllowed; ++i) if (StrIEq(key, allowed[i])) { idx = i; break; }
         if (idx < 0) {
@@ -260,13 +267,13 @@ int ReadKey(const wchar_t* secBuf, const wchar_t* key, wchar_t* out, int cap) {
     for (const wchar_t* p = secBuf; *p; p += wcslen(p) + 1) {
         wchar_t k[64];
         const wchar_t* value = nullptr;
-        if (!SplitLine(p, k, 64, value) || !StrIEq(k, key)) continue;
+        if (SplitLine(p, k, 64, value) != 1 || !StrIEq(k, key)) continue;
         wchar_t raw[512];
         if (StrLen(value) >= 511) { out[0] = 0; return -1; }
         StrCopy(raw, 512, value);
         CleanValue(raw);
         if (StrLen(raw) >= cap) { out[0] = 0; return -1; }
-        StrCopy(out, cap, raw);
+        StrCopy(out, static_cast<SizeT>(cap), raw);
         return 1;
     }
     out[0] = 0;
@@ -304,7 +311,14 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
         else FormatBuf(err, errCap, T(L"%ls nicht gefunden (Fehler %lu)."), fullPath, e);
         return false;
     }
+    unsigned char bom[3] = {};
+    DWORD bomRead = 0;
+    const BOOL gotBom = ReadFile(f, bom, sizeof bom, &bomRead, nullptr);
     CloseHandle(f);
+    if (gotBom && bomRead >= 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF) {
+        FormatBuf(err, errCap, T(L"config.ini ist als UTF-8 mit BOM gespeichert. Bitte als UTF-16 LE oder UTF-8 ohne BOM speichern."));
+        return false;
+    }
 
     HANDLE heap = GetProcessHeap();
     wchar_t* secBuf = static_cast<wchar_t*>(HeapAlloc(heap, 0, kSecBufChars * sizeof(wchar_t)));
@@ -467,6 +481,8 @@ bool WriteConfigText(const Config& c, wchar_t* out, size_t cap) {
     for (int i = 0; i < c.ruleCount; ++i) {
         const Rule& r = c.rules[i];
         if (!IsValidRuleName(r.name)) return false;
+        if (r.tunnel != kNoTunnel && (r.tunnel < 0 || r.tunnel >= c.tunnelCount)) return false;
+        if (r.hasDns && !IsValidDnsSuffix(r.dnsSuffix)) return false;
         Appendf(out, cap, L"\r\n[network.%ls]\r\n", r.name);
         if (r.hasKind) Appendf(out, cap, L"type = %ls\r\n", KindKey(r.kind));
         if (r.hasSsid && !AppendValue(out, cap, L"ssid", r.ssid)) return false;
@@ -474,7 +490,7 @@ bool WriteConfigText(const Config& c, wchar_t* out, size_t cap) {
         if (r.hasBssid) { MacToStr(r.bssid, mac, _countof(mac)); Appendf(out, cap, L"bssid = %ls\r\n", mac); }
         if (r.hasMac)   { MacToStr(r.gwMac, mac, _countof(mac)); Appendf(out, cap, L"gateway_mac = %ls\r\n", mac); }
         if (r.hasDns) Appendf(out, cap, L"dns_suffix = %ls\r\n", r.dnsSuffix);
-        Appendf(out, cap, L"tunnel = %ls\r\n", r.tunnel == kNoTunnel ? L"none" : TunnelLabel(c, r.tunnel));
+        Appendf(out, cap, L"tunnel = %ls\r\n", r.tunnel == kNoTunnel ? L"none" : c.tunnels[r.tunnel]);
     }
     return wcslen(out) + 2 < cap;   // sonst abgeschnitten
 }
@@ -509,8 +525,14 @@ bool IsTrustedSid(PSID sid) {
 }
 } // namespace
 
-// Sicher = Besitzer ist SYSTEM/Administratoren/TrustedInstaller und nur diese duerfen schreiben.
+bool IsReparsePoint(const wchar_t* path) {
+    const DWORD a = GetFileAttributesW(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+// Sicher = kein Reparse-Point, Besitzer ist SYSTEM/Administratoren/TrustedInstaller und nur diese duerfen schreiben.
 bool IsSecureObject(const wchar_t* path) {
+    if (IsReparsePoint(path)) return false;
     PSID owner = nullptr;
     PACL dacl = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -542,6 +564,7 @@ bool ConfigIsSecure(const Paths& p, wchar_t* err, size_t errCap) {
 }
 
 bool ApplySddl(const wchar_t* path, const wchar_t* sddl) {
+    if (IsReparsePoint(path)) { SetLastError(ERROR_ACCESS_DENIED); return false; }
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) return false;
     BOOL present = FALSE, defaulted = FALSE;
@@ -555,6 +578,72 @@ bool ApplySddl(const wchar_t* path, const wchar_t* sddl) {
                                           owner, nullptr, dacl, nullptr) == ERROR_SUCCESS;
     LocalFree(sd);
     return ok;
+}
+
+bool CreateSecureDir(const wchar_t* path, const wchar_t* sddl) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) return false;
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof sa);
+    sa.nLength = sizeof sa;
+    sa.lpSecurityDescriptor = sd;
+    const BOOL created = CreateDirectoryW(path, &sa);
+    const DWORD ce = created ? NO_ERROR : GetLastError();
+    LocalFree(sd);
+    if (!created && ce != ERROR_ALREADY_EXISTS) { SetLastError(ce); return false; }
+    const DWORD attr = GetFileAttributesW(path);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    return ApplySddl(path, sddl);
+}
+
+bool IsElevatedAdmin() {
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    DWORD cb = sizeof sid;
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &cb)) return false;
+    BOOL member = FALSE;
+    return CheckTokenMembership(nullptr, sid, &member) && member;
+}
+
+void WipeFile(const wchar_t* path) {
+    if (!IsReparsePoint(path)) {
+        HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER size;
+            if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < 1024 * 1024) {
+                static const BYTE zero[4096] = {};
+                LONGLONG left = size.QuadPart;
+                DWORD w = 0;
+                while (left > 0) {
+                    const DWORD chunk = static_cast<DWORD>(left > 4096 ? 4096 : left);
+                    if (!WriteFile(f, zero, chunk, &w, nullptr)) break;
+                    left -= chunk;
+                }
+                FlushFileBuffers(f);
+            }
+            CloseHandle(f);
+        }
+    }
+    DeleteFileW(path);
+}
+
+DWORD RunProcessWait(const wchar_t* exe, wchar_t* cmd, DWORD timeoutMs, bool terminateOnTimeout) {
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return GetLastError();
+    DWORD code = ERROR_TIMEOUT;
+    if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    else if (terminateOnTimeout) TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code;
 }
 
 bool GetServiceSidString(wchar_t* out, size_t cap) {
@@ -681,11 +770,14 @@ bool CollectInterfaces(const Config* cfg, Snapshot& s) {
         StrCopy(f.alias, kAliasLen, a->FriendlyName ? a->FriendlyName : L"?");
         StrCopy(f.dnsSuffix, kDnsLen, a->DnsSuffix ? a->DnsSuffix : L"");
         // IPv4-Gateway bevorzugen; schlaegt ARP fehl, uebrige Gateways (IPv6) versuchen.
-        for (int pass = 0; pass < 2 && !f.hasMac; ++pass) {
-            for (const IP_ADAPTER_GATEWAY_ADDRESS_LH* g = a->FirstGatewayAddress; g && !f.hasMac; g = g->Next) {
-                if (!g->Address.lpSockaddr) continue;
-                const bool isV4 = g->Address.lpSockaddr->sa_family == AF_INET;
-                if ((pass == 0) == isV4) f.hasMac = GatewayMac(a->Luid, g->Address.lpSockaddr, f.gwMac);
+        // Mobilfunk-/Point-to-Point-Adapter ohne 6-Byte-MAC ueberspringen (vermeidet ARP-Timeouts).
+        if (f.kind != IfKind::Mobile && a->PhysicalAddressLength == 6) {
+            for (int pass = 0; pass < 2 && !f.hasMac; ++pass) {
+                for (const IP_ADAPTER_GATEWAY_ADDRESS_LH* g = a->FirstGatewayAddress; g && !f.hasMac; g = g->Next) {
+                    if (!g->Address.lpSockaddr) continue;
+                    const bool isV4 = g->Address.lpSockaddr->sa_family == AF_INET;
+                    if ((pass == 0) == isV4) f.hasMac = GatewayMac(a->Luid, g->Address.lpSockaddr, f.gwMac);
+                }
             }
         }
         if (f.kind == IfKind::Wifi) QueryWlan(wlan, a->Luid, f);
@@ -715,7 +807,7 @@ Connectivity QueryConnectivity() {
 // =====================================================================================
 
 void TunnelSvcName(const wchar_t* tunnel, wchar_t* out, size_t cap) {
-    swprintf_s(out, cap, L"%ls%ls", kTunnelPrefix, tunnel);
+    FormatBuf(out, cap, L"%ls%ls", kTunnelPrefix, tunnel);
 }
 
 namespace {
@@ -860,10 +952,92 @@ DWORD ServiceProcessId() {
 }
 
 // =====================================================================================
-// Named Pipe (Client)
+// Named Pipe (Client + Statusmodell)
 // =====================================================================================
 
+void ParseStatus(wchar_t* rsp, StatusModel& m) {
+    m.nIf = m.nTun = 0;
+    m.mode[0] = m.manualTunnel[0] = m.cfgErr[0] = m.target[0] = m.why[0] = m.svcVersion[0] = 0;
+    m.pausedUntil = 0;
+    m.cfgValid = m.captive = m.failsafe = m.conflict = false;
+    m.conn = 0;
+    ResetConfig(m.cfg);
+
+    wchar_t* line = rsp;
+    while (*line) {
+        wchar_t* end = line;
+        while (*end && *end != L'\n') ++end;
+        const bool last = *end == 0;
+        *end = 0;
+        wchar_t* p = line;
+        const wchar_t* tag = NextField(p);
+        if (StrEq(tag, L"SEQ")) {
+            m.stateSeq = _wcstoui64(NextField(p), nullptr, 10);
+        } else if (StrEq(tag, L"SVC")) {
+            StrCopy(m.mode, _countof(m.mode), NextField(p));
+            m.pausedUntil = _wcstoui64(NextField(p), nullptr, 10);
+            StrCopy(m.manualTunnel, _countof(m.manualTunnel), NextField(p));
+        } else if (StrEq(tag, L"VER")) {
+            StrCopy(m.svcVersion, _countof(m.svcVersion), NextField(p));
+        } else if (StrEq(tag, L"CFG")) {
+            m.cfgValid = _wtoi(NextField(p)) == 1;
+            StrCopy(m.cfgErr, _countof(m.cfgErr), NextField(p));
+        } else if (StrEq(tag, L"OPT")) {
+            m.cfg.debounceMs = static_cast<unsigned>(_wtoi(NextField(p)));
+            m.cfg.noNetworkOn = _wtoi(NextField(p)) == 1;
+            m.cfg.captiveWait = _wtoi(NextField(p)) == 1;
+            const wchar_t* def = NextField(p);
+            if (IsValidTunnelName(def)) m.cfg.defaultTunnel = AddTunnel(m.cfg, def);
+        } else if (StrEq(tag, L"TARGET")) {
+            StrCopy(m.target, _countof(m.target), NextField(p));
+            m.captive = _wtoi(NextField(p)) == 1;
+            m.failsafe = _wtoi(NextField(p)) == 1;
+            m.conflict = _wtoi(NextField(p)) == 1;
+        } else if (StrEq(tag, L"CONN")) {
+            m.conn = _wtoi(NextField(p));
+        } else if (StrEq(tag, L"WHY")) {
+            StrCopy(m.why, _countof(m.why), NextField(p));
+        } else if (StrEq(tag, L"IF") && m.nIf < kMaxIfs) {
+            IfInfo& f = m.ifs[m.nIf];
+            ZeroBytes(&f, sizeof f);
+            f.kind = static_cast<IfKind>(_wtoi(NextField(p)));
+            StrCopy(f.alias, kAliasLen, NextField(p));
+            f.hasMac = ParseMac(NextField(p), f.gwMac);
+            StrCopy(f.dnsSuffix, kDnsLen, NextField(p));
+            const wchar_t* ssid = NextField(p);
+            if (ssid[0]) { f.hasSsid = true; StrCopy(f.ssid, kSsidLen, ssid); }
+            f.hasBssid = ParseMac(NextField(p), f.bssid);
+            StrCopy(m.ifRule[m.nIf], kRuleLen, NextField(p));
+            ++m.nIf;
+        } else if (StrEq(tag, L"TUN") && m.nTun < kMaxKnown) {
+            TunInfo& t = m.tun[m.nTun++];
+            StrCopy(t.name, kNameLen, NextField(p));
+            t.state = _wtoi(NextField(p));
+            t.rx = _wcstoui64(NextField(p), nullptr, 10);
+            t.tx = _wcstoui64(NextField(p), nullptr, 10);
+        } else if (StrEq(tag, L"RULE") && m.cfg.ruleCount < kMaxRules) {
+            Rule& r = m.cfg.rules[m.cfg.ruleCount];
+            ZeroBytes(&r, sizeof r);
+            StrCopy(r.name, kRuleLen, NextField(p));
+            const int kind = _wtoi(NextField(p));
+            if (kind >= 0) { r.hasKind = true; r.kind = static_cast<IfKind>(kind); }
+            const wchar_t* ssid = NextField(p);
+            if (ssid[0]) { r.hasSsid = true; StrCopy(r.ssid, kSsidLen, ssid); }
+            r.hasBssid = ParseMac(NextField(p), r.bssid);
+            r.hasMac = ParseMac(NextField(p), r.gwMac);
+            const wchar_t* dns = NextField(p);
+            if (dns[0]) { r.hasDns = true; StrCopy(r.dnsSuffix, kDnsLen, dns); }
+            const wchar_t* tun = NextField(p);
+            r.tunnel = StrIEq(tun, L"none") ? kNoTunnel : AddTunnel(m.cfg, tun);
+            if (r.tunnel >= -1) ++m.cfg.ruleCount;
+        }
+        if (last) break;
+        line = end + 1;
+    }
+}
+
 DWORD PipeTransact(const wchar_t* req, wchar_t* resp, DWORD respChars) {
+    if (!resp || respChars == 0) return ERROR_INVALID_PARAMETER;
     resp[0] = 0;
     const DWORD pid = ServiceProcessId();
     if (!pid) return ERROR_SERVICE_NOT_ACTIVE;
@@ -896,7 +1070,7 @@ DWORD PipeTransact(const wchar_t* req, wchar_t* resp, DWORD respChars) {
     if (!TransactNamedPipe(h, const_cast<wchar_t*>(req), reqBytes, resp, static_cast<DWORD>((respChars - 1) * sizeof(wchar_t)), &n, &ov)) {
         e = GetLastError();
         if (e == ERROR_IO_PENDING) {
-            if (WaitForSingleObject(ov.hEvent, 5000) == WAIT_OBJECT_0) {
+            if (WaitForSingleObject(ov.hEvent, 15000) == WAIT_OBJECT_0) {
                 e = GetOverlappedResult(h, &ov, &n, FALSE) ? NO_ERROR : GetLastError();
             } else {
                 CancelIo(h);
@@ -943,7 +1117,7 @@ bool ReadFileVersion(const wchar_t* path, unsigned out[3]) {
 }
 
 DWORD VerifyPublisher(const wchar_t* path, const wchar_t* expected, wchar_t* signer, size_t cap) {
-    if (cap) signer[0] = 0;
+    if (signer && cap) signer[0] = 0;
     // 1. Signatur und Zertifikatskette (inkl. Sperrpruefung) durch Windows pruefen lassen.
     WINTRUST_FILE_INFO fi;
     ZeroMemory(&fi, sizeof fi);
@@ -961,20 +1135,47 @@ DWORD VerifyPublisher(const wchar_t* path, const wchar_t* expected, wchar_t* sig
     const LONG trust = WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
 
     // 2. Herausgeber (Common Name) direkt aus den geprueften Daten lesen (kein TOCTOU).
-    if (wd.hWVTStateData && cap) {
+    wchar_t found[256] = L"";
+    if (wd.hWVTStateData) {
         CRYPT_PROVIDER_DATA* pdata = WTHelperProvDataFromStateData(wd.hWVTStateData);
         CRYPT_PROVIDER_SGNR* psgnr = pdata ? WTHelperGetProvSignerFromChain(pdata, 0, FALSE, 0) : nullptr;
         CRYPT_PROVIDER_CERT* pcert = (psgnr && psgnr->csCertChain > 0) ? WTHelperGetProvCertFromChain(psgnr, 0) : nullptr;
         if (pcert && pcert->pCert) {
             CertGetNameStringW(pcert->pCert, CERT_NAME_ATTR_TYPE, 0, const_cast<LPSTR>(szOID_COMMON_NAME),
-                               signer, static_cast<DWORD>(cap));
+                               found, static_cast<DWORD>(_countof(found)));
         }
     }
+    if (signer && cap) StrCopy(signer, cap, found);
     wd.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
 
     if (trust != ERROR_SUCCESS) return static_cast<DWORD>(trust);
-    return StrEq(signer, expected) ? NO_ERROR : static_cast<DWORD>(TRUST_E_SUBJECT_NOT_TRUSTED);
+    return StrEq(found, expected) ? NO_ERROR : static_cast<DWORD>(TRUST_E_SUBJECT_NOT_TRUSTED);
+}
+
+bool VerifyPeArch(const wchar_t* path, const wchar_t* expectedArch) {
+    const WORD want = StrIEq(expectedArch, L"arm64") ? IMAGE_FILE_MACHINE_ARM64
+                    : StrIEq(expectedArch, L"x64")   ? IMAGE_FILE_MACHINE_AMD64 : 0;
+    if (!want) return false;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    IMAGE_DOS_HEADER dos;
+    DWORD got = 0;
+    bool ok = false;
+    if (ReadFile(f, &dos, sizeof dos, &got, nullptr) && got == sizeof dos &&
+        dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0) {
+        LARGE_INTEGER pos;
+        pos.QuadPart = dos.e_lfanew;
+        DWORD sig = 0;
+        IMAGE_FILE_HEADER hdr;
+        if (SetFilePointerEx(f, pos, nullptr, FILE_BEGIN) &&
+            ReadFile(f, &sig, sizeof sig, &got, nullptr) && got == sizeof sig && sig == IMAGE_NT_SIGNATURE &&
+            ReadFile(f, &hdr, sizeof hdr, &got, nullptr) && got == sizeof hdr) {
+            ok = hdr.Machine == want;
+        }
+    }
+    CloseHandle(f);
+    return ok;
 }
 
 bool VerifyPeIdentity(const wchar_t* path, const wchar_t* expectedOriginalName) {
@@ -1024,7 +1225,7 @@ bool Sha256File(const wchar_t* path, wchar_t* hex, size_t cap) {
     if (buf) HeapFree(heap, 0, buf);
     CloseHandle(f);
     if (!ok) return false;
-    for (int i = 0; i < 32; ++i) swprintf_s(hex + i * 2, cap - static_cast<size_t>(i) * 2, L"%02x", static_cast<unsigned>(digest[i]));
+    for (int i = 0; i < 32; ++i) FormatBuf(hex + i * 2, cap - static_cast<size_t>(i) * 2, L"%02x", static_cast<unsigned>(digest[i]));
     return true;
 }
 

@@ -1,0 +1,197 @@
+#pragma once
+// gui_internal.h - interne Deklarationen fuer die aufgeteilten GUI-Module von wgas-gui.exe.
+
+#include "common.h"
+#include "update.h"
+#include <commctrl.h>
+#include <commdlg.h>
+#include <shellapi.h>
+#include <dwmapi.h>
+#include <shellscalingapi.h>
+#include <uxtheme.h>
+#include <vssym32.h>
+#include <stdlib.h>
+#include <math.h>
+
+namespace wgas::gui {
+
+// =====================================================================================
+// Konstanten und IDs
+// =====================================================================================
+
+inline constexpr wchar_t kMainClass[]   = L"WgAutoSwitchGui";
+inline constexpr wchar_t kFormClass[]   = L"WgAutoSwitchForm";
+inline constexpr wchar_t kFlyoutClass[] = L"WgAutoSwitchFlyout";
+inline constexpr wchar_t kRunKey[]      = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+inline constexpr wchar_t kRunValue[]    = L"WgAutoSwitchGui";
+inline constexpr wchar_t kUserKey[]     = L"Software\\WgAutoSwitch";
+inline constexpr wchar_t kTitle[]       = L"WG-AutoSwitch";
+
+enum : UINT {
+    WM_APP_TRAY = WM_APP + 1,
+    WM_APP_SHOW,
+    WM_APP_ELEVDONE,
+    WM_APP_UPDCHECK,
+    WM_APP_UPDREADY,
+    WM_APP_CMDDONE,
+};
+enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_RECONNECT = 2, TIMER_UPDATE = 3 };
+inline constexpr UINT kNinBalloonUserClick = WM_USER + 5;   // NIN_BALLOONUSERCLICK
+inline constexpr int  kFlyMaxTun           = 6;
+
+enum : int {
+    IDC_STATUS = 100, IDC_INSTALL, IDC_TUNLIST, IDC_CONNECT, IDC_AUTO,
+    IDC_IMPORT, IDC_CLIP, IDC_EDIT, IDC_REMOVE,
+    IDC_TRUST, IDC_RULES, IDC_RNEW, IDC_RDEL, IDC_RUP, IDC_RDOWN,
+    IDC_DEFLBL, IDC_DEFAULT, IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_APPLY,
+    IDC_F_NAME = 300, IDC_F_TYPE, IDC_F_SSID, IDC_F_BSSID, IDC_F_MAC, IDC_F_DNS, IDC_F_TUNNEL, IDC_F_TEXT, IDC_F_HINT,
+    IDC_L_NAME = 360, IDC_L_TYPE, IDC_L_SSID, IDC_L_BSSID, IDC_L_MAC, IDC_L_DNS, IDC_L_TUNNEL,
+    IDF_GEAR = 400, IDF_MAIN, IDF_TRUST, IDF_P15, IDF_P60, IDF_P480, IDF_MANAGE,
+    IDF_TUN0 = 420,   // IDF_TUN0 .. IDF_TUN0 + kFlyMaxTun - 1
+    IDC_NAV_TUN = 500, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG, IDC_DISCARD, IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN,
+    IDC_TILE, IDC_HEAD,
+};
+
+enum : UINT {
+    ID_TRAY_OPEN = 1000, ID_TRAY_DISCONNECT, ID_TRAY_AUTO, ID_TRAY_PAUSE15, ID_TRAY_PAUSE60, ID_TRAY_PAUSE480,
+    ID_TRAY_RESUME, ID_TRAY_AUTOSTART, ID_TRAY_EXIT, ID_TRAY_LANG_AUTO, ID_TRAY_LANG_DE, ID_TRAY_LANG_EN,
+    ID_TRAY_UPDATE_CHECK, ID_TRAY_UPDATE_AUTO, ID_TRAY_UPDATE_INSTALL, ID_TRAY_ABOUT,
+    ID_TRAY_WG_DOWNLOAD, ID_TRAY_THEME_AUTO, ID_TRAY_THEME_LIGHT, ID_TRAY_THEME_DARK,
+    ID_TRAY_TUNNEL0 = 1100,
+};
+
+// =====================================================================================
+// Palette
+// =====================================================================================
+
+namespace fc {
+extern COLORREF Bg, Surface, Border, Divider, Text, Text2, Blue, BlueSoft, Gray, GrayDot, Orange, Pressed;
+extern COLORREF WarnBg, WarnBorder, WarnText, Danger;
+}
+
+// =====================================================================================
+// Gemeinsamer Zustand
+// =====================================================================================
+
+struct FlyState {
+    COLORREF card;
+    wchar_t  head[96];
+    wchar_t  reason[200];
+    wchar_t  stats[64];          // leer = keine Zeile
+    wchar_t  action[64];
+    int      actionCmd;          // 0 keine, 1 disconnect, 2 connect, 3 resume, 4 auto, 5 Fenster
+    bool     actionOutline;      // Schutz abschalten: nur als Umriss, sichere Aktionen gefuellt
+    wchar_t  connectName[kNameLen];
+    wchar_t  netTitle[160];      // Netzname
+    wchar_t  netSub[160];        // "WLAN, Internet verfuegbar"
+    wchar_t  netRule[kRuleLen];  // passende Regel; leer = unbekanntes Netz
+    int      nTun;
+    int      tunIdx[kFlyMaxTun]; // Index in g_m.tun
+    int      tunState[kFlyMaxTun];
+    bool     showPause;
+};
+
+extern StatusModel     g_m;
+extern Config          g_edit;
+extern bool            g_dirty;
+extern HINSTANCE       g_inst;
+extern HWND            g_main;
+extern HWND            g_flyout;
+extern int             g_dpi;
+extern HFONT           g_font, g_mono;
+extern HFONT           g_fontBold, g_fontHead, g_fontSmall, g_fontTitle;
+extern HBRUSH          g_brBg, g_brSurface, g_brWarn, g_brInfo;
+extern HICON           g_icons[4];
+extern NOTIFYICONDATAW g_nid;
+extern int             g_page;
+extern bool            g_darkUi;
+extern bool            g_inMenu;
+
+// =====================================================================================
+// gui_theme.cpp - Design, Schriften, Zeichenhilfen, Symbole, Hover
+// =====================================================================================
+
+int      S(int v);
+COLORREF Blend(COLORREF a, COLORREF b, int pct);
+bool     TaskbarLight();
+bool     AppsDark();
+bool     WantDark();
+void     ApplyPalette(bool dark);
+COLORREF CardFg(COLORREF card);
+void     CreateFonts();
+void     CreateMainFonts();
+void     CreateIcons();
+BOOL CALLBACK SetFontProc(HWND h, LPARAM font);
+BOOL CALLBACK ThemeChildProc(HWND h, LPARAM);
+void     ApplyTheme();
+LRESULT  DrawCheckbox(const NMCUSTOMDRAW* cd);
+
+void FillRound(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border);
+void FillDot(HDC dc, int cx, int cy, int radius, COLORREF c);
+void FillRectColor(HDC dc, const RECT& r, COLORREF c);
+void DrawTextIn(HDC dc, HFONT f, COLORREF c, RECT r, const wchar_t* s, UINT flags);
+int  TextHeight(HFONT f, int width, const wchar_t* s);
+void FocusRing(HDC dc, RECT r, int inset, int thick, int radius);
+void DrawShield(HDC dc, int x, int y, int size, COLORREF c);
+void DrawNavIcon(HDC dc, int page, int cx, int cy, COLORREF c, COLORREF bg);
+
+LRESULT CALLBACK HoverSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR);
+LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR);
+bool IsHot(HWND h);
+bool IsHotItem(HWND list, int i);
+
+// =====================================================================================
+// gui_editor.cpp - Modale Formulare und Admin-Tunnel-Editor
+// =====================================================================================
+
+LRESULT CALLBACK FormProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg);
+
+// =====================================================================================
+// gui_eventlog.cpp - Ereignisprotokoll des Dienstes
+// =====================================================================================
+
+void ShowLogDetail();
+void FillLog(bool force);
+void FreeEventLog();
+
+// =====================================================================================
+// gui_flyout.cpp - Tray-Flyout
+// =====================================================================================
+
+const TunInfo* RunningTunnel();
+void BuildFlyState(FlyState& s);
+bool FlyoutVisible();
+void FlyoutUpdate();
+void HideFlyout();
+void ShowFlyout();
+void ToggleFlyout();
+bool CreateFlyout();
+LRESULT CALLBACK FlyoutProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+// =====================================================================================
+// gui.cpp - Hauptfenster, Tray, IPC, Updates (von den anderen Modulen aufgerufen)
+// =====================================================================================
+
+HWND  Ctl(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, int id, DWORD ex = 0);
+HWND  Item(int id);
+void  Msg(HWND owner, const wchar_t* text, UINT icon = MB_ICONINFORMATION);
+bool  GetText(HWND h, wchar_t* out, int cap);
+void  WgasExe(wchar_t* out, size_t cap);
+DWORD GetUserDword(const wchar_t* name, DWORD def);
+void  SetUserDword(const wchar_t* name, DWORD v);
+void  SetTextIfChanged(HWND h, const wchar_t* text);
+int   SelectedIndex(int id);
+void  SetCell(HWND lv, int row, int col, const wchar_t* text);
+void  EnsureRows(HWND lv, int n);
+const wchar_t* StateText(int s);
+bool  OnCard(int id);
+void  OnListScrolled(HWND list);
+void  Refresh();
+void  SendCommand(const wchar_t* req);
+void  ShowMain();
+void  TrayMenu(HWND owner, const POINT* at);
+void  OnTrayCommand(UINT id);
+void  ShowRuleByName(const wchar_t* name);
+
+} // namespace wgas::gui

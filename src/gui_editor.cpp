@@ -1,0 +1,349 @@
+// gui_editor.cpp - Modale Formulare und Admin-Tunnel-Editor (private Schluessel bleiben im Admin-Prozess).
+#include "gui_internal.h"
+
+namespace wgas::gui {
+
+namespace {
+
+struct Form {
+    HWND hwnd;
+    bool done;
+    bool ok;
+    bool (*onOk)(Form&);
+    void* data;
+};
+
+struct TunnelForm {
+    bool    isNew;
+    bool    fromClipboard;
+    DWORD   clipSeq;
+    wchar_t sourceFile[MAX_PATH];
+};
+
+HWND CreateForm(Form& f, HWND owner, const wchar_t* title, int w, int h) {
+    RECT rc = { 0, 0, S(w), S(h) };
+    AdjustWindowRectExForDpi(&rc, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME, static_cast<UINT>(g_dpi));
+    int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
+    if (owner && IsWindowVisible(owner)) {
+        RECT o;
+        GetWindowRect(owner, &o);
+        x = o.left + ((o.right - o.left) - (rc.right - rc.left)) / 2;
+        y = o.top + ((o.bottom - o.top) - (rc.bottom - rc.top)) / 2;
+    }
+    f.hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, kFormClass, title, WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x, y,
+                             rc.right - rc.left, rc.bottom - rc.top, owner, nullptr, g_inst, &f);
+    if (f.hwnd) {
+        const BOOL dark = g_darkUi ? TRUE : FALSE;
+        DwmSetWindowAttribute(f.hwnd, 20, &dark, sizeof dark);   // DWMWA_USE_IMMERSIVE_DARK_MODE
+        const COLORREF caption = fc::Bg, captionText = fc::Text;
+        DwmSetWindowAttribute(f.hwnd, 35, &caption, sizeof caption);
+        DwmSetWindowAttribute(f.hwnd, 36, &captionText, sizeof captionText);
+    }
+    return f.hwnd;
+}
+
+bool RunForm(Form& f, HWND owner, int firstFocus) {
+    EnumChildWindows(f.hwnd, ThemeChildProc, 0);
+    if (owner) EnableWindow(owner, FALSE);
+    ShowWindow(f.hwnd, SW_SHOW);
+    SetFocus(GetDlgItem(f.hwnd, firstFocus));
+    MSG msg;
+    while (!f.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(f.hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (owner) { EnableWindow(owner, TRUE); SetForegroundWindow(owner); }
+    // Privaten Schluessel vor dem Zerstoeren aus dem Textfeld leeren
+    if (HWND ed = GetDlgItem(f.hwnd, IDC_F_TEXT)) SetWindowTextW(ed, L"");
+    DestroyWindow(f.hwnd);
+    return f.ok;
+}
+
+bool TunnelFormOk(Form& f) {
+    TunnelForm& tf = *static_cast<TunnelForm*>(f.data);
+    HWND h = f.hwnd;
+    wchar_t name[64];
+    if (!GetText(GetDlgItem(h, IDC_F_NAME), name, _countof(name)) || !IsValidTunnelName(name)) {
+        Msg(h, T(L"Tunnelname: 1–32 Zeichen aus A–Z, a–z, 0–9, _ = + . -"), MB_ICONWARNING);
+        return false;
+    }
+    HWND edit = GetDlgItem(h, IDC_F_TEXT);
+    const int len = GetWindowTextLengthW(edit);
+    if (len <= 0 || len > 60000) { Msg(h, T(L"Die Konfiguration ist leer oder zu gross."), MB_ICONWARNING); return false; }
+
+    if (tf.isNew) {
+        SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        const bool exists = scm && QueryTunnel(scm, name) != TState::Missing;
+        if (scm) CloseServiceHandle(scm);
+        if (exists && MessageBoxW(h, T(L"Ein Tunnel mit diesem Namen existiert bereits. Ersetzen?"), kTitle,
+                                  MB_YESNO | MB_ICONQUESTION) != IDYES)
+            return false;
+    }
+
+    HANDLE heap = GetProcessHeap();
+    wchar_t* text = static_cast<wchar_t*>(HeapAlloc(heap, 0, (static_cast<size_t>(len) + 1) * sizeof(wchar_t)));
+    char* utf8 = static_cast<char*>(HeapAlloc(heap, 0, static_cast<size_t>(len) * 3 + 1));
+    bool ok = false;
+    if (text && utf8) {
+        GetWindowTextW(edit, text, len + 1);
+        const int bytes = WideCharToMultiByte(CP_UTF8, 0, text, len, utf8, len * 3, nullptr, nullptr);
+        // Arbeitskopie im geschuetzten Tunnelordner (nur SYSTEM/Admins, keine Reparse-Points), dann importieren.
+        wchar_t dir[MAX_PATH], path[MAX_PATH];
+        const bool pathsOk = FormatExact(dir, _countof(dir), L"%ls\\edit", g_paths.tunDir) &&
+                             FormatExact(path, _countof(path), L"%ls\\%ls.conf", dir, name);
+        bool wrote = false;
+        if (pathsOk) {
+            constexpr wchar_t kAdminSddl[] = L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+            wchar_t sid[128] = L"", dataSddl[256];
+            const bool haveSid = GetServiceSidString(sid, _countof(sid));
+            const bool sddlOk = haveSid
+                ? FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid)
+                : FormatExact(dataSddl, _countof(dataSddl), L"%ls", kAdminSddl);
+            if (sddlOk && CreateSecureDir(g_paths.dataDir, dataSddl) &&
+                CreateSecureDir(g_paths.tunDir, kAdminSddl) &&
+                CreateSecureDir(dir, kAdminSddl) && !IsReparsePoint(path)) {
+                HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                DWORD w = 0;
+                wrote = file != INVALID_HANDLE_VALUE && bytes > 0 &&
+                        WriteFile(file, utf8, static_cast<DWORD>(bytes), &w, nullptr) && w == static_cast<DWORD>(bytes);
+                if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+            }
+        }
+        SecureZeroMemory(text, (static_cast<size_t>(len) + 1) * sizeof(wchar_t));
+        SecureZeroMemory(utf8, static_cast<size_t>(len) * 3 + 1);
+        if (wrote) {
+            wchar_t exe[MAX_PATH], cmd[MAX_PATH * 2 + 64];
+            WgasExe(exe, MAX_PATH);
+            SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+            if (FormatExact(cmd, _countof(cmd), L"\"%ls\" --gui import \"%ls\"", exe, path)) {
+                const DWORD code = RunProcessWait(exe, cmd, 120000, false);
+                ok = code == 0;   // Fehlermeldungen zeigt wgas.exe selbst an
+            } else {
+                Msg(h, T(L"wgas.exe konnte nicht gestartet werden."), MB_ICONERROR);
+            }
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        } else {
+            Msg(h, T(L"Die Arbeitskopie konnte nicht geschrieben werden."), MB_ICONERROR);
+        }
+        if (pathsOk) WipeFile(path);
+    }
+    if (text) HeapFree(heap, 0, text);
+    if (utf8) HeapFree(heap, 0, utf8);
+    if (!ok) return false;
+
+    // Privaten Schluessel nur dann aus der Zwischenablage loeschen, wenn er dort noch unveraendert steht.
+    if (tf.fromClipboard && GetClipboardSequenceNumber() == tf.clipSeq && OpenClipboard(h)) {
+        EmptyClipboard();
+        CloseClipboard();
+    }
+    if (tf.sourceFile[0] &&
+        MessageBoxW(h, T(L"Tunnel importiert.\n\nDie Quelldatei enthält den privaten Schlüssel. Jetzt löschen?"), kTitle,
+                    MB_YESNO | MB_ICONQUESTION) == IDYES)
+        WipeFile(tf.sourceFile);
+    return true;
+}
+
+// Liest eine Datei (UTF-8 oder ANSI) als Text. Rueckgabe: HeapAlloc-Puffer oder nullptr.
+wchar_t* ReadTextFile(const wchar_t* path) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return nullptr;
+    LARGE_INTEGER size;
+    wchar_t* out = nullptr;
+    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart <= 64 * 1024) {
+        HANDLE heap = GetProcessHeap();
+        const DWORD n = static_cast<DWORD>(size.QuadPart);
+        char* raw = static_cast<char*>(HeapAlloc(heap, 0, n));
+        DWORD got = 0;
+        if (raw && ReadFile(f, raw, n, &got, nullptr) && got == n) {
+            int skip = (n >= 3 && static_cast<unsigned char>(raw[0]) == 0xEF && static_cast<unsigned char>(raw[1]) == 0xBB &&
+                        static_cast<unsigned char>(raw[2]) == 0xBF) ? 3 : 0;
+            UINT cp = CP_UTF8;
+            int wlen = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, raw + skip, static_cast<int>(n) - skip, nullptr, 0);
+            if (wlen <= 0) { cp = CP_ACP; wlen = MultiByteToWideChar(cp, 0, raw + skip, static_cast<int>(n) - skip, nullptr, 0); }
+            if (wlen > 0) {
+                out = static_cast<wchar_t*>(HeapAlloc(heap, 0, (static_cast<size_t>(wlen) + 1) * sizeof(wchar_t)));
+                if (out) {
+                    MultiByteToWideChar(cp, 0, raw + skip, static_cast<int>(n) - skip, out, wlen);
+                    out[wlen] = 0;
+                }
+            }
+            SecureZeroMemory(raw, n);
+        }
+        if (raw) HeapFree(heap, 0, raw);
+    }
+    CloseHandle(f);
+    return out;
+}
+
+// Einzelne \n in \r\n wandeln (Edit-Steuerelement braucht CRLF).
+wchar_t* ToCrLf(const wchar_t* in) {
+    size_t n = 0, lf = 0;
+    for (; in[n]; ++n) if (in[n] == L'\n' && (n == 0 || in[n - 1] != L'\r')) ++lf;
+    HANDLE heap = GetProcessHeap();
+    wchar_t* out = static_cast<wchar_t*>(HeapAlloc(heap, 0, (n + lf + 1) * sizeof(wchar_t)));
+    if (!out) return nullptr;
+    size_t o = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (in[i] == L'\n' && (i == 0 || in[i - 1] != L'\r')) out[o++] = L'\r';
+        out[o++] = in[i];
+    }
+    out[o] = 0;
+    return out;
+}
+
+void SuggestName(const wchar_t* path, wchar_t* out) {
+    const wchar_t* base = path;
+    for (const wchar_t* p = path; *p; ++p) if (*p == L'\\' || *p == L'/') base = p + 1;
+    int o = 0;
+    for (const wchar_t* p = base; *p && o < kNameLen - 1; ++p) {
+        if (*p == L'.' && StrIEq(p, L".conf")) break;
+        const wchar_t c = *p;
+        const bool ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
+                        c == L'_' || c == L'=' || c == L'+' || c == L'.' || c == L'-';
+        out[o++] = ok ? c : L'-';
+    }
+    out[o] = 0;
+}
+
+} // namespace
+
+LRESULT CALLBACK FormProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    Form* f = reinterpret_cast<Form*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+    case WM_NCCREATE:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
+        break;
+    case WM_ERASEBKGND:
+        if (g_brBg) {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            FillRect(reinterpret_cast<HDC>(wp), &rc, g_brBg);
+            return 1;
+        }
+        break;
+    case WM_CTLCOLORSTATIC:
+        if (g_brBg) {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, id == IDC_F_HINT ? fc::Text2 : fc::Text);
+            SetBkColor(dc, fc::Bg);
+            return reinterpret_cast<LRESULT>(g_brBg);
+        }
+        break;
+    case WM_CTLCOLOREDIT:
+        if (g_brSurface) {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            SetTextColor(dc, fc::Text);
+            SetBkColor(dc, fc::Surface);
+            return reinterpret_cast<LRESULT>(g_brSurface);
+        }
+        break;
+    case WM_COMMAND:
+        if (!f) break;
+        if (LOWORD(wp) == IDOK) {
+            if (f->onOk(*f)) { f->ok = true; f->done = true; }
+            return 0;
+        }
+        if (LOWORD(wp) == IDCANCEL) { f->done = true; return 0; }
+        break;
+    case WM_CLOSE:
+        if (f) f->done = true;
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
+    if (!IsElevatedAdmin()) { Msg(nullptr, T(L"Der Tunnel-Editor braucht Adminrechte."), MB_ICONERROR); return 1; }
+    ApplyPalette(WantDark());
+    if (!g_brBg) g_brBg = CreateSolidBrush(fc::Bg);
+    if (!g_brSurface) g_brSurface = CreateSolidBrush(fc::Surface);
+
+    TunnelForm tf;
+    ZeroBytes(&tf, sizeof tf);
+    wchar_t name[kNameLen] = L"";
+    wchar_t* text = nullptr;
+    HANDLE heap = GetProcessHeap();
+
+    if (StrEq(mode, L"--edit")) {
+        if (!arg || !IsValidTunnelName(arg)) return 2;
+        StrCopy(name, kNameLen, arg);
+        wchar_t path[MAX_PATH];
+        if (!FormatExact(path, _countof(path), L"%ls\\%ls.conf", g_paths.tunDir, arg)) return 1;
+        text = ReadTextFile(path);
+        if (!text) { Msg(nullptr, T(L"Die Konfiguration dieses Tunnels liegt nicht im WG-AutoSwitch-Ordner (nicht über WG-AutoSwitch importiert)."), MB_ICONERROR); return 1; }
+    } else if (StrEq(mode, L"--clip")) {
+        tf.isNew = tf.fromClipboard = true;
+        tf.clipSeq = GetClipboardSequenceNumber();
+        if (OpenClipboard(nullptr)) {
+            HANDLE data = GetClipboardData(CF_UNICODETEXT);
+            const wchar_t* src = data ? static_cast<const wchar_t*>(GlobalLock(data)) : nullptr;
+            if (src) {
+                const size_t n = wcslen(src);
+                if (n < 60000) {
+                    text = static_cast<wchar_t*>(HeapAlloc(heap, 0, (n + 1) * sizeof(wchar_t)));
+                    if (text) StrCopy(text, n + 1, src);
+                }
+                GlobalUnlock(data);
+            }
+            CloseClipboard();
+        }
+        if (!text || !ContainsI(text, L"[Interface]")) {
+            Msg(nullptr, T(L"Die Zwischenablage enthält keine WireGuard-Konfiguration ([Interface] fehlt).\n\nIn OPNsense: VPN › WireGuard › Peer generator, Konfiguration kopieren."), MB_ICONWARNING);
+            if (text) { SecureZeroMemory(text, wcslen(text) * sizeof(wchar_t)); HeapFree(heap, 0, text); }
+            return 1;
+        }
+        StrCopy(name, kNameLen, L"wg-");
+    } else {   // --new [datei]
+        tf.isNew = true;
+        if (arg && arg[0]) {
+            text = ReadTextFile(arg);
+            if (!text) { Msg(nullptr, T(L"Die Datei konnte nicht gelesen werden (leer, zu gross oder kein Zugriff)."), MB_ICONERROR); return 1; }
+            StrCopy(tf.sourceFile, MAX_PATH, arg);
+            SuggestName(arg, name);
+        }
+    }
+    wchar_t* crlf = text ? ToCrLf(text) : nullptr;
+    if (text) { SecureZeroMemory(text, wcslen(text) * sizeof(wchar_t)); HeapFree(heap, 0, text); }
+
+    Form f;
+    ZeroBytes(&f, sizeof f);
+    f.onOk = TunnelFormOk;
+    f.data = &tf;
+    CreateFonts();
+    wchar_t title[96];
+    FormatBuf(title, _countof(title), tf.isNew ? T(L"Tunnel importieren – %ls") : T(L"Tunnel bearbeiten – %ls"), kTitle);
+    if (!CreateForm(f, nullptr, title, 620, 560)) {
+        if (crlf) { SecureZeroMemory(crlf, wcslen(crlf) * sizeof(wchar_t)); HeapFree(heap, 0, crlf); }
+        return 1;
+    }
+    HWND h = f.hwnd;
+    HWND lbl = Ctl(h, L"STATIC", T(L"Tunnelname:"), SS_LEFT, -1);
+    MoveWindow(lbl, S(12), S(15), S(100), S(20), FALSE);
+    HWND nameEdit = Ctl(h, WC_EDITW, name, ES_AUTOHSCROLL | WS_TABSTOP | (tf.isNew ? 0 : ES_READONLY), IDC_F_NAME, WS_EX_CLIENTEDGE);
+    MoveWindow(nameEdit, S(116), S(12), S(250), S(24), FALSE);
+    HWND edit = Ctl(h, WC_EDITW, crlf ? crlf : L"[Interface]\r\nPrivateKey = \r\nAddress = \r\nDNS = \r\n\r\n[Peer]\r\nPublicKey = \r\nAllowedIPs = 0.0.0.0/0, ::/0\r\nEndpoint = \r\n",
+                    ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
+                    IDC_F_TEXT, WS_EX_CLIENTEDGE);
+    SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_mono), TRUE);
+    MoveWindow(edit, S(12), S(46), S(596), S(420), FALSE);
+    if (crlf) { SecureZeroMemory(crlf, wcslen(crlf) * sizeof(wchar_t)); HeapFree(heap, 0, crlf); }
+    HWND hint = Ctl(h, L"STATIC",
+                    T(L"Der Schlüssel wird nur im geschützten Ordner gespeichert (SYSTEM/Administratoren). Für einen Kill-Switch AllowedIPs = 0.0.0.0/0, ::/0 verwenden."),
+                    SS_LEFT, IDC_F_HINT);
+    MoveWindow(hint, S(12), S(474), S(596), S(36), FALSE);
+    HWND ok = Ctl(h, WC_BUTTONW, T(L"Speichern"), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
+    HWND cancel = Ctl(h, WC_BUTTONW, T(L"Abbrechen"), BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
+    MoveWindow(ok, S(418), S(520), S(92), S(28), FALSE);
+    MoveWindow(cancel, S(516), S(520), S(92), S(28), FALSE);
+    const bool saved = RunForm(f, nullptr, tf.isNew ? IDC_F_NAME : IDC_F_TEXT);
+    return saved ? 0 : 1;
+}
+
+} // namespace wgas::gui

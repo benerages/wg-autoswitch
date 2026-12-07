@@ -40,4 +40,8 @@ bool IsProjectUrl(const wchar_t* url);
 // Loescht den von DownloadUpdate angelegten temporaeren Ordner (pkg + uebergeordneter Ordner).
 void CleanupUpdateDir(const wchar_t* pkgDir);
 
+// Interne Parser (auch fuer Unit-Tests zugaenglich).
+void ParseReleaseJson(const char* js, size_t len, const wchar_t* arch, UpdateInfo& u);
+bool ParseSha256Sums(const char* text, const wchar_t* fileName, wchar_t* hexOut, size_t hexCap);
+
 } // namespace wgas
