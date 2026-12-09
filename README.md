@@ -1,5 +1,7 @@
 # WG-AutoSwitch
 
+[![Downloads](https://img.shields.io/github/downloads/benerages/wg-autoswitch/total?label=downloads)](https://github.com/benerages/wg-autoswitch/releases) [![Latest release](https://img.shields.io/github/v/release/benerages/wg-autoswitch?label=release)](https://github.com/benerages/wg-autoswitch/releases/latest)
+
 A small native companion for **WireGuard for Windows** that turns your tunnel on and off automatically depending on the network you are connected to. Built for Windows 11 on ARM64 (Snapdragon, Surface), and runs just as well on x64. Inspired by [WG Tunnel](https://github.com/wgtunnel/desktop).
 
 Typical use: at home (trusted network) no tunnel; anywhere else (hotel, train, phone hotspot, office) the tunnel comes up by itself.
@@ -91,7 +93,8 @@ Updating WireGuard needs no action.
 - Rules are edited directly in the window (list + form, no dialog); every input is checked immediately. *From current network* (or *Save as trusted* in the flyout) creates a rule with one click; empty fields mean “any”. Changes take effect with *Apply*; *Discard* reverts them.
 - Page *Tunnels*: one row per tunnel with what it is used for and its traffic; click a row for *Connect*/*Disconnect*, *Edit* and *Remove*. A notice bar appears only when something needs attention (service missing, automation paused or switched by hand).
 - Ordered rule list (first match wins) and a default tunnel for unknown networks
-- Options: keep tunnel on without network, wait for captive portal login (off by default; holds the tunnel off for at most 5 minutes), wait time after a network change (debounce, default 2.5 s, so roaming or docking does not toggle the tunnel)
+- **Sign in to portal** (hotel and train Wi-Fi): from the tray flyout, the tray menu or `wgas portal`. For at most 5 minutes the tunnel is off and a Windows Filtering Platform rule set lets only Microsoft Edge onto the network; Edge opens the login page. The mode ends by itself as soon as the internet is reachable, after 5 minutes or when the network changes, or with *End portal sign-in* / `wgas portal stop`; then the tunnel comes back on and the filters are removed (they are also removed automatically if the service stops). See [Captive portals](#captive-portals).
+- Options: keep tunnel on without network, wait for captive portal login (off by default; holds the tunnel off for all programs for at most 5 minutes), wait time after a network change (debounce, default 2.5 s, so roaming or docking does not toggle the tunnel)
 - Manual switching holds until the next real network change. Roaming between access points of the same Wi-Fi does not count as a change.
 - Pause for 15 minutes, 1 hour or 8 hours
 
@@ -101,7 +104,7 @@ Updating WireGuard needs no action.
 - The version is shown in the window title, under **About WG-AutoSwitch …** in the tray menu, and with `wgas version`.
 
 **Tray**
-- Shield icon (own drawing; colours inspired by WG Tunnel): blue with check mark = tunnel up, grey = no tunnel (trusted network), orange = paused/manual/captive portal, red with cross = service not reachable (lighter shades on a dark taskbar)
+- Shield icon (own drawing; colours inspired by WG Tunnel): blue with check mark = tunnel up, grey = no tunnel (trusted network), orange = paused/manual/captive portal/portal sign-in, red with cross = service not reachable (lighter shades on a dark taskbar)
 - Left click opens a small flyout above the taskbar: status card that says in one sentence why the tunnel is on or off, with exactly one main action (*Switch tunnel off* is only an outline, so the most prominent button never drops protection), current network with *View rule* or *Save as trusted*, tunnels (click to connect or disconnect), pause for 15 min / 1 h / 8 h and *Manage rules and tunnels* for the full window. It closes when it loses focus or on Esc and is fully keyboard accessible.
 - Right-click menu: pick a tunnel, disconnect, resume or pause automation, language, appearance (automatic/light/dark), updates, about, open, start at sign-in, exit
 - Starts at sign-in by default (can be turned off in the tray menu)
@@ -118,10 +121,27 @@ Intentionally not included: AmneziaWG and proxy mode, which would need a separat
 | No network | no tunnel (saves battery), unless *keep tunnel on without network* is set |
 | Ethernet and Wi-Fi at the same time | no tunnel only if **all** networks say *no tunnel*; on conflicting rules, default tunnel |
 | State unclear, configuration invalid or file permissions unsafe | fail-safe: default tunnel on |
-| Captive portal (hotel, train) | tunnel stays on and the tray app shows a notice; to log in, switch the tunnel off briefly. Optional *Wait for captive portal*: tunnel off until Windows reports internet access, for at most 5 minutes |
+| Captive portal (hotel, train) | tunnel stays on and the tray app suggests *Sign in to portal* (only Edge gets network access, at most 5 minutes). Optional *Wait for captive portal*: tunnel off for all programs until Windows reports internet access, for at most 5 minutes |
 | Tunnel fails to start | one event log entry, retries after 30 s, 2 min and 10 min |
 
 A **trusted network** (no tunnel) needs the gateway MAC **plus** a DNS suffix, SSID or BSSID. A Wi-Fi name alone can be spoofed by anyone.
+
+## Captive portals
+
+Hotel and train Wi-Fi often show a login page first. Windows reports this as *limited connectivity (captive portal)*; the tunnel stays on and the tray app suggests **Sign in to portal**.
+
+While portal sign-in is active (at most 5 minutes):
+
+- The WireGuard tunnel is off. A dynamic Windows Filtering Platform rule set blocks all network traffic except:
+  - Microsoft Edge (the installed `msedge.exe`, found by the service in `Program Files`),
+  - DHCP, DNS to the DNS servers of the current network, IPv6 neighbour and router discovery, loopback,
+  - the WireGuard service (so the tunnel can come back at once),
+  - the WG-AutoSwitch service's connectivity check (`http://www.msftconnecttest.com/connecttest.txt`, every 5 seconds).
+- It ends as soon as the check succeeds, after 5 minutes, when you move to another network, or with *End portal sign-in* / `wgas portal stop`. The tunnel is started first, then the filters are removed. The filters belong to the service's session, so they also disappear if the service stops or crashes.
+- Honest limits: every Edge window, including your normal profile and its extensions, can reach the network during those minutes. DNS lookups of other programs reach the hotspot's DNS server (their connections stay blocked).
+- Fallback without Edge: switch the tunnel off (*Switch tunnel off* / *Disconnect*), log in with any browser, then choose *Back to automatic*. Until then all programs use the open network without the tunnel.
+
+The option *Wait for captive portal* (off by default) is the older, coarser alternative: it keeps the tunnel off for **all** programs while Windows reports a captive portal, for at most 5 minutes per network.
 
 ## Command line
 
@@ -133,6 +153,7 @@ A **trusted network** (no tunnel) needs the gateway MAC **plus** a DNS suffix, S
 | `wgas check` / `reload` | validate or apply `config.ini` (admin) |
 | `wgas connect <tunnel>` / `disconnect` / `auto` | switch manually, or hand control back to the automation |
 | `wgas pause <min>` / `resume` | pause or resume the automation |
+| `wgas portal` / `portal stop` | start portal sign-in (only Edge gets network access for at most 5 minutes; Edge is opened) or end it early |
 | `wgas version` | show the version |
 
 Configuration file: `%ProgramData%\WgAutoSwitch\config.ini` (normally edited through the GUI; see `config.example.ini`).
@@ -147,7 +168,7 @@ See [CODE_SIGNING.md](CODE_SIGNING.md). Windows release binaries will be signed 
 - The service runs as the virtual account `NT SERVICE\WgAutoSwitch` with only `SeChangeNotifyPrivilege` and `SeCreateGlobalPrivilege` (for the state signal to the GUI). On the WireGuard tunnel services it may only start, stop and query status, granted by service ACL.
 - Named pipe `\\.\pipe\WgAutoSwitch`: local only, network logons denied; accessible to SYSTEM, Administrators and interactively signed-in users. It accepts only status, connect, disconnect and pause. Configuration and keys can only be changed by Administrators.
 - The GUI checks that the pipe server really is the service (process ID) and connects at identification level only.
-- No listening ports, no telemetry. The only network access is the update check described in [PRIVACY.md](PRIVACY.md); updates are installed only after confirmation and only if correctly signed.
+- No listening ports, no telemetry. The only network access is the update check described in [PRIVACY.md](PRIVACY.md) and, during portal sign-in only, the connectivity check to `www.msftconnecttest.com`; updates are installed only after confirmation and only if correctly signed.
 - `config.ini` is owned by Administrators; the service can only read it. If the file permissions are unsafe, the fail-safe applies.
 - Tunnel keys are stored DPAPI-encrypted (machine scope) as `<name>.conf.dpapi`, like WireGuard for Windows does; plaintext exists only briefly while a tunnel is imported or edited. A copy of the tunnel files alone (e.g. a file backup) does not reveal the keys. Administrators of this PC, or anyone with a full copy of the unencrypted system disk, can still decrypt them, so use BitLocker as well.
 - Kill switch: use `AllowedIPs = 0.0.0.0/0, ::/0` in the `.conf`. WireGuard for Windows then blocks untunneled traffic while the tunnel is up.
@@ -202,6 +223,7 @@ src/decide.h     decision logic (no Windows headers; unit tests in tests/)
 src/i18n.*       language selection; src/i18n_table.h holds the German/English texts
 src/common.*     paths, config read/write, network features, tunnel services, pipe client
 src/wgas.cpp     service (event loop, pipe server) and command line
+src/portal_fw.*  firewall rules for portal sign-in (Windows Filtering Platform, service only)
 src/gui.cpp      tray, main window, rule editor, tunnel editor (elevated mode)
 src/update.*     update check and download (WinHTTP, SHA-256, signature pre-check)
 src/version.h    version number and repository (single source for code, resources and CI)

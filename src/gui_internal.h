@@ -36,7 +36,8 @@ enum : UINT {
     WM_APP_CMDDONE,
     WM_APP_STATUS,        // lParam: StatusResult* aus dem Status-Thread (Empfaenger gibt frei), 0 = Speicherfehler
 };
-enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_RECONNECT = 2, TIMER_UPDATE = 3, TIMER_PENDING = 4, TIMER_ORPHAN = 5 };
+enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_RECONNECT = 2, TIMER_UPDATE = 3, TIMER_PENDING = 4, TIMER_ORPHAN = 5,
+                   TIMER_PORTAL = 6 };   // TIMER_PORTAL: Sekundentakt fuer den Countdown der Portal-Anmeldung
 inline constexpr UINT kNinBalloonUserClick = WM_USER + 5;   // NIN_BALLOONUSERCLICK
 inline constexpr int  kFlyMaxTun           = 6;
 
@@ -58,6 +59,7 @@ enum : UINT {
     ID_TRAY_RESUME, ID_TRAY_AUTOSTART, ID_TRAY_EXIT, ID_TRAY_LANG_AUTO, ID_TRAY_LANG_DE, ID_TRAY_LANG_EN,
     ID_TRAY_UPDATE_CHECK, ID_TRAY_UPDATE_AUTO, ID_TRAY_UPDATE_INSTALL, ID_TRAY_ABOUT,
     ID_TRAY_WG_DOWNLOAD, ID_TRAY_THEME_AUTO, ID_TRAY_THEME_LIGHT, ID_TRAY_THEME_DARK,
+    ID_TRAY_PORTAL,   // Portal-Anmeldung starten bzw. beenden
     ID_TRAY_TUNNEL0 = 1100,
 };
 
@@ -80,7 +82,8 @@ struct FlyState {
     wchar_t  reason[200];
     wchar_t  stats[64];          // leer = keine Zeile
     wchar_t  action[64];
-    int      actionCmd;          // 0 keine, 1 disconnect, 2 connect, 3 resume, 4 auto, 5 Fenster
+    int      actionCmd;          // 0 keine, 1 disconnect, 2 connect, 3 resume, 4 auto, 5 Fenster,
+                                 // 6 Portal-Anmeldung starten, 7 Portal-Anmeldung beenden
     bool     actionOutline;      // Schutz abschalten: nur als Umriss, sichere Aktionen gefuellt
     wchar_t  connectName[kNameLen];
     wchar_t  netTitle[160];      // Netzname
@@ -194,6 +197,12 @@ void  FormatTimeUi(ULONGLONG fileTime, wchar_t* out, size_t cap);
 const TunInfo* FindTun(const wchar_t* name);
 bool  CommandBusy();
 bool  StatusKnown();      // mindestens eine Statusabfrage ist abgeschlossen
+// Portal-Anmeldung (nur Edge hat Netzzugang, Tunnel aus): aktiv laut Dienst; Restzeit in Sekunden,
+// lokal heruntergezaehlt seit der letzten Statusabfrage. Start/Stopp laufen ueber den Befehls-Thread.
+bool  PortalLoginActive();
+int   PortalLoginLeft();
+void  StartPortalLogin();
+void  StopPortalLogin();
 // Schnittstelle, fuer die "Als vertraut speichern" eine gueltige Regel ergaebe (-1 = keine; why = Grund).
 int   TrustCandidate(const wchar_t** why);
 void  SetTextIfChanged(HWND h, const wchar_t* text);

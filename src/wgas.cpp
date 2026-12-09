@@ -18,6 +18,7 @@
 // verbinden, trennen und pausieren - Konfiguration und Schluessel aendern nur Administratoren.
 
 #include "common.h"
+#include "portal_fw.h"
 #include <io.h>
 #include <fcntl.h>
 #include <conio.h>
@@ -54,7 +55,7 @@ KnownTunnels g_known;
 
 SERVICE_STATUS_HANDLE g_ssh;
 SERVICE_STATUS        g_ss;
-HANDLE g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmCaptive, g_tmPipe, g_evPipe;
+HANDLE g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmCaptive, g_tmPortal, g_tmPipe, g_evPipe;
 HANDLE g_stateEv[2];       // Ping-Pong-Signale "Global\WgAutoSwitchState[1]" fuer wgas-gui.exe
 ULONGLONG g_stateSeq;      // monotoner Zaehler; ev[seq & 1] ist gesetzt, ev[(seq+1) & 1] frei
 
@@ -176,7 +177,16 @@ struct SvcState {
     Decision     lastDecision;
     wchar_t      lastTarget[kNameLen];
     wchar_t      lastWhy[768];
+    // Portal-Anmeldung: Tunnel aus, WFP-Filter lassen nur Edge & Co. ins Netz (portal_fw.cpp)
+    bool      portalActive;
+    ULONGLONG portalUntil;               // GetTickCount64-Zeitpunkt des Zeitlimits
+    unsigned long long portalFp;         // Netz beim Start; anderes Netz -> Ende (Grund 4)
+    int       portalEndPending;          // Ende beschlossen, Filter noch aktiv (Grund 1..4)
+    unsigned  portalEndSeq;              // PLEND: zaehlt jedes Ende
+    int       portalEndReason;
+    wchar_t   edgePath[MAX_PATH];
 };
+enum PortalReason : int { kPortalEndInternet = 1, kPortalEndTimeout = 2, kPortalEndCancel = 3, kPortalEndNetwork = 4 };
 SvcState g_st;
 
 void SetSvcStatus(DWORD state, DWORD exitCode = NO_ERROR, DWORD waitHint = 0) {
@@ -307,6 +317,21 @@ void Describe(const Config& c, const Snapshot& s, Connectivity conn, wchar_t* ou
     Appendf(out, cap, T(L"Konnektivitaet: %ls."), ConnName(conn));
 }
 
+// Ende der Portal-Anmeldung, Schritte 2-4 (Schritt 1, der Tunnelstart, ist schon gelaufen):
+// Filter entfernen, protokollieren, PLEND hochzaehlen. PulseState folgt durch den Aufrufer.
+void PortalFinish(SvcState& st) {
+    const int reason = st.portalEndPending;
+    st.portalEndPending = 0;
+    PortalFwStop();
+    Log(EVENTLOG_INFORMATION_TYPE, L"%ls",
+        reason == kPortalEndInternet ? T(L"Portal-Anmeldung beendet: Internet erreichbar. Firewall-Regeln entfernt, Automatik aktiv.")
+        : reason == kPortalEndTimeout ? T(L"Portal-Anmeldung nach 5 Minuten beendet (Zeitlimit). Firewall-Regeln entfernt, Automatik aktiv.")
+        : reason == kPortalEndCancel ? T(L"Portal-Anmeldung abgebrochen. Firewall-Regeln entfernt, Automatik aktiv.")
+        : T(L"Portal-Anmeldung beendet: Netzwechsel oder kein Netz. Firewall-Regeln entfernt, Automatik aktiv."));
+    ++st.portalEndSeq;
+    st.portalEndReason = reason;
+}
+
 void Evaluate(SvcState& st, bool fromRetry) {
     if (!fromRetry) {
         st.retryStage = 0;
@@ -329,6 +354,13 @@ void Evaluate(SvcState& st, bool fromRetry) {
         Log(EVENTLOG_WARNING_TYPE, T(L"Captive-Portal-Anmeldung nicht innerhalb von 5 Minuten abgeschlossen: Tunnel wird wieder eingeschaltet. %ls"),
             st.lastWhy);
     st.lastPortal = portal;
+    // Portal-Anmeldung endet, sobald ein anderes oder gar kein Netz verbunden ist (Grund 4).
+    // Tunnel-Adapter zaehlen nicht zum Fingerabdruck: das Abschalten des Tunnels beendet sie nicht.
+    if (st.portalActive && ok && (g_snap.n == 0 || fp != st.portalFp)) {
+        st.portalActive = false;
+        CancelWaitableTimer(g_tmPortal);
+        st.portalEndPending = kPortalEndNetwork;
+    }
     const Decision d = Decide(g_cfg, g_snap.ifs, ok ? g_snap.n : 0, conn, ok && st.cfgValid, st.captive.expired);
     st.lastDecision = d;
 
@@ -338,12 +370,14 @@ void Evaluate(SvcState& st, bool fromRetry) {
         st.manual = false;
         Log(EVENTLOG_INFORMATION_TYPE, T(L"Netzwechsel: manuelle Wahl aufgehoben, Automatik entscheidet wieder."));
     }
-    const bool useManual = st.manual && stateKnown;
-    const wchar_t* target = useManual ? st.manualTunnel
+    const bool useManual = st.manual && stateKnown && !st.portalActive;
+    // Portal-Anmeldung uebersteuert Regeln und manuelle Wahl: Tunnel aus (eigener Zustand, st.manual bleibt).
+    const wchar_t* target = st.portalActive ? L""
+                          : useManual ? st.manualTunnel
                           : (d.tunnel >= 0 ? g_cfg.tunnels[d.tunnel] : L"");
     StrCopy(st.lastTarget, kNameLen, target);
 
-    const bool hold = !useManual && d.captiveHold;
+    const bool hold = !useManual && !st.portalActive && d.captiveHold;
     const ULONGLONG remaining = CaptiveRemaining(st.captive, hold, now, captiveTo);
     if (hold) {
         if (!st.captiveLogged) {
@@ -356,13 +390,16 @@ void Evaluate(SvcState& st, bool fromRetry) {
         st.captiveLogged = false;
         CancelWaitableTimer(g_tmCaptive);
         if (portal && !st.portalLogged && !st.captive.expired && target[0]) {
-            Log(EVENTLOG_INFORMATION_TYPE, T(L"Captive Portal erkannt; der Tunnel bleibt an. Zum Anmelden kurz trennen, danach zurueck zur Automatik. %ls"),
+            Log(EVENTLOG_INFORMATION_TYPE, T(L"Captive Portal erkannt; der Tunnel bleibt an. Zum Anmelden \"Im Portal anmelden\" waehlen (Tray-Menue oder wgas portal). %ls"),
                 st.lastWhy);
         }
     }
     if (portal) st.portalLogged = true;
 
-    const DWORD err = ApplyTunnel(st, target, useManual ? T(L"(manuell)") : st.lastWhy);
+    const DWORD err = ApplyTunnel(st, target, st.portalActive ? T(L"Portal-Anmeldung")
+                                              : useManual ? T(L"(manuell)") : st.lastWhy);
+    // Ende-Reihenfolge: erst Zieltunnel gestartet (wireguard.exe ist freigegeben), dann Filter weg.
+    if (st.portalEndPending) PortalFinish(st);
     PulseState();
     if (err == NO_ERROR) { st.retryStage = 0; return; }
     if (st.retryStage < 3) {
@@ -420,6 +457,79 @@ bool SetPause(SvcState& st, unsigned minutes) {
     FormatLocalTime(st.pausedUntil, t, _countof(t));
     Log(EVENTLOG_INFORMATION_TYPE, T(L"Automatik pausiert bis %ls."), t);
     return true;
+}
+
+// Beendet die Portal-Anmeldung (Gruende 1-3; Grund 4 erkennt Evaluate selbst). Evaluate startet den
+// Zieltunnel, danach entfernt PortalFinish die Filter und signalisiert einmal.
+void PortalEnd(SvcState& st, int reason) {
+    if (!st.portalActive) return;
+    st.portalActive = false;
+    CancelWaitableTimer(g_tmPortal);
+    st.portalEndPending = reason;
+    Evaluate(st, false);
+}
+
+// Pipe "portal\tstart": Filter -> Zeitlimit -> Tunnel aus -> Antwort "OK\t<Edge-Pfad>".
+void PortalStart(SvcState& st, wchar_t* rsp, size_t cap) {
+    if (st.portalActive) { FormatBuf(rsp, cap, L"OK\t%ls", st.edgePath); return; }   // idempotent
+    wchar_t edge[MAX_PATH];
+    if (!ResolveEdgePath(edge, _countof(edge))) {
+        FormatBuf(rsp, cap, L"ERR\t%ls", T(L"Microsoft Edge wurde nicht gefunden. Fuer die Portal-Anmeldung wird Edge benoetigt."));
+        return;
+    }
+    if (!CollectInterfaces(&g_cfg, g_snap) || g_snap.n == 0) {
+        FormatBuf(rsp, cap, T(L"ERR\tKein Netz verbunden. Die Portal-Anmeldung braucht eine aktive WLAN- oder LAN-Verbindung."));
+        return;
+    }
+    const unsigned long long fp = NetFingerprint(g_snap.ifs, g_snap.n);
+    const DWORD e = PortalFwStart(edge, g_paths.wgExe);
+    if (e != NO_ERROR) {
+        Log(EVENTLOG_ERROR_TYPE, T(L"Portal-Anmeldung: Firewall-Regeln konnten nicht gesetzt werden (Fehler 0x%08lX)."), e);
+        if (e == ERROR_ACCESS_DENIED) {   // Rechte fuer das Dienstkonto setzt "wgas install" (PortalFwGrantService)
+            FormatBuf(rsp, cap, T(L"ERR\tKeine Berechtigung fuer Firewall-Regeln. Abhilfe: \"wgas install\" als Administrator erneut ausfuehren."));
+        } else {
+            wchar_t sys[256];
+            SysMessage(e, sys, _countof(sys));
+            FormatBuf(rsp, cap, T(L"ERR\tFirewall-Regeln fuer die Portal-Anmeldung konnten nicht gesetzt werden: %ls (Fehler 0x%08lX)."),
+                      sys[0] ? sys : L"-", e);
+        }
+        return;
+    }
+    if (!ArmTimer(g_tmPortal, kPortalProbeMs)) {   // ohne Zeitgeber kein sicheres Ende -> nicht starten
+        const DWORD te = GetLastError();
+        PortalFwStop();
+        FormatBuf(rsp, cap, T(L"ERR\tPortal-Anmeldung konnte nicht gestartet werden (Zeitgeber, Fehler %lu). Bitte erneut versuchen."), te);
+        return;
+    }
+    if (st.pausedUntil) SetPause(st, 0);   // Pause wuerde Neubewertungen und damit das Ende blockieren
+    st.portalActive = true;
+    st.portalEndPending = 0;
+    st.portalFp = fp;
+    st.portalUntil = GetTickCount64() + static_cast<ULONGLONG>(kCaptiveTimeoutMs);
+    StrCopy(st.edgePath, _countof(st.edgePath), edge);
+    Log(EVENTLOG_INFORMATION_TYPE, T(L"Portal-Anmeldung gestartet: Tunnel aus, nur Microsoft Edge erhaelt hoechstens 5 Minuten Netzzugang (%ls)."),
+        st.edgePath);
+    Evaluate(st, false);
+    FormatBuf(rsp, cap, L"OK\t%ls", st.edgePath);
+}
+
+// Zeitgeber der Portal-Anmeldung: Zeitlimit pruefen, sonst Internet testen und neu stellen.
+void PortalTick(SvcState& st) {
+    if (!st.portalActive) return;
+    if (GetTickCount64() >= st.portalUntil) { PortalEnd(st, kPortalEndTimeout); return; }
+    if (PortalProbeInternet()) { PortalEnd(st, kPortalEndInternet); return; }
+    const ULONGLONG now = GetTickCount64();
+    if (now >= st.portalUntil) { PortalEnd(st, kPortalEndTimeout); return; }
+    const ULONGLONG left = st.portalUntil - now;
+    const LONGLONG next = left < kPortalProbeMs ? static_cast<LONGLONG>(left) : static_cast<LONGLONG>(kPortalProbeMs);
+    if (!ArmTimer(g_tmPortal, next)) PortalEnd(st, kPortalEndTimeout);   // nie Filter ohne absehbares Ende
+}
+
+int PortalSecondsLeft(const SvcState& st) {
+    if (!st.portalActive) return 0;
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG left = st.portalUntil > now ? (st.portalUntil - now + 999) / 1000 : 0;
+    return left > 0 ? static_cast<int>(left) : 1;   // aktiv = mindestens 1
 }
 
 // =====================================================================================
@@ -509,6 +619,8 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
             st.captive.expired ? 1 : 0);
     SanitizeField(st.lastWhy, f1, _countof(f1));
     Appendf(out, cap, L"WHY\t%ls\n", f1);
+    // Portal-Anmeldung: Restsekunden (0 = aus); Ende-Zaehler und letzter Grund
+    Appendf(out, cap, L"PLOGIN\t%d\nPLEND\t%u\t%d\n", PortalSecondsLeft(st), st.portalEndSeq, st.portalEndReason);
 
     for (int i = 0; i < g_snap.n; ++i) {
         const IfInfo& f = g_snap.ifs[i];
@@ -547,13 +659,31 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     }
 }
 
-// Bearbeitet eine Anfrage. Erlaubt: status, connect <tunnel>, disconnect, auto, pause <min>, resume.
+// Bearbeitet eine Anfrage. Erlaubt: status, connect <tunnel>, disconnect, auto, pause <min>, resume,
+// portal start|stop.
 void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
     wchar_t* p = req;
     const wchar_t* cmd = NextField(p);
     const wchar_t* arg = NextField(p);
     rsp[0] = 0;
     if (StrEq(cmd, L"status")) { BuildStatus(st, rsp, cap); return; }
+
+    if (StrEq(cmd, L"portal")) {
+        if (StrEq(arg, L"start")) { PortalStart(st, rsp, cap); return; }
+        if (StrEq(arg, L"stop")) {
+            PortalEnd(st, kPortalEndCancel);   // nicht aktiv: nichts zu tun
+            FormatBuf(rsp, cap, L"OK");
+            return;
+        }
+        FormatBuf(rsp, cap, T(L"ERR\tUnbekannter Befehl."));
+        return;
+    }
+    // Waehrend der Portal-Anmeldung keine anderen Schaltbefehle: der Tunnel muss aus bleiben.
+    if (st.portalActive && (StrEq(cmd, L"connect") || StrEq(cmd, L"disconnect") || StrEq(cmd, L"auto") ||
+                            StrEq(cmd, L"pause") || StrEq(cmd, L"resume"))) {
+        FormatBuf(rsp, cap, T(L"ERR\tDie Portal-Anmeldung laeuft noch. Bitte zuerst beenden."));
+        return;
+    }
 
     if (StrEq(cmd, L"connect") || StrEq(cmd, L"disconnect")) {
         const bool connect = StrEq(cmd, L"connect");
@@ -717,7 +847,7 @@ DWORD WINAPI CtrlHandler(DWORD ctrl, DWORD type, LPVOID, LPVOID) {
 
 void CloseServiceHandles() {
     HANDLE* all[] = { &g_evStop, &g_evNet, &g_evReload, &g_evPipe, &g_tmDebounce, &g_tmRetry, &g_tmPause,
-                      &g_tmCaptive, &g_tmPipe, &g_stateEv[0], &g_stateEv[1] };
+                      &g_tmCaptive, &g_tmPortal, &g_tmPipe, &g_stateEv[0], &g_stateEv[1] };
     for (HANDLE* h : all) {
         if (*h) { CloseHandle(*h); *h = nullptr; }
     }
@@ -735,6 +865,11 @@ void ShutdownService(DWORD exitCode, HANDLE hIf, HANDLE hAddr, HANDLE hHint, boo
     if (hAddr) CancelMibChangeNotify2(hAddr);
     if (hHint) CancelMibChangeNotify2(hHint);
     if (g_pipe.h != INVALID_HANDLE_VALUE) { CancelIo(g_pipe.h); CloseHandle(g_pipe.h); g_pipe.h = INVALID_HANDLE_VALUE; }
+    if (PortalFwActive()) {   // Portal-Anmeldung: Filter weg (die dynamische Sitzung raeumte sie ohnehin ab)
+        PortalFwStop();
+        g_st.portalActive = false;
+        Log(EVENTLOG_INFORMATION_TYPE, T(L"Portal-Anmeldung beendet, weil der Dienst beendet wird. Firewall-Regeln entfernt."));
+    }
     if (wasRunning) {
         PulseState();
         Log(EVENTLOG_INFORMATION_TYPE, T(L"WG-AutoSwitch beendet."));
@@ -776,6 +911,7 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
     g_tmRetry    = need(CreateWaitableTimerW(nullptr, FALSE, nullptr));
     g_tmPause    = need(CreateWaitableTimerW(nullptr, FALSE, nullptr));
     g_tmCaptive  = need(CreateWaitableTimerW(nullptr, FALSE, nullptr));
+    g_tmPortal   = need(CreateWaitableTimerW(nullptr, FALSE, nullptr));
     g_tmPipe     = need(CreateWaitableTimerW(nullptr, FALSE, nullptr));
     if (startErr == NO_ERROR) {
         SECURITY_ATTRIBUTES sa;
@@ -820,8 +956,9 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
         g_cfg.ruleCount, TunnelLabel(g_cfg, g_cfg.defaultTunnel));
     Evaluate(st, false);
 
-    HANDLE hs[9] = { g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmCaptive, g_evPipe, g_tmPipe };
-    const DWORD count = g_pipe.h != INVALID_HANDLE_VALUE ? 9 : 7;
+    HANDLE hs[10] = { g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmCaptive, g_tmPortal,
+                      g_evPipe, g_tmPipe };
+    const DWORD count = g_pipe.h != INVALID_HANDLE_VALUE ? 10 : 8;
     DWORD exitCode = NO_ERROR;
     bool run = true;
     while (run) {
@@ -848,8 +985,9 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
             Evaluate(st, false);
             break;
         case WAIT_OBJECT_0 + 6: if (!st.pausedUntil) Evaluate(st, false); break;     // Captive-Wartezeit vorbei
-        case WAIT_OBJECT_0 + 7: PipeOnEvent(st); break;                               // Pipe
-        case WAIT_OBJECT_0 + 8: PipeReset(); break;                                   // Pipe-Zeitlimit
+        case WAIT_OBJECT_0 + 7: PortalTick(st); break;                                // Portal-Anmeldung: Probe/Zeitlimit
+        case WAIT_OBJECT_0 + 8: PipeOnEvent(st); break;                               // Pipe
+        case WAIT_OBJECT_0 + 9: PipeReset(); break;                                   // Pipe-Zeitlimit
         default:   // WAIT_FAILED: mit echtem Fehlercode enden, damit der SCM neu startet (M24)
             exitCode = GetLastError();
             if (exitCode == NO_ERROR) exitCode = ERROR_INVALID_HANDLE;
@@ -1027,9 +1165,9 @@ constexpr wchar_t kExampleConfig[] =
     L"default_tunnel = wg-home      ; Tunnel fuer alle unbekannten Netze (und Fail-safe)\r\n"
     L"debounce_ms = 2500            ; Ruhezeit nach dem letzten Netzereignis\r\n"
     L"no_network = off              ; off = ohne Netz Tunnel aus (spart Akku)\r\n"
-    L"captive_portal = ignore       ; ignore = Tunnel bleibt auch bei Captive Portal an (empfohlen)\r\n"
-    L"                              ; wait = bei Hotel-/Zug-Anmeldeseite Tunnel aus, hoechstens 5 Minuten lang;\r\n"
-    L"                              ;        sonst zum Anmelden kurz trennen (Tray > Trennen), danach zurueck zur Automatik\r\n"
+    L"captive_portal = ignore       ; ignore = Tunnel bleibt auch bei Captive Portal an (empfohlen);\r\n"
+    L"                              ;   zum Anmelden: Tray > \"Im Portal anmelden\" (max. 5 Min. nur Edge im Netz)\r\n"
+    L"                              ; wait = bei Hotel-/Zug-Anmeldeseite Tunnel aus, hoechstens 5 Minuten lang\r\n"
     L"\r\n"
     L"; Regeln: Die erste passende Regel gewinnt; alle angegebenen Merkmale muessen passen.\r\n"
     L"; tunnel = none (kein Tunnel) verlangt gateway_mac UND dns_suffix, ssid oder bssid.\r\n"
@@ -1681,6 +1819,11 @@ int CmdInstall() {
     if (!MigrateLegacyTunnels(sid))
         Warn(T(L"WARNUNG: Nicht alle Tunnel wurden auf verschluesselte Speicherung umgestellt; die betroffenen Dateien und Dienste sind unveraendert.\n"));
     PrepareAllTunnels(sid);   // meldet Probleme selbst als Warnung
+    // Portal-Anmeldung: Das Dienstkonto darf WFP-Transaktionen oeffnen und eigene Filter anlegen
+    // (die Standardrechte der Filter-Engine erlauben das nur Administratoren und Netzwerkdiensten).
+    const DWORD fwe = PortalFwGrantService(sid, true);
+    if (fwe != NO_ERROR)
+        Warn(T(L"WARNUNG: Firewall-Rechte fuer die Portal-Anmeldung nicht gesetzt (Fehler 0x%08lX); die Portal-Anmeldung ist nicht verfuegbar.\n"), fwe);
     int valid = 0;
     if (cfgSecure) {
         valid = ValidateConfig(g_paths.cfg, g_cfg);
@@ -1790,6 +1933,11 @@ int CmdUninstall(bool purge) {
     SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
     if (svc) {
         if (!StopAndWait(svc, 15000)) { PrintError(T(L"Dienst anhalten"), GetLastError()); hadFail = true; }
+        // Firewall-Rechte der Portal-Anmeldung zuruecknehmen, solange sich die Dienst-SID noch aufloesen laesst.
+        wchar_t sid[128];
+        const DWORD fwe = GetServiceSidString(sid, _countof(sid)) ? PortalFwGrantService(sid, false) : GetLastError();
+        if (fwe != NO_ERROR)
+            Warn(T(L"WARNUNG: Firewall-Rechte der Portal-Anmeldung nicht entfernt (Fehler 0x%08lX).\n"), fwe);
         if (!DeleteService(svc)) { PrintError(T(L"Dienst loeschen"), GetLastError()); hadFail = true; }
         else Out(T(L"Dienst entfernt.\n"));
         CloseServiceHandle(svc);
@@ -2384,6 +2532,9 @@ int CmdStatus() {
         } else {
             Out(T(L"Automatik       : aktiv\n"));
         }
+        if (sm.portalLoginLeft > 0)
+            Out(T(L"Portal-Anmeldung: aktiv, noch %d:%02d Min. - Tunnel aus, nur Microsoft Edge im Netz (beenden: wgas portal stop)\n"),
+                sm.portalLoginLeft / 60, sm.portalLoginLeft % 60);
         if (!sm.cfgValid && sm.cfgErr[0]) Out(T(L"Konfiguration   : %ls\n"), sm.cfgErr);
         for (int i = 0; i < sm.nTun; ++i) {
             const TState s = static_cast<TState>(sm.tun[i].state);
@@ -2405,8 +2556,8 @@ int CmdStatus() {
             sm.captive ? T(L" (wartet auf Captive-Portal-Anmeldung)") : sm.failsafe ? T(L" (Fail-safe)")
             : sm.conflict ? T(L" (Regelkonflikt -> Standard)")
             : sm.captiveExpired ? T(L" (Captive-Portal-Wartezeit abgelaufen)") : L"");
-        if (sm.portal && !sm.captive && !sm.captiveExpired)
-            Out(T(L"Hinweis: Captive Portal erkannt. Zum Anmelden trennen (wgas disconnect), danach zurueck zur Automatik (wgas auto).\n"));
+        if (sm.portal && !sm.captive && !sm.captiveExpired && sm.portalLoginLeft == 0)
+            Out(T(L"Hinweis: Captive Portal erkannt. Zum Anmelden: wgas portal (oeffnet Microsoft Edge, der Tunnel ist dabei kurz aus).\n"));
         return 0;
     }
 
@@ -2473,6 +2624,43 @@ int PipeCommand(const wchar_t* req) {
     return 0;
 }
 
+// "wgas portal": Dienst schaltet die Portal-Anmeldung ein, danach Edge als aufrufender Benutzer starten.
+int CmdPortal(bool stop) {
+    if (stop) return PipeCommand(L"portal\tstop");
+    wchar_t rsp[1024];
+    const DWORD e = PipeTransact(L"portal\tstart", rsp, _countof(rsp));
+    if (e == ERROR_TIMEOUT) {
+        Err(T(L"Fehler: Der Dienst hat nicht rechtzeitig geantwortet; die Umschaltung laeuft eventuell noch. Ergebnis mit \"wgas status\" pruefen.\n"));
+        return 1;
+    }
+    if (e != NO_ERROR) { PrintError(T(L"Dienst nicht erreichbar"), e); return 1; }
+    if (StartsWithI(rsp, L"ERR\t")) { Err(T(L"Fehler: %ls\n"), rsp + 4); return 1; }
+    // Pfad kommt vom Dienst; trotzdem pruefen, bevor er gestartet wird.
+    const wchar_t* edge = StartsWithI(rsp, L"OK\t") ? rsp + 3 : L"";
+    const size_t len = wcslen(edge);
+    const size_t tail = wcslen(L"\\msedge.exe");
+    wchar_t cmdLine[MAX_PATH + 96] = {};
+    const bool pathOk = len > tail && StrIEq(edge + len - tail, L"\\msedge.exe") && FileExists(edge) &&
+                        FormatExact(cmdLine, _countof(cmdLine),
+                                    L"\"%ls\" --inprivate --new-window http://www.msftconnecttest.com/redirect", edge);
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof pi);
+    if (!pathOk || !CreateProcessW(edge, cmdLine, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        PrintError(T(L"Microsoft Edge starten"), pathOk ? GetLastError() : static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+        // Ohne Browser hat die Portal-Anmeldung keinen Zweck: sofort beenden, Tunnel zurueck.
+        wchar_t r2[64];
+        PipeTransact(L"portal\tstop", r2, _countof(r2));
+        return 1;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    Out(T(L"Portal-Anmeldung laeuft: Der Tunnel ist aus, nur Microsoft Edge erhaelt hoechstens 5 Minuten Netzzugang.\nNach erfolgreicher Anmeldung schaltet WG-AutoSwitch automatisch zurueck. Vorzeitig beenden: wgas portal stop\n"));
+    return 0;
+}
+
 int CmdReload() {
     if (!RequireAdmin()) return 1;
     // M30: Eine als unsicher erkannte Datei wird weder "geheilt" noch uebernommen.
@@ -2498,7 +2686,7 @@ int CmdReload() {
 
 void Usage() {
     Out(L"WG-AutoSwitch %ls\n\n", WGAS_VERSION_WSTR);
-    Out(T(L"Oberflaeche: wgas-gui.exe (Tray). Kommandozeile:\n  wgas install                 Dienst installieren und starten (Admin)\n  wgas uninstall [/purge]      Dienst entfernen; /purge auch Tunnel und Konfiguration (Admin)\n  wgas import <a.conf> [...]   Tunnel importieren (.conf, oder gesicherte .conf.dpapi) (Admin)\n  wgas remove <tunnel>         Tunnel entfernen (Admin)\n  wgas status                  Zustand, Netze und Soll-Zustand anzeigen\n  wgas check                   config.ini pruefen, Merkmale des Netzes zeigen (Admin)\n  wgas reload                  config.ini neu laden (Admin)\n  wgas connect <tunnel>        manuell verbinden (bis zum naechsten Netzwechsel)\n  wgas disconnect              manuell trennen (bis zum naechsten Netzwechsel)\n  wgas auto                    manuelle Wahl aufheben\n  wgas pause <minuten>         Automatik anhalten (0 = fortsetzen)\n  wgas version                 Version anzeigen\n\nKonfiguration: %ls\n"), g_paths.cfg);
+    Out(T(L"Oberflaeche: wgas-gui.exe (Tray). Kommandozeile:\n  wgas install                 Dienst installieren und starten (Admin)\n  wgas uninstall [/purge]      Dienst entfernen; /purge auch Tunnel und Konfiguration (Admin)\n  wgas import <a.conf> [...]   Tunnel importieren (.conf, oder gesicherte .conf.dpapi) (Admin)\n  wgas remove <tunnel>         Tunnel entfernen (Admin)\n  wgas status                  Zustand, Netze und Soll-Zustand anzeigen\n  wgas check                   config.ini pruefen, Merkmale des Netzes zeigen (Admin)\n  wgas reload                  config.ini neu laden (Admin)\n  wgas connect <tunnel>        manuell verbinden (bis zum naechsten Netzwechsel)\n  wgas disconnect              manuell trennen (bis zum naechsten Netzwechsel)\n  wgas auto                    manuelle Wahl aufheben\n  wgas pause <minuten>         Automatik anhalten (0 = fortsetzen)\n  wgas portal [stop]           Portal-Anmeldung: Tunnel aus, nur Edge kurz im Netz (max. 5 Min.)\n  wgas version                 Version anzeigen\n\nKonfiguration: %ls\n"), g_paths.cfg);
 }
 
 // Per Doppelklick gestartet? Dann gehoert die Konsole nur diesem Prozess.
@@ -2551,6 +2739,7 @@ int Dispatch(int argc, wchar_t** argv) {
     if (StrIEq(cmd, L"disconnect")) return PipeCommand(L"disconnect");
     if (StrIEq(cmd, L"auto"))      return PipeCommand(L"auto");
     if (StrIEq(cmd, L"resume"))    return PipeCommand(L"resume");
+    if (StrIEq(cmd, L"portal") && (argc == 1 || (argc == 2 && StrIEq(argv[1], L"stop")))) return CmdPortal(argc == 2);
     if ((StrIEq(cmd, L"connect") || StrIEq(cmd, L"pause")) && argc == 2) {
         wchar_t req[64];
         if (!FormatExact(req, _countof(req), L"%ls\t%ls", StrIEq(cmd, L"connect") ? L"connect" : L"pause", argv[1])) {

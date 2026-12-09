@@ -202,6 +202,43 @@ static void TestParseStatusCaptiveTags() {
     CHECK(m.snapOk);
 }
 
+// Portal-Anmeldemodus: PLOGIN <Restsekunden> und PLEND <seq> <grund>.
+static void TestParseStatusPortalLogin() {
+    wchar_t buf[512];
+    StatusModel m;
+    ZeroBytes(&m, sizeof m);
+
+    // Aelterer Dienst ohne die Zeilen: alles 0
+    StrCopy(buf, _countof(buf), L"V\t2\nCONN\t4\n");
+    ParseStatus(buf, m);
+    CHECK(m.portalLoginLeft == 0);
+    CHECK(m.portalEndSeq == 0);
+    CHECK(m.portalEndReason == 0);
+
+    // Modus aktiv, ein frueheres Ende (Zeitablauf)
+    StrCopy(buf, _countof(buf), L"V\t2\nPLOGIN\t287\nPLEND\t3\t2\n");
+    ParseStatus(buf, m);
+    CHECK(m.portalLoginLeft == 287);
+    CHECK(m.portalEndSeq == 3);
+    CHECK(m.portalEndReason == 2);
+
+    // Inaktiv, letztes Ende: Internet erreicht
+    StrCopy(buf, _countof(buf), L"V\t2\nPLOGIN\t0\nPLEND\t4\t1\n");
+    ParseStatus(buf, m);
+    CHECK(m.portalLoginLeft == 0);
+    CHECK(m.portalEndSeq == 4 && m.portalEndReason == 1);
+
+    // Wiederverwendetes Modell: fehlende Zeilen setzen auf 0 zurueck
+    StrCopy(buf, _countof(buf), L"V\t2\nPLOGIN\t120\nPLEND\t7\t4\n");
+    ParseStatus(buf, m);
+    CHECK(m.portalLoginLeft == 120 && m.portalEndSeq == 7 && m.portalEndReason == 4);
+    StrCopy(buf, _countof(buf), L"V\t2\nTARGET\twg-home\t0\t0\t0\n");
+    ParseStatus(buf, m);
+    CHECK(m.portalLoginLeft == 0);
+    CHECK(m.portalEndSeq == 0);
+    CHECK(m.portalEndReason == 0);
+}
+
 // --- Release-JSON (Update-Pruefung) -------------------------------------------------
 // Jeder Angriff wird fuer sich geprueft; zipUrl/sumsUrl werden exakt verglichen.
 
@@ -424,6 +461,7 @@ int main() {
     TestConfigCaptiveDefault();
     TestParseStatus();
     TestParseStatusCaptiveTags();
+    TestParseStatusPortalLogin();
     TestReleaseJsonValid();
     TestReleaseJsonForeignZipSameArch();
     TestReleaseJsonOnlyForeign();

@@ -37,12 +37,24 @@ Your tunnel keys
 
 Hotel and train Wi-Fi (captive portal)
   By default the tunnel stays on when Windows reports a login page. To log
-  in, switch the tunnel off for a moment (tray flyout > "Switch tunnel off"
-  or tray menu > "Disconnect"), log in, then choose "Back to automatic"
-  in the tray flyout.
+  in, choose "Sign in to portal" in the tray flyout or tray menu (or run
+  "wgas portal"). For at most 5 minutes the tunnel is off and only
+  Microsoft Edge may use the network; Edge opens the login page. As soon as
+  the internet is reachable, after 5 minutes, when the network changes, or
+  with "End portal sign-in" ("wgas portal stop"), the tunnel comes back on
+  and all other programs are allowed again.
+  Allowed during these minutes: Microsoft Edge, DHCP, DNS to the network's
+  DNS servers, IPv6 neighbour discovery, the WireGuard service and the
+  connectivity check of WG-AutoSwitch (www.msftconnecttest.com).
+  Limits: every Edge window - including your normal profile - can reach the
+  network during these minutes. DNS lookups of other programs reach the
+  hotspot's DNS server; their connections stay blocked.
+  Without Edge: switch the tunnel off for a moment (tray flyout > "Switch
+  tunnel off" or tray menu > "Disconnect"), log in, then choose "Back to
+  automatic" in the tray flyout.
   Optionally, page "Behaviour" > "Wait for captive portal (max. 5 min)"
-  keeps the tunnel off while the login page is shown - for at most
-  5 minutes, then the tunnel comes back on.
+  keeps the tunnel off for all programs while the login page is shown - for
+  at most 5 minutes, then the tunnel comes back on.
 
 Windows SmartScreen
   As long as this release is not code-signed, Windows may warn on the first
@@ -109,12 +121,24 @@ Deine Tunnel-Schlüssel
 
 WLAN im Hotel oder Zug (Captive Portal)
   Standardmäßig bleibt der Tunnel an, wenn Windows eine Anmeldeseite meldet.
-  Zum Anmelden den Tunnel kurz ausschalten (Tray-Flyout > "Tunnel
+  Zum Anmelden im Tray-Flyout oder Tray-Menü "Im Portal anmelden" wählen
+  (oder "wgas portal" ausführen). Höchstens 5 Minuten lang ist der Tunnel
+  aus und nur Microsoft Edge darf ins Netz; Edge öffnet die Anmeldeseite.
+  Sobald das Internet erreichbar ist, nach 5 Minuten, bei einem Netzwechsel
+  oder mit "Portal-Anmeldung beenden" ("wgas portal stop") ist der Tunnel
+  wieder an und alle anderen Programme sind wieder zugelassen.
+  In diesen Minuten erlaubt: Microsoft Edge, DHCP, DNS zu den DNS-Servern
+  des Netzes, IPv6-Nachbarerkennung, der WireGuard-Dienst und die
+  Verbindungsprüfung von WG-AutoSwitch (www.msftconnecttest.com).
+  Grenzen: Jedes Edge-Fenster - auch dein normales Profil - kommt in diesen
+  Minuten ins Netz. DNS-Anfragen anderer Programme erreichen den DNS-Server
+  des Hotspots; deren Verbindungen bleiben gesperrt.
+  Ohne Edge: den Tunnel kurz ausschalten (Tray-Flyout > "Tunnel
   ausschalten" oder Tray-Menü > "Trennen"), anmelden und danach im
   Tray-Flyout "Zurück zur Automatik" wählen.
   Optional hält Seite "Verhalten" > "Captive Portal abwarten (max. 5 Min.)"
-  den Tunnel aus, solange die Anmeldeseite angezeigt wird - höchstens
-  5 Minuten, danach ist der Tunnel wieder an.
+  den Tunnel für alle Programme aus, solange die Anmeldeseite angezeigt
+  wird - höchstens 5 Minuten, danach ist der Tunnel wieder an.
 
 Windows SmartScreen
   Solange dieses Release nicht signiert ist, kann Windows beim ersten Start

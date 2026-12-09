@@ -94,8 +94,8 @@ void FlyoutLayout() {
     g_rcCard = { pad, y, pad + inner, y + ch };
     place(IDF_MAIN, pad + cp, btnY, cw, FS(36), g_fs.actionCmd != 0);
     SetDlgItemTextW(g_flyout, IDF_MAIN, g_fs.action);
-    // Schaltbefehle (1-4) sind gesperrt, solange ein Befehl laeuft; "Oeffnen" (5) bleibt bedienbar.
-    EnableWindow(GetDlgItem(g_flyout, IDF_MAIN), !(g_fs.busy && g_fs.actionCmd >= 1 && g_fs.actionCmd <= 4));
+    // Schaltbefehle (1-4, 6-7) sind gesperrt, solange ein Befehl laeuft; "Oeffnen" (5) bleibt bedienbar.
+    EnableWindow(GetDlgItem(g_flyout, IDF_MAIN), !(g_fs.busy && g_fs.actionCmd != 0 && g_fs.actionCmd != 5));
     y += ch + gap;
 
     if (g_m.connected) {
@@ -184,6 +184,8 @@ void OnFlyoutCommand(int id) {
         case 3: SendCommand(L"resume"); break;
         case 4: SendCommand(L"auto"); break;
         case 5: HideFlyout(); ShowMain(); break;
+        case 6: StartPortalLogin(); break;
+        case 7: StopPortalLogin(); break;
         default: break;
         }
         return;
@@ -462,7 +464,27 @@ void BuildFlyState(FlyState& s) {
                 s.actionCmd = 2;
             }
         }
-        if (s.busy && s.actionCmd >= 1 && s.actionCmd <= 4) StrCopy(s.action, _countof(s.action), T(L"Schaltet …"));
+        // Captive Portal: Anmeldung, bei der nur Edge kurz Netzzugang erhaelt (ersetzt "Trennen" usw.).
+        if (PortalLoginActive()) {
+            const int left = PortalLoginLeft();
+            s.card = fc::Orange;
+            StrCopy(s.head, _countof(s.head), T(L"Portal-Anmeldung"));
+            s.stats[0] = 0;
+            wchar_t line[96];
+            FormatBuf(line, _countof(line), T(L"Portal-Anmeldung – noch %d:%02d"), left / 60, left % 60);
+            FormatBuf(s.reason, _countof(s.reason), L"%ls. %ls", line,
+                      T(L"Nur Microsoft Edge hat Netzzugang, der Tunnel ist so lange aus."));
+            StrCopy(s.action, _countof(s.action), T(L"Portal-Anmeldung beenden"));
+            s.actionCmd = 7;
+            s.actionOutline = false;
+        } else if (g_m.portal) {
+            StrCopy(s.reason, _countof(s.reason),
+                    T(L"Captive Portal erkannt. Zum Anmelden erhält nur Microsoft Edge für höchstens 5 Minuten Netzzugang."));
+            StrCopy(s.action, _countof(s.action), T(L"Im Portal anmelden"));
+            s.actionCmd = 6;
+            s.actionOutline = false;
+        }
+        if (s.busy && s.actionCmd != 0 && s.actionCmd != 5) StrCopy(s.action, _countof(s.action), T(L"Schaltet …"));
         const wchar_t* why = L"";
         s.trustOk = TrustCandidate(&why) >= 0;
         if (g_m.nIf == 0) {

@@ -45,7 +45,7 @@ set "LIBS=/NODEFAULTLIB:libucrt.lib ucrt.lib %SYSLIBS%"
 if /i "%ARCH%"=="x64" set "LFLAGS=%LFLAGS% /CETCOMPAT"
 
 rem Dienst + CLI
-cl %CFLAGS% /I %OUT% /Fo%OUT%\ /Fe%OUT%\wgas.exe src\wgas.cpp src\common.cpp src\i18n.cpp %OUT%\wgas.res /link %LFLAGS% /SUBSYSTEM:CONSOLE %LIBS% || goto :fail
+cl %CFLAGS% /I %OUT% /Fo%OUT%\ /Fe%OUT%\wgas.exe src\wgas.cpp src\common.cpp src\portal_fw.cpp src\i18n.cpp %OUT%\wgas.res /link %LFLAGS% /SUBSYSTEM:CONSOLE %LIBS% fwpuclnt.lib winhttp.lib || goto :fail
 rem Oberflaeche
 set "GUI_SRCS=src\gui.cpp src\gui_theme.cpp src\gui_editor.cpp src\gui_eventlog.cpp src\gui_flyout.cpp src\update.cpp src\common.cpp src\i18n.cpp"
 cl %CFLAGS% /I %OUT% /Fo%OUT%\ /Fe%OUT%\wgas-gui.exe %GUI_SRCS% %OUT%\gui.res /link %LFLAGS% /SUBSYSTEM:WINDOWS %LIBS% gdi32.lib comctl32.lib comdlg32.lib shell32.lib winhttp.lib dwmapi.lib shcore.lib uxtheme.lib || goto :fail

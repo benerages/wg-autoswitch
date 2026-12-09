@@ -1187,6 +1187,8 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
     m.pausedUntil = 0;
     m.cfgValid = m.captive = m.failsafe = m.conflict = false;
     m.portal = m.captiveExpired = false;
+    m.portalLoginLeft = m.portalEndReason = 0;   // aeltere Dienste senden PLOGIN/PLEND nicht
+    m.portalEndSeq = 0;
     m.snapOk = m.tunListOk = true;   // aeltere Dienste senden SNAP/TUNOK nicht
     m.conn = 0;
     ResetConfig(m.cfg);
@@ -1221,6 +1223,12 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
             m.captive = _wtoi(NextField(p)) == 1;
             m.failsafe = _wtoi(NextField(p)) == 1;
             m.conflict = _wtoi(NextField(p)) == 1;
+        } else if (StrEq(tag, L"PLOGIN")) {
+            m.portalLoginLeft = _wtoi(NextField(p));
+            if (m.portalLoginLeft < 0) m.portalLoginLeft = 0;
+        } else if (StrEq(tag, L"PLEND")) {
+            m.portalEndSeq = static_cast<unsigned>(wcstoul(NextField(p), nullptr, 10));
+            m.portalEndReason = _wtoi(NextField(p));
         } else if (StrEq(tag, L"CONN")) {
             m.conn = _wtoi(NextField(p));
         } else if (StrEq(tag, L"SNAP")) {

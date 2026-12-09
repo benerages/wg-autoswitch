@@ -46,6 +46,9 @@ bool       g_haveStatus;                 // mindestens eine Statusabfrage ist ab
 bool       g_statusInFlight;             // Statusabfrage angefordert, Ergebnis steht noch aus
 int        g_busyCount;                  // aufeinanderfolgende Antworten "Dienst beschaeftigt"
 bool       g_lastPortal, g_lastCaptiveTo; // letzter bekannter Stand (Hinweise nur bei steigender Flanke)
+ULONGLONG  g_portalDeadline;             // Ende der Portal-Anmeldung (GetTickCount64), 0 = nicht aktiv
+bool       g_portalEndKnown;             // portalEndSeq schon einmal gesehen (erster Stand nach dem Start: kein Hinweis)
+unsigned   g_lastPortalEnd;              // zuletzt gesehenes portalEndSeq
 bool       g_iconic;                     // Hauptfenster minimiert
 int        g_balloon;                    // letzter Tray-Hinweis: 0 keiner, 1 Update, 2 Captive Portal
 
@@ -317,13 +320,58 @@ void CloseThread(HANDLE& h) {
     if (h) { CloseHandle(h); h = nullptr; }
 }
 
+constexpr wchar_t kPortalStart[] = L"portal\tstart";
+
+bool EndsWithIgnoreCase(const wchar_t* s, const wchar_t* suffix) {
+    const int a = StrLen(s), b = StrLen(suffix);
+    return a >= b && StrIEq(s + a - b, suffix);
+}
+
+// Startet Microsoft Edge fuer die Portal-Anmeldung im Kontext des Benutzers. Der Pfad kommt vom Dienst
+// (nie aus Benutzereingaben) und wird trotzdem geprueft: absolut, endet auf \msedge.exe, Datei existiert.
+bool LaunchEdge(wchar_t* reply) {
+    // Antwort "OK\t<pfad>" ohne Zeilenende; weitere Felder (Tab) gehoeren nicht zum Pfad.
+    for (wchar_t* q = reply; *q; ++q)
+        if (*q == L'\r' || *q == L'\n' || *q == L'\t') { *q = 0; break; }
+    const wchar_t* path = reply;
+    const DWORD attr = path[0] ? GetFileAttributesW(path) : INVALID_FILE_ATTRIBUTES;
+    const bool absolute = ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) &&
+                          path[1] == L':' && path[2] == L'\\';
+    if (!absolute || !EndsWithIgnoreCase(path, L"\\msedge.exe") || attr == INVALID_FILE_ATTRIBUTES ||
+        (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        Msg(g_main, T(L"Microsoft Edge wurde nicht gefunden. Die Portal-Anmeldung wird beendet."), MB_ICONERROR);
+        return false;
+    }
+    wchar_t cmd[MAX_PATH + 96];
+    if (!FormatExact(cmd, _countof(cmd), L"\"%ls\" --inprivate --new-window http://www.msftconnecttest.com/redirect", path)) {
+        Msg(g_main, T(L"Microsoft Edge wurde nicht gefunden. Die Portal-Anmeldung wird beendet."), MB_ICONERROR);
+        return false;
+    }
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(path, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        wchar_t why[300], msg[400];
+        ErrorText(GetLastError(), why, _countof(why));
+        FormatBuf(msg, _countof(msg), T(L"Microsoft Edge konnte nicht gestartet werden: %ls"), why);
+        Msg(g_main, msg, MB_ICONERROR);
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 void OnCommandDone(DWORD e, CmdWork* w) {
     g_cmdBusy = false;
     CloseThread(g_cmdThread);
     wchar_t text[400];
+    bool launchEdge = false;
     switch (e) {
     case NO_ERROR:
         if (w && StartsWithI(w->rsp, L"ERR\t")) Msg(g_main, w->rsp + 4, MB_ICONERROR);
+        else if (w && StrEq(w->req, kPortalStart) && StartsWithI(w->rsp, L"OK\t")) launchEdge = true;
         break;
     case ERROR_TIMEOUT:
         Msg(g_main, T(L"Der Dienst hat nicht rechtzeitig geantwortet. Die Umschaltung läuft womöglich noch – die Anzeige wird aktualisiert, sobald sie fertig ist."), MB_ICONWARNING);
@@ -347,6 +395,9 @@ void OnCommandDone(DWORD e, CmdWork* w) {
         break;
     }
     }
+    // Portal-Anmeldung gestartet: Edge mit dem vom Dienst ermittelten Pfad oeffnen. Scheitert das,
+    // die Anmeldung gleich wieder beenden - sonst bliebe der Tunnel ohne Nutzen bis zu 5 Minuten aus.
+    if (launchEdge && !LaunchEdge(w->rsp + 3)) SendCommand(L"portal\tstop");
     if (w) HeapFree(GetProcessHeap(), 0, w);
     UpdateButtons();
     FlyoutUpdate();
@@ -364,11 +415,14 @@ void UpdateTray(DWORD action) {
     } else {
         const bool running = AnyRunning();
         const bool paused = StrEq(g_m.mode, L"paused"), manual = StrEq(g_m.mode, L"manual");
-        const bool special = paused || manual || g_m.captive;
+        const bool portalLogin = PortalLoginActive();
+        const bool special = paused || manual || g_m.captive || portalLogin;
         // Ein Tunnel ist vorgesehen, laeuft aber nicht: nicht wie ein vertrautes Netz (grau) anzeigen.
         const bool unprotected = !running && !special && g_m.target[0];
         icon = running ? 1 : (special || unprotected) ? 2 : 0;
-        if (unprotected) {
+        if (portalLogin) {
+            FormatBuf(tip, _countof(tip), L"%ls – %ls", kTitle, T(L"Portal-Anmeldung (nur Edge hat Netzzugang)"));
+        } else if (unprotected) {
             FormatBuf(tip, _countof(tip), T(L"%ls – nicht verbunden – %ls"), kTitle, g_m.target);
         } else {
             const wchar_t* modeText = paused ? T(L" (pausiert)") : manual ? T(L" (manuell)")
@@ -1979,6 +2033,14 @@ void OnStatusResult(StatusResult* r) {
     g_m = r->m;   // bei einem Fehler: Live-Daten verworfen (keine veralteten Tunnel, Netze, Regeln)
     HeapFree(GetProcessHeap(), 0, r);
     g_haveStatus = true;
+    // Portal-Anmeldung: Restzeit lokal herunterzaehlen (der Dienst meldet nur bei Zustandswechseln).
+    if (g_m.connected && g_m.portalLoginLeft > 0) {
+        g_portalDeadline = GetTickCount64() + static_cast<ULONGLONG>(g_m.portalLoginLeft) * 1000ull;
+        SetTimer(g_main, TIMER_PORTAL, 1000, nullptr);
+    } else {
+        g_portalDeadline = 0;
+        KillTimer(g_main, TIMER_PORTAL);
+    }
     if (!g_dirty) g_edit = g_m.cfg;
     if (!g_stateEv[0]) g_stateEv[0] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent);
     if (!g_stateEv[1]) g_stateEv[1] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent1);
@@ -1988,10 +2050,21 @@ void OnStatusResult(StatusResult* r) {
     UpdateTray(NIM_MODIFY);
     FlyoutUpdate();
     if (g_m.connected) {   // Hinweise nur bei steigender Flanke (letzter bekannter Stand bleibt ueber Verbindungsabbrueche)
-        if (g_m.portal && !g_lastPortal && !g_m.captive)
-            ShowBalloon(2, kTitle, T(L"Captive Portal erkannt. Zum Anmelden «Trennen» wählen, danach «Zurück zur Automatik»."));
+        if (g_m.portal && !g_lastPortal && !g_m.captive && g_m.portalLoginLeft <= 0)
+            ShowBalloon(2, kTitle, T(L"Captive Portal erkannt. Zum Anmelden «Im Portal anmelden» wählen – nur Edge erhält kurz Netzzugang."));
         if (g_m.captiveExpired && !g_lastCaptiveTo)
             ShowBalloon(2, kTitle, T(L"Captive-Portal-Anmeldung nicht abgeschlossen – der Tunnel ist nach 5 Minuten wieder aktiv."));
+        // Ende der Portal-Anmeldung (neues portalEndSeq); 3 = selbst beendet: kein Hinweis.
+        if (g_portalEndKnown && g_m.portalEndSeq > g_lastPortalEnd) {
+            if (g_m.portalEndReason == 1)
+                ShowBalloon(0, kTitle, T(L"Portal-Anmeldung erfolgreich – der Tunnel ist wieder aktiv."));
+            else if (g_m.portalEndReason == 2)
+                ShowBalloon(0, kTitle, T(L"Portal-Anmeldung nach 5 Minuten beendet – der Tunnel ist wieder aktiv."));
+            else if (g_m.portalEndReason == 4)
+                ShowBalloon(0, kTitle, T(L"Portal-Anmeldung beendet: Das Netz hat gewechselt."));
+        }
+        g_portalEndKnown = true;
+        g_lastPortalEnd = g_m.portalEndSeq;   // auch kleiner (Dienst neu gestartet): nur merken
         g_lastPortal = g_m.portal;
         g_lastCaptiveTo = g_m.captiveExpired;
     }
@@ -2189,6 +2262,11 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == TIMER_UPDATE) OnUpdateTimer();
         else if (wp == TIMER_PENDING) OnPendingTimer();
         else if (wp == TIMER_ORPHAN) DeleteOrphanTmp();
+        else if (wp == TIMER_PORTAL) {   // Countdown im Flyout; abgelaufen: Ende beim Dienst abfragen
+            if (!PortalLoginActive()) KillTimer(hwnd, TIMER_PORTAL);
+            else if (PortalLoginLeft() == 0) Refresh();
+            FlyoutUpdate();
+        }
         return 0;
     case WM_APP_STATUS:
         OnStatusResult(reinterpret_cast<StatusResult*>(lp));
@@ -2457,6 +2535,21 @@ const TunInfo* FindTun(const wchar_t* name) {
 bool CommandBusy() { return g_cmdBusy; }
 bool StatusKnown() { return g_haveStatus; }
 
+bool PortalLoginActive() { return g_m.connected && g_portalDeadline != 0; }
+
+int PortalLoginLeft() {
+    if (!PortalLoginActive()) return 0;
+    const ULONGLONG now = GetTickCount64();
+    return now >= g_portalDeadline ? 0 : static_cast<int>((g_portalDeadline - now + 999ull) / 1000ull);
+}
+
+void StartPortalLogin() {
+    if (!g_m.connected) { MessageBeep(MB_ICONWARNING); return; }
+    SendCommand(kPortalStart);   // Befehls-Thread; Edge startet in OnCommandDone
+}
+
+void StopPortalLogin() { SendCommand(L"portal\tstop"); }
+
 int TrustCandidate(const wchar_t** why) {
     if (why) *why = L"";
     if (!g_m.connected || g_m.nIf <= 0) return -1;
@@ -2593,6 +2686,8 @@ void TrayMenu(HWND owner, const POINT* at) {
             ++g_trayTunN;
         }
         AppendMenuW(menu, MF_STRING | (AnyRunning() && !g_cmdBusy ? 0u : static_cast<UINT>(MF_GRAYED)), ID_TRAY_DISCONNECT, T(L"Trennen"));
+        AppendMenuW(menu, MF_STRING | busy, ID_TRAY_PORTAL,
+                    PortalLoginActive() ? T(L"Portal-Anmeldung beenden") : T(L"Im Portal anmelden"));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         if (!StrEq(g_m.mode, L"auto"))
             AppendMenuW(menu, MF_STRING | busy, StrEq(g_m.mode, L"paused") ? ID_TRAY_RESUME : ID_TRAY_AUTO,
@@ -2660,6 +2755,7 @@ void OnTrayCommand(UINT id) {
     switch (id) {
     case ID_TRAY_OPEN:           ShowMain(); break;
     case ID_TRAY_DISCONNECT:     SendCommand(L"disconnect"); break;
+    case ID_TRAY_PORTAL:         if (PortalLoginActive()) StopPortalLogin(); else StartPortalLogin(); break;
     case ID_TRAY_AUTO:           SendCommand(L"auto"); break;
     case ID_TRAY_RESUME:         SendCommand(L"resume"); break;
     case ID_TRAY_PAUSE15:        SendCommand(L"pause\t15"); break;

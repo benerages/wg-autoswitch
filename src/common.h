@@ -197,6 +197,9 @@ struct StatusModel {
     bool      portal;       // Windows meldet ein Captive Portal im aktuellen Netz (PORTAL)
     bool      captiveExpired; // Wartezeit auf die Portal-Anmeldung in dieser Episode abgelaufen (CAPTIVETO)
     bool      tunListOk;    // Liste der Tunnel-Dienste vollstaendig (TUNOK)
+    int       portalLoginLeft;  // Portal-Anmeldung: Restsekunden, 0 = nicht aktiv (PLOGIN)
+    unsigned  portalEndSeq;     // zaehlt jedes Ende der Portal-Anmeldung (PLEND)
+    int       portalEndReason;  // 1 Internet erreicht, 2 Zeitlimit, 3 abgebrochen, 4 Netzwechsel; 0 solange seq == 0
     int       conn;
     wchar_t   why[768];
     int       nIf;
