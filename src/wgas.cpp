@@ -59,7 +59,8 @@ HANDLE g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmCa
 HANDLE g_stateEv[2];       // Ping-Pong-Signale "Global\WgAutoSwitchState[1]" fuer wgas-gui.exe
 ULONGLONG g_stateSeq;      // monotoner Zaehler; ev[seq & 1] ist gesetzt, ev[(seq+1) & 1] frei
 
-// Ausgabe: Konsole, oder im --gui-Modus Sammelpuffer fuer ein Meldungsfenster (--silent: nur Exitcode).
+// Ausgabe: Konsole, oder im --gui-Modus Sammelpuffer fuer ein Meldungsfenster (--silent: Puffer am Ende
+// als UTF-8 nach stdout, z. B. ins MSI-Protokoll ueber WixQuietExec).
 bool    g_guiMode;
 bool    g_silentMode;
 bool    g_hadError;        // Err/PrintError wurde benutzt -> Exitcode != 0, Meldungsfenster
@@ -2824,7 +2825,17 @@ int wmain(int argc, wchar_t** argv) {
         if (failed || g_hadWarning)
             MessageBoxW(nullptr, g_guiOut[0] ? g_guiOut : T(L"Unbekannter Fehler."), L"WG-AutoSwitch",
                         MB_OK | MB_SETFOREGROUND | (failed ? MB_ICONERROR : MB_ICONWARNING));
-    } else if (!g_silentMode && OwnsConsole()) {
+    } else if (g_silentMode) {
+        // Kein Fenster, keine Konsole noetig: gesammelte Ausgabe unveraendert an den Aufrufer.
+        HANDLE so = GetStdHandle(STD_OUTPUT_HANDLE);
+        const int wlen = static_cast<int>(wcslen(g_guiOut));
+        if (so && so != INVALID_HANDLE_VALUE && wlen > 0) {
+            static char utf8[sizeof g_guiOut / sizeof g_guiOut[0] * 3];
+            const int n = WideCharToMultiByte(CP_UTF8, 0, g_guiOut, wlen, utf8, static_cast<int>(sizeof utf8), nullptr, nullptr);
+            DWORD written = 0;
+            if (n > 0) WriteFile(so, utf8, static_cast<DWORD>(n), &written, nullptr);
+        }
+    } else if (OwnsConsole()) {
         Out(T(L"\nTaste druecken zum Schliessen ..."));
         _getwch();
     }
