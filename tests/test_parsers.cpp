@@ -194,6 +194,44 @@ static void TestConfigHealth() {
     CHECK(!WriteConfigText(w, text, _countof(text)));
 }
 
+// B2: leak_protection (Voreinstellung switching); geschrieben nur abweichend von der Voreinstellung.
+static void TestConfigLeak() {
+    Config c;
+    CHECK(LoadIniText(L"leak-none", L"[general]\r\ndefault_tunnel = wg-home\r\n", c));
+    CHECK(c.leakMode == LeakMode::Switching);
+    CHECK(LoadIniText(L"leak-off", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_protection = off\r\n", c));
+    CHECK(c.leakMode == LeakMode::Off);
+    CHECK(LoadIniText(L"leak-strict", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_protection = STRICT\r\n", c));
+    CHECK(c.leakMode == LeakMode::Strict);
+    CHECK(LoadIniText(L"leak-sw", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_protection = switching\r\n", c));
+    CHECK(c.leakMode == LeakMode::Switching);
+    CHECK(!LoadIniText(L"leak-bad", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_protection = on\r\n", c));
+    CHECK(!LoadIniText(L"leak-empty", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_protection =\r\n", c));
+    CHECK(!LoadIniText(L"leak-dup", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_protection = off\r\nleak_protection = strict\r\n", c));
+    CHECK(!LoadIniText(L"leak-unknown", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_guard = off\r\n", c));
+
+    Config w;
+    ResetConfig(w);
+    w.defaultTunnel = AddTunnel(w, L"wg-home");
+    wchar_t text[4096];
+    CHECK(WriteConfigText(w, text, _countof(text)));
+    CHECK(!ContainsI(text, L"leak_protection"));   // Voreinstellung: nicht schreiben (aeltere Versionen)
+    const LeakMode modes[2] = { LeakMode::Off, LeakMode::Strict };
+    for (LeakMode m : modes) {
+        w.leakMode = m;
+        CHECK(WriteConfigText(w, text, _countof(text)));
+        CHECK(ContainsI(text, L"leak_protection"));
+        wchar_t path[MAX_PATH], err[256];
+        MakeTempIni(path, _countof(path), L"leak-rt");
+        CHECK(WriteUtf16File(path, text, false));
+        CHECK(LoadConfig(path, c, err, _countof(err)));
+        DeleteFileW(path);
+        CHECK(c.leakMode == m);
+    }
+    w.leakMode = static_cast<LeakMode>(7);   // ungueltig
+    CHECK(!WriteConfigText(w, text, _countof(text)));
+}
+
 static void TestParseStatus() {
     wchar_t buf[2048];
     StrCopy(buf, _countof(buf),
@@ -296,6 +334,38 @@ static void TestParseStatusHealth() {
     ParseStatus(buf, m);
     CHECK(m.healthSeq == 0 && m.healthEvent == 0 && m.healthTunnel[0] == 0);
     CHECK(!m.fallbackActive && m.fallbackFrom[0] == 0);
+}
+
+// B2: GUARD <aktiv> <modus> <seq> <ereignis>.
+static void TestParseStatusGuard() {
+    wchar_t buf[512];
+    StatusModel m;
+    ZeroBytes(&m, sizeof m);
+
+    // Aelterer Dienst ohne GUARD: unbekannt, nicht aktiv, Voreinstellung des Modus
+    StrCopy(buf, _countof(buf), L"V\t2\nOPT\t2500\t0\t0\twg-home\n");
+    ParseStatus(buf, m);
+    CHECK(!m.guardKnown && !m.guardActive && m.guardSeq == 0 && m.guardEvent == 0);
+    CHECK(m.cfg.leakMode == LeakMode::Switching);
+
+    StrCopy(buf, _countof(buf), L"V\t2\nGUARD\t1\t2\t5\t1\n");
+    ParseStatus(buf, m);
+    CHECK(m.guardKnown && m.guardActive && m.cfg.leakMode == LeakMode::Strict);
+    CHECK(m.guardSeq == 5 && m.guardEvent == kGuardUnprotected);
+
+    StrCopy(buf, _countof(buf), L"V\t2\nGUARD\t0\t0\t0\t0\n");
+    ParseStatus(buf, m);
+    CHECK(m.guardKnown && !m.guardActive && m.cfg.leakMode == LeakMode::Off && m.guardSeq == 0);
+
+    // Ungueltiger Modus: Voreinstellung bleibt
+    StrCopy(buf, _countof(buf), L"V\t2\nGUARD\t0\t9\t1\t1\n");
+    ParseStatus(buf, m);
+    CHECK(m.cfg.leakMode == LeakMode::Switching && m.guardSeq == 1);
+
+    // Wiederverwendetes Modell wird zurueckgesetzt
+    StrCopy(buf, _countof(buf), L"V\t2\nCONN\t4\n");
+    ParseStatus(buf, m);
+    CHECK(!m.guardKnown && !m.guardActive && m.guardSeq == 0 && m.guardEvent == 0);
 }
 
 // Portal-Anmeldemodus: PLOGIN <Restsekunden> und PLEND <seq> <grund>.
@@ -710,10 +780,12 @@ int main() {
     TestConfigErrors();
     TestConfigCaptiveDefault();
     TestConfigHealth();
+    TestConfigLeak();
     TestParseStatus();
     TestParseStatusCaptiveTags();
     TestParseStatusPortalLogin();
     TestParseStatusHealth();
+    TestParseStatusGuard();
     TestReleaseJsonValid();
     TestReleaseJsonForeignZipSameArch();
     TestReleaseJsonOnlyForeign();

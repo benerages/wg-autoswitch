@@ -342,7 +342,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
     };
 
     static const wchar_t* const kGeneralKeys[] = { L"default_tunnel", L"debounce_ms", L"no_network", L"captive_portal",
-                                                   L"health_check", L"fallback_tunnel" };
+                                                   L"health_check", L"fallback_tunnel", L"leak_protection" };
     static const wchar_t* const kRuleKeys[] = { L"type", L"ssid", L"bssid", L"gateway_mac", L"dns_suffix", L"tunnel" };
 
     if (!LoadSection(fullPath, L"general", secBuf, err, errCap) ||
@@ -385,6 +385,13 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
         }
         c.fallbackTunnel = AddTunnel(c, v);
         if (c.fallbackTunnel < 0) { FormatBuf(err, errCap, T(L"Mehr als %d Tunnel."), kMaxTunnels); return done(false); }
+    }
+    // Schutz vor Datenlecks (B2)
+    if ((r = ReadKey(secBuf, L"leak_protection", v, 16)) != 0) {
+        if (r > 0 && StrIEq(v, L"switching")) c.leakMode = LeakMode::Switching;
+        else if (r > 0 && StrIEq(v, L"strict")) c.leakMode = LeakMode::Strict;
+        else if (r > 0 && StrIEq(v, L"off")) c.leakMode = LeakMode::Off;
+        else { FormatBuf(err, errCap, T(L"[general] leak_protection: switching, strict oder off.")); return done(false); }
     }
 
     const DWORD n = GetPrivateProfileSectionNamesW(names, kNamesBufChars, fullPath);
@@ -508,6 +515,9 @@ bool WriteConfigText(const Config& c, wchar_t* out, size_t cap) {
         if (c.fallbackTunnel < 0 || c.fallbackTunnel >= c.tunnelCount) return false;
         Appendf(out, cap, L"fallback_tunnel = %ls\r\n", c.tunnels[c.fallbackTunnel]);
     }
+    if (c.leakMode == LeakMode::Off) Appendf(out, cap, L"leak_protection = off\r\n");
+    else if (c.leakMode == LeakMode::Strict) Appendf(out, cap, L"leak_protection = strict\r\n");
+    else if (c.leakMode != LeakMode::Switching) return false;
     for (int i = 0; i < c.ruleCount; ++i) {
         const Rule& r = c.rules[i];
         if (!IsValidRuleName(r.name)) return false;
@@ -1214,6 +1224,9 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
     m.healthTunnel[0] = 0;
     m.fallbackActive = false;
     m.fallbackFrom[0] = 0;
+    m.guardKnown = m.guardActive = false;   // aeltere Dienste senden GUARD nicht
+    m.guardSeq = 0;
+    m.guardEvent = 0;
     m.snapOk = m.tunListOk = true;   // aeltere Dienste senden SNAP/TUNOK nicht
     m.conn = 0;
     ResetConfig(m.cfg);
@@ -1251,6 +1264,13 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
             m.healthSeq = static_cast<unsigned>(wcstoul(NextField(p), nullptr, 10));
             m.healthEvent = _wtoi(NextField(p));
             StrCopy(m.healthTunnel, _countof(m.healthTunnel), NextField(p));
+        } else if (StrEq(tag, L"GUARD")) {
+            m.guardKnown = true;
+            m.guardActive = _wtoi(NextField(p)) == 1;
+            const int mode = _wtoi(NextField(p));
+            if (mode >= 0 && mode <= 2) m.cfg.leakMode = static_cast<LeakMode>(mode);
+            m.guardSeq = static_cast<unsigned>(wcstoul(NextField(p), nullptr, 10));
+            m.guardEvent = _wtoi(NextField(p));
         } else if (StrEq(tag, L"FALLBACK")) {
             m.fallbackActive = _wtoi(NextField(p)) == 1;
             StrCopy(m.fallbackFrom, _countof(m.fallbackFrom), NextField(p));

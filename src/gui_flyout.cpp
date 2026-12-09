@@ -382,6 +382,7 @@ void BuildFlyState(FlyState& s) {
         // Ein Tunnel ist vorgesehen, laeuft aber nicht (Start fehlgeschlagen, Wiederholung steht aus, ...).
         const bool unprotected = !run && !paused && !manual && !g_m.captive && g_m.target[0];
         const TunInfo* target = g_m.target[0] ? FindTun(g_m.target) : nullptr;
+        const bool blocked = g_m.guardActive && !run && !paused;   // B2: Sperre aktiv, Tunnel steht noch nicht
         if (run) {
             s.card = fc::Blue;
             FormatBuf(s.head, _countof(s.head), T(L"Geschützt – %ls"), run->name);
@@ -392,6 +393,9 @@ void BuildFlyState(FlyState& s) {
         } else if (g_m.captive) {
             s.card = fc::Orange;
             StrCopy(s.head, _countof(s.head), T(L"Wartet auf Captive Portal"));
+        } else if (blocked) {
+            s.card = fc::Orange;
+            StrCopy(s.head, _countof(s.head), T(L"Schutz vor Datenlecks aktiv"));
         } else if (g_m.target[0] || manual || paused) {
             s.card = fc::Orange;   // ungeschuetzt: Warnfarbe, nicht das Grau von "Kein Tunnel noetig"
             StrCopy(s.head, _countof(s.head), T(L"Ungeschützt"));
@@ -418,6 +422,8 @@ void BuildFlyState(FlyState& s) {
             wchar_t t[32];
             FormatTimeUi(g_m.pausedUntil, t, _countof(t));
             FormatBuf(s.reason, _countof(s.reason), T(L"Automatik pausiert bis %ls. Danach entscheidet sie wieder selbst."), t);
+        } else if (blocked) {
+            StrCopy(s.reason, _countof(s.reason), T(L"Datenverkehr blockiert, bis der Tunnel steht."));
         } else if (manual) {
             StrCopy(s.reason, _countof(s.reason), run ? T(L"Von dir eingeschaltet. Beim nächsten Netzwechsel entscheidet wieder die Automatik.")
                                                       : T(L"Von dir ausgeschaltet. Beim nächsten Netzwechsel entscheidet wieder die Automatik."));

@@ -26,6 +26,8 @@ constexpr int kNoTunnel   = -1;   // "kein Tunnel"
 
 enum class IfKind : unsigned char { Other, Ethernet, Wifi, Mobile };
 enum class Connectivity : unsigned char { Unknown, None, Local, Constrained, Internet };
+// Schutz vor Datenlecks (B2), Werte wie in der Statuszeile GUARD: 0 aus, 1 beim Umschalten, 2 streng
+enum class LeakMode : unsigned char { Off = 0, Switching = 1, Strict = 2 };
 
 // Bewusst ohne Default-Member-Initialisierer: globale Instanzen landen so in .bss
 // statt als initialisierte Daten im Binary (Groessenziel < 100 KB).
@@ -58,6 +60,7 @@ struct Config {
     bool     captiveWait;                // captive_portal = wait
     bool     healthCheck;                // health_check = on -> toten Tunnel erkennen und neu starten
     int      fallbackTunnel;             // fallback_tunnel: Index oder kNoTunnel
+    LeakMode leakMode;                   // leak_protection = off|switching|strict
     int      tunnelCount;
     wchar_t  tunnels[kMaxTunnels][kNameLen];
     int      ruleCount;
@@ -88,6 +91,7 @@ inline void ResetConfig(Config& c) {
     c.captiveWait   = false;
     c.healthCheck   = true;
     c.fallbackTunnel = kNoTunnel;
+    c.leakMode      = LeakMode::Switching;
 }
 
 inline int StrLen(const wchar_t* s) { int n = 0; while (s[n]) ++n; return n; }
@@ -497,6 +501,57 @@ inline HealthAction HealthOnDead(int fails, bool canFallback) {
 inline unsigned long long HealthBackoffMs(int fails) {
     const int stage = fails - kHealthRestarts;   // 1, 2, 3, ...
     return stage <= 1 ? 60000ull : stage == 2 ? 300000ull : 900000ull;
+}
+
+// ------------------------------------------------------------ Schutz vor Datenlecks (B2)
+//
+// Ein WFP-Filtersatz ("Guard") sperrt in nicht vertrauten Netzen allen Verkehr ausser Infrastruktur
+// (Loopback, DHCP, DNS zum Netz, IPv6-Nachbarerkennung), wireguard.exe und dem laufenden Tunnel-Adapter.
+//   switching: nur waehrend des Umschaltens zu einem Tunnel, hoechstens kGuardSwitchMs; laeuft der Tunnel
+//              dann noch nicht, wird der Schutz aufgehoben (Ereignis "ungeschuetzt").
+//   strict:    immer, wenn die Entscheidung ein Tunnel ist - auch waehrend der Tunnel laeuft (dann ist
+//              der Tunnel-Adapter freigegeben) und wenn er ausfaellt; ohne Zeitgrenze.
+// Pause, manuelles Trennen (Soll leer) und die Portal-Anmeldung heben ihn immer auf.
+
+constexpr unsigned long long kGuardSwitchMs = 30000;
+
+struct GuardInput {
+    LeakMode mode;
+    bool     wantTunnel;   // Soll ist ein Tunnel (leer: vertrautes Netz, kein Netz, Captive-Wartezeit, manuell getrennt)
+    bool     untrusted;    // die automatische Entscheidung fuer das Netz ist ein Tunnel
+    bool     tunnelUp;     // der Soll-Tunnel laeuft
+    bool     paused;
+    bool     manualOff;    // manuell getrennt
+    bool     portal;       // Portal-Anmeldung (deren eigene Filter haben Vorrang)
+    bool     switching;    // Umschaltung zum Tunnel laeuft (nur switching)
+    bool     capExpired;   // Zeitgrenze der Umschaltung abgelaufen
+};
+
+struct GuardWant {
+    bool on;             // Filtersatz aktiv
+    bool tunnelPermit;   // Tunnel-Adapter (LUID) freigeben
+};
+
+inline GuardWant GuardDecide(const GuardInput& in) {
+    GuardWant w{ false, false };
+    if (in.mode == LeakMode::Off || in.paused || in.portal || in.manualOff || !in.wantTunnel || !in.untrusted)
+        return w;
+    if (in.mode == LeakMode::Strict) {
+        w.on = true;
+        w.tunnelPermit = in.tunnelUp;
+        return w;
+    }
+    // switching: nur bis der Tunnel laeuft, hoechstens bis zur Zeitgrenze
+    w.on = in.switching && !in.capExpired && !in.tunnelUp;
+    return w;
+}
+
+// Beginnt eine Umschaltung (nur switching)? cappedHere: in diesem Netz ist die Zeitgrenze schon einmal
+// abgelaufen, ohne dass der Tunnel lief - dann keine neue Sperre bis zum naechsten Netzwechsel (sonst
+// sperrte jede Startwiederholung erneut bis zu 30 s).
+inline bool GuardBeginSwitch(LeakMode mode, bool wantTunnel, bool untrusted, bool tunnelUp, bool paused, bool portal,
+                             bool cappedHere) {
+    return mode == LeakMode::Switching && wantTunnel && untrusted && !tunnelUp && !paused && !portal && !cappedHere;
 }
 
 } // namespace wgas

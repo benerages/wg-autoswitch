@@ -420,6 +420,86 @@ int main() {
         CHECK(HealthBackoffMs(50) == 900000ull);
     }
 
+    // Schutz vor Datenlecks (B2): Voreinstellung
+    {
+        Config c;
+        ResetConfig(c);
+        CHECK(c.leakMode == LeakMode::Switching);
+        CHECK(static_cast<int>(LeakMode::Off) == 0 && static_cast<int>(LeakMode::Switching) == 1 &&
+              static_cast<int>(LeakMode::Strict) == 2);   // Werte der Statuszeile GUARD
+    }
+
+    // Schutz vor Datenlecks: GuardDecide
+    {
+        // Grundfall: fremdes Netz, Tunnel gewollt, laeuft noch nicht, Umschaltung laeuft
+        GuardInput b{ LeakMode::Switching, true, true, false, false, false, false, true, false };
+        GuardInput in = b;
+        GuardWant w = GuardDecide(in);
+        CHECK(w.on && !w.tunnelPermit);
+        // switching: Tunnel laeuft -> aus
+        in = b; in.tunnelUp = true;
+        CHECK(!GuardDecide(in).on);
+        // switching: Zeitgrenze abgelaufen -> aus (Tunnel laeuft noch nicht)
+        in = b; in.capExpired = true;
+        CHECK(!GuardDecide(in).on);
+        // switching: keine Umschaltung -> aus
+        in = b; in.switching = false;
+        CHECK(!GuardDecide(in).on);
+        // vertrautes Netz / kein Tunnel gewollt -> aus (beide Modi)
+        in = b; in.wantTunnel = false;
+        CHECK(!GuardDecide(in).on);
+        in.mode = LeakMode::Strict;
+        CHECK(!GuardDecide(in).on);
+        // manuell verbunden in einem vertrauten Netz: keine Sperre (beide Modi)
+        in = b; in.untrusted = false;
+        CHECK(!GuardDecide(in).on);
+        in.mode = LeakMode::Strict;
+        CHECK(!GuardDecide(in).on);
+        // Pause, manuelles Trennen, Portal-Anmeldung heben immer auf (beide Modi)
+        for (int m = 1; m <= 2; ++m) {
+            const LeakMode mode = static_cast<LeakMode>(m);
+            in = b; in.mode = mode; in.paused = true;
+            CHECK(!GuardDecide(in).on);
+            in = b; in.mode = mode; in.manualOff = true;
+            CHECK(!GuardDecide(in).on);
+            in = b; in.mode = mode; in.portal = true;
+            CHECK(!GuardDecide(in).on);
+        }
+        // off: nie
+        in = b; in.mode = LeakMode::Off;
+        CHECK(!GuardDecide(in).on);
+        // strict: an, solange der Tunnel startet (ohne Freigabe), auch ohne Umschaltung
+        in = b; in.mode = LeakMode::Strict; in.switching = false;
+        w = GuardDecide(in);
+        CHECK(w.on && !w.tunnelPermit);
+        // strict: Tunnel laeuft -> an, mit Freigabe des Tunnel-Adapters
+        in.tunnelUp = true;
+        w = GuardDecide(in);
+        CHECK(w.on && w.tunnelPermit);
+        // strict: keine Zeitgrenze
+        in.tunnelUp = false; in.switching = true; in.capExpired = true;
+        w = GuardDecide(in);
+        CHECK(w.on && !w.tunnelPermit);
+        // switching braucht nie die Freigabe (aus, sobald der Tunnel laeuft)
+        in = b;
+        CHECK(!GuardDecide(in).tunnelPermit);
+    }
+
+    // Schutz vor Datenlecks: Beginn einer Umschaltung
+    {
+        const LeakMode S = LeakMode::Switching;
+        CHECK(GuardBeginSwitch(S, true, true, false, false, false, false));
+        CHECK(!GuardBeginSwitch(LeakMode::Strict, true, true, false, false, false, false));   // strict: ohne Zeitgrenze
+        CHECK(!GuardBeginSwitch(LeakMode::Off, true, true, false, false, false, false));
+        CHECK(!GuardBeginSwitch(S, false, true, false, false, false, false));   // kein Tunnel gewollt
+        CHECK(!GuardBeginSwitch(S, true, false, false, false, false, false));   // vertrautes Netz
+        CHECK(!GuardBeginSwitch(S, true, true, true, false, false, false));     // Tunnel laeuft schon
+        CHECK(!GuardBeginSwitch(S, true, true, false, true, false, false));     // Pause
+        CHECK(!GuardBeginSwitch(S, true, true, false, false, true, false));     // Portal-Anmeldung
+        CHECK(!GuardBeginSwitch(S, true, true, false, false, false, true));     // Zeitgrenze in diesem Netz abgelaufen
+        CHECK(kGuardSwitchMs == 30000ull);
+    }
+
     std::printf("%d Pruefungen, %d Fehler\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }

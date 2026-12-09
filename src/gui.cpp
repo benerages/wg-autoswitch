@@ -51,6 +51,8 @@ bool       g_portalEndKnown;             // portalEndSeq schon einmal gesehen (e
 unsigned   g_lastPortalEnd;              // zuletzt gesehenes portalEndSeq
 bool       g_healthKnown;                // healthSeq schon einmal gesehen (erster Stand nach dem Start: kein Hinweis)
 unsigned   g_lastHealthSeq;              // zuletzt gesehenes healthSeq (Tunnel-Ueberwachung)
+bool       g_guardSeqKnown;              // guardSeq schon einmal gesehen (erster Stand nach dem Start: kein Hinweis)
+unsigned   g_lastGuardSeq;               // zuletzt gesehenes guardSeq (Schutz vor Datenlecks)
 bool       g_iconic;                     // Hauptfenster minimiert
 int        g_balloon;                    // letzter Tray-Hinweis: 0 keiner, 1 Update, 2 Captive Portal/Tunnel-Ueberwachung
 
@@ -108,7 +110,8 @@ bool    g_filling;
 wchar_t g_ruleErr[320];
 int     g_info;          // Hinweisbalken auf der Seite Tunnel: 0 keiner, 1 Problem, 2 Hinweis
 RECT    g_rcTile, g_rcHead, g_rcDefCard, g_rcListCard, g_rcDetail, g_rcOptCard, g_rcNetCard, g_rcBar, g_rcLogCard;
-constexpr int kOptRows = 5;   // Verhalten: ohne Netz, Captive Portal, Wartezeit, Ueberwachung, Ersatztunnel
+constexpr int kOptRows = 6;   // Verhalten: ohne Netz, Captive Portal, Wartezeit, Ueberwachung, Ersatztunnel, Leak-Schutz
+constexpr int kLeakComboW = 230;   // Auswahlliste "Schutz vor Datenlecks" (unskaliert)
 RECT    g_rcIntro, g_rcInfo, g_rcTunCard, g_rcOptRows[kOptRows], g_rcNetHead;
 
 const int kTunnelIds[] = { IDC_IMPORT, IDC_CLIP, IDC_TUNLIST };
@@ -117,7 +120,7 @@ const int kInfoIds[]   = { IDC_STATUS, IDC_INSTALL, IDC_AUTO };
 const int kRuleIds[]   = { IDC_DEFLBL, IDC_DEFAULT, IDC_RULES, IDC_RNEW, IDC_TRUST, IDC_RUP, IDC_RDOWN };
 const int kDetailIds[] = { IDC_RDEL, IDC_L_NAME, IDC_F_NAME, IDC_L_TYPE, IDC_F_TYPE, IDC_L_SSID, IDC_F_SSID,
                            IDC_L_BSSID, IDC_F_BSSID, IDC_L_MAC, IDC_F_MAC, IDC_L_DNS, IDC_F_DNS, IDC_L_TUNNEL, IDC_F_TUNNEL };
-const int kOptIds[]    = { IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_HEALTH, IDC_FALLBACK };
+const int kOptIds[]    = { IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_HEALTH, IDC_FALLBACK, IDC_LEAK };
 const int kLogIds[]    = { IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN };
 
 const IfKind kKinds[4] = { IfKind::Ethernet, IfKind::Wifi, IfKind::Mobile, IfKind::Other };
@@ -1039,6 +1042,15 @@ void FillOptions() {
     const bool hasFb = g_edit.fallbackTunnel >= 0 && g_edit.fallbackTunnel < g_edit.tunnelCount;
     FillTunnelChoices(Item(IDC_FALLBACK), g_edit, true, hasFb ? g_edit.tunnels[g_edit.fallbackTunnel] : nullptr,
                       T(L"Kein Ersatztunnel"));
+    // Schutz vor Datenlecks: Eintraege in der Reihenfolge von LeakMode (0 aus, 1 beim Umschalten, 2 streng)
+    HWND leak = Item(IDC_LEAK);
+    if (SendMessageW(leak, CB_GETCOUNT, 0, 0) != 3) {
+        SendMessageW(leak, CB_RESETCONTENT, 0, 0);
+        SendMessageW(leak, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(T(L"Aus")));
+        SendMessageW(leak, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(T(L"Beim Umschalten (empfohlen)")));
+        SendMessageW(leak, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(T(L"Streng")));
+    }
+    SendMessageW(leak, CB_SETCURSEL, static_cast<WPARAM>(g_edit.leakMode), 0);
     wchar_t v[16];
     FormatSeconds(g_edit.debounceMs, v, _countof(v));
     g_filling = true;
@@ -1159,7 +1171,8 @@ void UpdateButtons() {
     EnableWindow(Item(IDC_RNEW), !locked && !full);
     EnableWindow(Item(IDC_TRUST), !locked && !full && conn && g_m.nIf > 0 && TrustCandidate(nullptr) >= 0);
     static const int kEditIds[] = { IDC_DEFAULT, IDC_RDEL, IDC_F_NAME, IDC_F_TYPE, IDC_F_SSID, IDC_F_BSSID, IDC_F_MAC,
-                                    IDC_F_DNS, IDC_F_TUNNEL, IDC_NONET, IDC_CAPTIVE, IDC_DEBOUNCE, IDC_HEALTH };
+                                    IDC_F_DNS, IDC_F_TUNNEL, IDC_NONET, IDC_CAPTIVE, IDC_DEBOUNCE, IDC_HEALTH,
+                                    IDC_LEAK };
     for (int id : kEditIds) EnableWindow(Item(id), !locked);
     // Ersatztunnel nur mit Ueberwachung (ohne sie erkennt der Dienst keinen Ausfall)
     EnableWindow(Item(IDC_FALLBACK), !locked && SendMessageW(Item(IDC_HEALTH), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1228,13 +1241,15 @@ void UpdateUi() {
 // Texte der Seite "Verhalten" bzw. "Regeln", die umbrechen (Layout und Zeichnen muessen dieselben verwenden).
 const wchar_t* OptTitle(int i) {
     return i == 0 ? T(L"Ohne Netz Tunnel an") : i == 1 ? T(L"Captive Portal abwarten (max. 5 Min.)")
-         : i == 3 ? T(L"Tunnel überwachen und bei Ausfall neu starten") : i == 4 ? T(L"Ersatztunnel") : nullptr;
+         : i == 3 ? T(L"Tunnel überwachen und bei Ausfall neu starten") : i == 4 ? T(L"Ersatztunnel")
+         : i == 5 ? T(L"Schutz vor Datenlecks") : nullptr;
 }
 const wchar_t* OptDesc(int i) {
     return i == 0 ? T(L"Normalerweise aus: ohne Netz bleibt der Tunnel aus und spart Strom.")
          : i == 1 ? T(L"Im Hotel oder Zug bleibt der Tunnel bis zur Anmeldung im Browser aus – höchstens 5 Minuten, danach ist er wieder an.")
          : i == 3 ? T(L"Kommt 30 Sekunden lang nichts an, obwohl gesendet wird, startet der Dienst den Tunnel neu.")
          : i == 4 ? T(L"Wird verwendet, wenn der Tunnel nach zwei Neustarts weiter nicht antwortet – bis zum nächsten Netzwechsel.")
+         : i == 5 ? T(L"Sperrt in fremden Netzen alles außer dem Tunnel, bis er steht (höchstens 30 Sekunden). Streng: immer, auch wenn er ausfällt.")
                   : T(L"Verhindert Hin- und Herschalten beim Wechsel zwischen Access Points oder beim Andocken.");
 }
 const wchar_t* NetIntro() {
@@ -1337,6 +1352,7 @@ void Layout() {
     Move(IDC_DEBOUNCE, x + w - S(18) - S(80) - S(8) - S(70), g_rcOptRows[2].top + S(18), S(70), S(30));
     Move(IDC_HEALTH, cbx, g_rcOptRows[3].top + S(22), S(24), S(24));
     Move(IDC_FALLBACK, x + w - S(18) - S(170), g_rcOptRows[4].top + S(18), S(170), S(240));
+    Move(IDC_LEAK, x + w - S(18) - S(kLeakComboW), g_rcOptRows[5].top + S(18), S(kLeakComboW), S(240));
     {
         const int ih = TextHeight(g_font, w, NetIntro());
         g_rcNetHead = { x, g_rcOptCard.bottom + S(18), x + w, g_rcOptCard.bottom + S(18) + S(32) + (ih > S(22) ? ih : S(22)) };
@@ -1480,7 +1496,8 @@ void PaintMain(HDC dc, const RECT& client) {
             const RECT& row = g_rcOptRows[i];
             if (i > 0) { const RECT line = { row.left + 1, row.top, row.right - 1, row.top + 1 }; FillRectColor(dc, line, fc::Divider); }
             if (const wchar_t* title = OptTitle(i)) {
-                const int titleRight = i == 4 ? row.right - S(18) - S(170) - S(12) : row.right - S(80);   // 4: Auswahlliste rechts
+                const int titleRight = i == 4 ? row.right - S(18) - S(170) - S(12)   // 4, 5: Auswahlliste rechts
+                                     : i == 5 ? row.right - S(18) - S(kLeakComboW) - S(12) : row.right - S(80);
                 r = { row.left + S(18), row.top + S(12), titleRight, row.top + S(34) };
                 DrawTextIn(dc, g_font, fc::Text, r, title, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
@@ -1692,6 +1709,7 @@ void CreateMainControls() {
     SendMessageW(Item(IDC_DEBOUNCE), EM_SETLIMITTEXT, 6, 0);
     Ctl(g_main, WC_BUTTONW, T(L"Tunnel überwachen und bei Ausfall neu starten"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_HEALTH);
     Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_FALLBACK);
+    Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_LEAK);
 
     Ctl(g_main, WC_BUTTONW, T(L"In der Ereignisanzeige öffnen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_LOG_OPEN);
     const DWORD lvStyle = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP;
@@ -1843,6 +1861,8 @@ void ApplyConfig() {
     g_edit.noNetworkOn = SendMessageW(Item(IDC_NONET), BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_edit.captiveWait = SendMessageW(Item(IDC_CAPTIVE), BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_edit.healthCheck = SendMessageW(Item(IDC_HEALTH), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const LRESULT leakSel = SendMessageW(Item(IDC_LEAK), CB_GETCURSEL, 0, 0);
+    g_edit.leakMode = leakSel == 0 ? LeakMode::Off : leakSel == 2 ? LeakMode::Strict : LeakMode::Switching;
     wchar_t fb[kNameLen] = L"";   // Ersatztunnel; Eintrag 0 = keiner
     const LRESULT fbSel = SendMessageW(Item(IDC_FALLBACK), CB_GETCURSEL, 0, 0);
     if (fbSel > 0) {
@@ -2055,7 +2075,7 @@ void OnMainCommand(WPARAM wp, LPARAM lp) {
     case IDC_NONET: case IDC_CAPTIVE: case IDC_HEALTH:
         if (code == BN_CLICKED) { g_dirty = true; UpdateButtons(); }
         return;
-    case IDC_FALLBACK:
+    case IDC_FALLBACK: case IDC_LEAK:
         if (code == CBN_SELCHANGE) { g_dirty = true; UpdateButtons(); }
         return;
     default:
@@ -2140,6 +2160,18 @@ void OnStatusResult(StatusResult* r) {
         }
         g_healthKnown = true;
         g_lastHealthSeq = g_m.healthSeq;
+        // Schutz vor Datenlecks (B2): Hinweis je neuem Ereignis, nicht fuer den Stand beim Start der Oberflaeche.
+        if (g_guardSeqKnown && g_m.guardSeq > g_lastGuardSeq && g_m.guardEvent == kGuardUnprotected) {
+            wchar_t text[256];
+            if (g_m.target[0])
+                FormatBuf(text, _countof(text), T(L"Tunnel %ls steht nach 30 Sekunden noch nicht – die Sperre ist aufgehoben, der Datenverkehr ist ungeschützt."),
+                          g_m.target);
+            else
+                StrCopy(text, _countof(text), T(L"Der Tunnel steht nach 30 Sekunden noch nicht – die Sperre ist aufgehoben, der Datenverkehr ist ungeschützt."));
+            ShowBalloon(2, kTitle, text);
+        }
+        g_guardSeqKnown = true;
+        g_lastGuardSeq = g_m.guardSeq;
         g_lastPortal = g_m.portal;
         g_lastCaptiveTo = g_m.captiveExpired;
     }
@@ -2239,7 +2271,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // Mindestgroesse hoechstens so gross wie die Arbeitsflaeche (z. B. Full HD mit 150 %): die Leiste
         // "Uebernehmen" am unteren Rand muss immer erreichbar bleiben.
         MINMAXINFO* mm = reinterpret_cast<MINMAXINFO*>(lp);
-        int minW = S(940), minH = S(760);
+        int minW = S(940), minH = S(830);
         MONITORINFO mi;
         ZeroMemory(&mi, sizeof mi);
         mi.cbSize = sizeof mi;
