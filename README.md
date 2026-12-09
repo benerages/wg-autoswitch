@@ -1,6 +1,23 @@
-# WG-AutoSwitch
+<h1 align="center">WG-AutoSwitch</h1>
 
-[![Downloads](https://img.shields.io/github/downloads/benerages/wg-autoswitch/total?label=downloads)](https://github.com/benerages/wg-autoswitch/releases) [![Latest release](https://img.shields.io/github/v/release/benerages/wg-autoswitch?label=release)](https://github.com/benerages/wg-autoswitch/releases/latest)
+<p align="center">
+  <strong>Automatic WireGuard tunnel switching for Windows 11.</strong><br />
+  Tunnel off in trusted networks, on everywhere else, with no clicks.
+</p>
+
+<p align="center">
+  <a href="https://github.com/benerages/wg-autoswitch/releases/latest">
+    <img src="https://img.shields.io/github/v/release/benerages/wg-autoswitch?style=for-the-badge&label=Download&labelColor=221f1d&color=4a90d9" alt="Download the latest release" />
+  </a>
+  <a href="https://github.com/benerages/wg-autoswitch/releases">
+    <img src="https://img.shields.io/github/downloads/benerages/wg-autoswitch/total?style=for-the-badge&label=Downloads&labelColor=221f1d&color=5ec8a4&logo=github&logoColor=ffffff" alt="Total downloads" />
+  </a>
+  <a href="https://buymeacoffee.com/benerages">
+    <img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdc00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=141212" alt="Buy Me a Coffee" />
+  </a>
+</p>
+
+---
 
 A small native companion for **WireGuard for Windows** that turns your tunnel on and off automatically depending on the network you are connected to. Built for Windows 11 on ARM64 (Snapdragon, Surface), and runs just as well on x64. Inspired by [WG Tunnel](https://github.com/wgtunnel/desktop).
 
@@ -93,7 +110,7 @@ Updating WireGuard needs no action.
 - Rules are edited directly in the window (list + form, no dialog); every input is checked immediately. *From current network* (or *Save as trusted* in the flyout) creates a rule with one click; empty fields mean “any”. Changes take effect with *Apply*; *Discard* reverts them.
 - Page *Tunnels*: one row per tunnel with what it is used for and its traffic; click a row for *Connect*/*Disconnect*, *Edit* and *Remove*. A notice bar appears only when something needs attention (service missing, automation paused or switched by hand).
 - Ordered rule list (first match wins) and a default tunnel for unknown networks
-- **Sign in to portal** (hotel and train Wi-Fi): from the tray flyout, the tray menu or `wgas portal`. For at most 5 minutes the tunnel is off and a Windows Filtering Platform rule set lets only Microsoft Edge onto the network; Edge opens the login page. The mode ends by itself as soon as the internet is reachable, after 5 minutes or when the network changes, or with *End portal sign-in* / `wgas portal stop`; then the tunnel comes back on and the filters are removed (they are also removed automatically if the service stops). See [Captive portals](#captive-portals).
+- **Sign in to portal** (hotel and train Wi-Fi): from the tray flyout, the tray menu or `wgas portal`. For at most 5 minutes the tunnel is off and a Windows Filtering Platform rule set lets only the browser onto the network: your default browser if it is a known browser installed for all users, otherwise Microsoft Edge. It opens the login page in a private window. The mode ends by itself as soon as the internet is reachable, after 5 minutes or when the network changes, or with *End portal sign-in* / `wgas portal stop`; then the tunnel comes back on and the filters are removed (they are also removed automatically if the service stops). See [Captive portals](#captive-portals).
 - Options: keep tunnel on without network, wait for captive portal login (off by default; holds the tunnel off for all programs for at most 5 minutes), wait time after a network change (debounce, default 2.5 s, so roaming or docking does not toggle the tunnel)
 - Manual switching holds until the next real network change. Roaming between access points of the same Wi-Fi does not count as a change.
 - Pause for 15 minutes, 1 hour or 8 hours
@@ -121,7 +138,7 @@ Intentionally not included: AmneziaWG and proxy mode, which would need a separat
 | No network | no tunnel (saves battery), unless *keep tunnel on without network* is set |
 | Ethernet and Wi-Fi at the same time | no tunnel only if **all** networks say *no tunnel*; on conflicting rules, default tunnel |
 | State unclear, configuration invalid or file permissions unsafe | fail-safe: default tunnel on |
-| Captive portal (hotel, train) | tunnel stays on and the tray app suggests *Sign in to portal* (only Edge gets network access, at most 5 minutes). Optional *Wait for captive portal*: tunnel off for all programs until Windows reports internet access, for at most 5 minutes |
+| Captive portal (hotel, train) | tunnel stays on and the tray app suggests *Sign in to portal* (only the browser gets network access, at most 5 minutes). Optional *Wait for captive portal*: tunnel off for all programs until Windows reports internet access, for at most 5 minutes |
 | Tunnel fails to start | one event log entry, retries after 30 s, 2 min and 10 min |
 
 A **trusted network** (no tunnel) needs the gateway MAC **plus** a DNS suffix, SSID or BSSID. A Wi-Fi name alone can be spoofed by anyone.
@@ -133,13 +150,13 @@ Hotel and train Wi-Fi often show a login page first. Windows reports this as *li
 While portal sign-in is active (at most 5 minutes):
 
 - The WireGuard tunnel is off. A dynamic Windows Filtering Platform rule set blocks all network traffic except:
-  - Microsoft Edge (the installed `msedge.exe`, found by the service in `Program Files`),
+  - the browser: your default browser if it is Edge, Chrome, Brave, Vivaldi, Firefox, LibreWolf or Waterfox installed for all users under `Program Files`, otherwise Microsoft Edge. A browser installed only for your account (for example under `AppData`) is not used, because any program could put a file with that name there,
   - DHCP, DNS to the DNS servers of the current network, IPv6 neighbour and router discovery, loopback,
   - the WireGuard service (so the tunnel can come back at once),
   - the WG-AutoSwitch service's connectivity check (`http://www.msftconnecttest.com/connecttest.txt`, every 5 seconds).
 - It ends as soon as the check succeeds, after 5 minutes, when you move to another network, or with *End portal sign-in* / `wgas portal stop`. The tunnel is started first, then the filters are removed. The filters belong to the service's session, so they also disappear if the service stops or crashes.
-- Honest limits: every Edge window, including your normal profile and its extensions, can reach the network during those minutes. DNS lookups of other programs reach the hotspot's DNS server (their connections stay blocked).
-- Fallback without Edge: switch the tunnel off (*Switch tunnel off* / *Disconnect*), log in with any browser, then choose *Back to automatic*. Until then all programs use the open network without the tunnel.
+- Honest limits: every window of that browser, including your normal profile and its extensions, can reach the network during those minutes. DNS lookups of other programs reach the hotspot's DNS server (their connections stay blocked).
+- Fallback without a suitable browser (not even Edge): switch the tunnel off (*Switch tunnel off* / *Disconnect*), log in with any browser, then choose *Back to automation*. Until then all programs use the open network without the tunnel.
 
 The option *Wait for captive portal* (off by default) is the older, coarser alternative: it keeps the tunnel off for **all** programs while Windows reports a captive portal, for at most 5 minutes per network.
 
@@ -153,7 +170,7 @@ The option *Wait for captive portal* (off by default) is the older, coarser alte
 | `wgas check` / `reload` | validate or apply `config.ini` (admin) |
 | `wgas connect <tunnel>` / `disconnect` / `auto` | switch manually, or hand control back to the automation |
 | `wgas pause <min>` / `resume` | pause or resume the automation |
-| `wgas portal` / `portal stop` | start portal sign-in (only Edge gets network access for at most 5 minutes; Edge is opened) or end it early |
+| `wgas portal` / `portal stop` | start portal sign-in (only the browser gets network access for at most 5 minutes; it opens in a private window) or end it early |
 | `wgas version` | show the version |
 
 Configuration file: `%ProgramData%\WgAutoSwitch\config.ini` (normally edited through the GUI; see `config.example.ini`).

@@ -464,7 +464,7 @@ void BuildFlyState(FlyState& s) {
                 s.actionCmd = 2;
             }
         }
-        // Captive Portal: Anmeldung, bei der nur Edge kurz Netzzugang erhaelt (ersetzt "Trennen" usw.).
+        // Captive Portal: Anmeldung, bei der nur der Browser kurz Netzzugang erhaelt (ersetzt "Trennen" usw.).
         if (PortalLoginActive()) {
             const int left = PortalLoginLeft();
             s.card = fc::Orange;
@@ -473,13 +473,13 @@ void BuildFlyState(FlyState& s) {
             wchar_t line[96];
             FormatBuf(line, _countof(line), T(L"Portal-Anmeldung – noch %d:%02d"), left / 60, left % 60);
             FormatBuf(s.reason, _countof(s.reason), L"%ls. %ls", line,
-                      T(L"Nur Microsoft Edge hat Netzzugang, der Tunnel ist so lange aus."));
+                      T(L"Nur der Browser hat Netzzugang, der Tunnel ist so lange aus."));
             StrCopy(s.action, _countof(s.action), T(L"Portal-Anmeldung beenden"));
             s.actionCmd = 7;
             s.actionOutline = false;
         } else if (g_m.portal) {
             StrCopy(s.reason, _countof(s.reason),
-                    T(L"Captive Portal erkannt. Zum Anmelden erhält nur Microsoft Edge für höchstens 5 Minuten Netzzugang."));
+                    T(L"Captive Portal erkannt. Zum Anmelden erhält nur dein Browser für höchstens 5 Minuten Netzzugang."));
             StrCopy(s.action, _countof(s.action), T(L"Im Portal anmelden"));
             s.actionCmd = 6;
             s.actionOutline = false;

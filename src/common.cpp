@@ -4,6 +4,7 @@
 #include <softpub.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
+#include <shlwapi.h>
 
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "wintrust.lib")
@@ -12,6 +13,7 @@
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "wlanapi.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shlwapi.lib")
 
 namespace wgas {
 
@@ -1487,6 +1489,80 @@ const wchar_t* NativeArch() {
 #else
     return L"x64";
 #endif
+}
+
+// =====================================================================================
+// Portal-Anmeldung: Browser
+namespace {
+struct KnownBrowser { const wchar_t* exe; PortalBrowser kind; };
+constexpr KnownBrowser kKnownBrowsers[] = {
+    { L"msedge.exe",    PortalBrowser::Edge },
+    { L"chrome.exe",    PortalBrowser::Chromium },
+    { L"brave.exe",     PortalBrowser::Chromium },
+    { L"vivaldi.exe",   PortalBrowser::Chromium },
+    { L"firefox.exe",   PortalBrowser::Firefox },
+    { L"librewolf.exe", PortalBrowser::Firefox },
+    { L"waterfox.exe",  PortalBrowser::Firefox },
+};
+} // namespace
+
+PortalBrowser PortalBrowserKind(const wchar_t* path) {
+    if (!path) return PortalBrowser::Unknown;
+    const wchar_t* base = path;
+    for (const wchar_t* p = path; *p; ++p)
+        if (*p == L'\\' || *p == L'/') base = p + 1;
+    for (const KnownBrowser& k : kKnownBrowsers)
+        if (StrIEq(base, k.exe)) return k.kind;
+    return PortalBrowser::Unknown;
+}
+
+bool DefaultBrowserPath(wchar_t* out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = 0;
+    if (cap > MAX_PATH) cap = MAX_PATH;
+    DWORD cch = static_cast<DWORD>(cap);
+    const HRESULT hr = AssocQueryStringW(ASSOCF_IS_PROTOCOL | ASSOCF_NOTRUNCATE, ASSOCSTR_EXECUTABLE, L"https",
+                                         L"open", out, &cch);
+    if (FAILED(hr) || !out[0]) { out[0] = 0; return false; }
+    return true;
+}
+
+bool PortalBrowserCmdLine(const wchar_t* path, wchar_t* out, size_t cap) {
+    switch (PortalBrowserKind(path)) {
+    case PortalBrowser::Edge:     return FormatExact(out, cap, L"\"%ls\" --inprivate --new-window %ls", path, kPortalUrl);
+    case PortalBrowser::Chromium: return FormatExact(out, cap, L"\"%ls\" --incognito --new-window %ls", path, kPortalUrl);
+    case PortalBrowser::Firefox:  return FormatExact(out, cap, L"\"%ls\" -private-window %ls", path, kPortalUrl);
+    case PortalBrowser::Unknown:  break;
+    }
+    return false;
+}
+
+bool LaunchPortalBrowser(const wchar_t* path, DWORD& err) {
+    err = ERROR_BAD_PATHNAME;
+    // Nur Laufwerkspfade wie C:\... (keine UNC-, Geraete- oder relativen Pfade)
+    if (!path || !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) ||
+        path[1] != L':' || path[2] != L'\\')
+        return false;
+    const DWORD attr = GetFileAttributesW(path);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        err = ERROR_FILE_NOT_FOUND;
+        return false;
+    }
+    wchar_t cmd[MAX_PATH + 128];
+    if (!PortalBrowserCmdLine(path, cmd, _countof(cmd))) return false;
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof pi);
+    if (!CreateProcessW(path, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        err = GetLastError();
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    err = NO_ERROR;
+    return true;
 }
 
 } // namespace wgas

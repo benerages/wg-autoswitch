@@ -197,7 +197,7 @@ void  FormatTimeUi(ULONGLONG fileTime, wchar_t* out, size_t cap);
 const TunInfo* FindTun(const wchar_t* name);
 bool  CommandBusy();
 bool  StatusKnown();      // mindestens eine Statusabfrage ist abgeschlossen
-// Portal-Anmeldung (nur Edge hat Netzzugang, Tunnel aus): aktiv laut Dienst; Restzeit in Sekunden,
+// Portal-Anmeldung (nur der Browser hat Netzzugang, Tunnel aus): aktiv laut Dienst; Restzeit in Sekunden,
 // lokal heruntergezaehlt seit der letzten Statusabfrage. Start/Stopp laufen ueber den Befehls-Thread.
 bool  PortalLoginActive();
 int   PortalLoginLeft();

@@ -1,7 +1,7 @@
 #pragma once
-// portal_fw.h - Portal-Anmeldemodus (nur wgas.exe): WFP-Filter, Edge-Pfad, Internet-Probe.
+// portal_fw.h - Portal-Anmeldemodus (nur wgas.exe): WFP-Filter, Browser-Pfad, Internet-Probe.
 //
-// Waehrend der Portal-Anmeldung ist der Tunnel aus, und ein WFP-Filtersatz laesst nur Microsoft Edge
+// Waehrend der Portal-Anmeldung ist der Tunnel aus, und ein WFP-Filtersatz laesst nur den Browser
 // (plus Loopback, DHCP, DNS zu den DNS-Servern des Netzes, IPv6-Nachbarerkennung, wireguard.exe und die
 // Konnektivitaetsprobe von wgas.exe ueber TCP 80) ins Netz. Die Filter liegen in einer DYNAMISCHEN
 // WFP-Sitzung: Sie verschwinden, sobald das Handle geschlossen wird oder der Dienstprozess endet.
@@ -11,13 +11,14 @@ namespace wgas {
 
 constexpr DWORD kPortalProbeMs = 5000;   // Abstand der Internet-Proben waehrend der Portal-Anmeldung
 
-// Pfad von msedge.exe aus HKLM\...\App Paths\msedge.exe; die Datei muss existieren, darf kein
-// Reparse-Point sein und muss unter %ProgramFiles% oder %ProgramFiles(x86)% liegen.
-bool  ResolveEdgePath(wchar_t* out, size_t cap);
+// Browser fuer die Portal-Anmeldung: der vom Client gewuenschte (Standardbrowser des Benutzers), wenn er
+// ein bekannter Browser ist (PortalBrowserKind), unter %ProgramFiles% oder %ProgramFiles(x86)% liegt, existiert
+// und kein Reparse-Point ist; sonst Microsoft Edge aus HKLM\...\App Paths\msedge.exe mit denselben Pruefungen.
+bool  ResolvePortalBrowser(const wchar_t* requested, wchar_t* out, size_t cap);
 
 // Filter setzen (eine Transaktion; bei jedem Fehler bleibt nichts zurueck). NO_ERROR oder Fehlercode.
 // wgExe darf fehlen (dann keine Ausnahme fuer wireguard.exe).
-DWORD PortalFwStart(const wchar_t* edgePath, const wchar_t* wgExe);
+DWORD PortalFwStart(const wchar_t* browserPath, const wchar_t* wgExe);
 void  PortalFwStop();     // Handle schliessen -> alle Filter weg
 bool  PortalFwActive();
 
