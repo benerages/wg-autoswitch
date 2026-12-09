@@ -71,6 +71,13 @@ bool RunForm(Form& f, HWND owner, int firstFocus) {
     return f.ok;
 }
 
+// Einzeiliges Feld: Text senkrecht mittig wie im Hauptfenster.
+void CenterEdit(HWND e) {
+    if (!e) return;
+    SetWindowSubclass(e, CenterEditSubclass, 3, 0);
+    SetWindowPos(e, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
 // Meldung mit lesbarer Fehlerursache: fmt enthaelt genau ein %ls.
 void MsgError(HWND owner, const wchar_t* fmt, DWORD e) {
     wchar_t why[300], text[600];
@@ -377,11 +384,12 @@ bool AskBackupPassword(HWND owner, bool backup, wchar_t* out, int cap) {
     const int ids[2] = { IDC_PW1, IDC_PW2 };
     const wchar_t* labels[2] = { T(L"Passwort:"), T(L"Wiederholen:") };
     for (int i = 0; i < (backup ? 2 : 1); ++i) {
-        HWND lbl = Ctl(h, L"STATIC", labels[i], SS_LEFT, -1);
-        MoveWindow(lbl, S(12), S(rowY + i * 34 + 3), S(130), S(20), FALSE);
+        HWND lbl = Ctl(h, L"STATIC", labels[i], SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, -1);
+        MoveWindow(lbl, S(12), S(rowY + i * 34), S(130), S(26), FALSE);   // so hoch wie das Feld: gemeinsame Mitte
         HWND ed = Ctl(h, WC_EDITW, L"", ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP, ids[i], WS_EX_CLIENTEDGE);
         SendMessageW(ed, EM_SETLIMITTEXT, static_cast<WPARAM>(kBackupPwMax), 0);
         MoveWindow(ed, S(146), S(rowY + i * 34), S(w - 158), S(26), FALSE);
+        CenterEdit(ed);
     }
     HWND ok = Ctl(h, WC_BUTTONW, backup ? T(L"Sichern") : T(L"Wiederherstellen"), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
     HWND cancel = Ctl(h, WC_BUTTONW, T(L"Abbrechen"), BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
@@ -526,11 +534,12 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
         return 1;
     }
     HWND h = f.hwnd;
-    HWND lbl = Ctl(h, L"STATIC", T(L"Tunnelname:"), SS_LEFT, -1);
-    MoveWindow(lbl, S(12), S(15), S(100), S(20), FALSE);
+    HWND lbl = Ctl(h, L"STATIC", T(L"Tunnelname:"), SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, -1);
+    MoveWindow(lbl, S(12), S(12), S(100), S(24), FALSE);   // so hoch wie das Feld: gemeinsame Mitte
     HWND nameEdit = Ctl(h, WC_EDITW, name, ES_AUTOHSCROLL | WS_TABSTOP | (tf.isNew ? 0 : ES_READONLY), IDC_F_NAME, WS_EX_CLIENTEDGE);
     SendMessageW(nameEdit, EM_SETLIMITTEXT, kNameLen - 1, 0);
     MoveWindow(nameEdit, S(116), S(12), S(250), S(24), FALSE);
+    CenterEdit(nameEdit);
     HWND edit = Ctl(h, WC_EDITW, crlf ? crlf : L"[Interface]\r\nPrivateKey = \r\nAddress = \r\nDNS = \r\n\r\n[Peer]\r\nPublicKey = \r\nAllowedIPs = 0.0.0.0/0, ::/0\r\nEndpoint = \r\n",
                     ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
                     IDC_F_TEXT, WS_EX_CLIENTEDGE);
