@@ -82,7 +82,7 @@ struct StatusResult {
 constexpr int kMaxBusy = 3;          // so oft "beschaeftigt" hintereinander, bevor "nicht erreichbar" gilt
 
 // Admin-Aktionen per UAC. Ende wird ueber einen Threadpool-Wait gemeldet (Ersatz: Abfrage per Timer).
-enum class Op { None, Generic, Install, SetConfig, Update };
+enum class Op { None, Generic, Install, SetConfig, Update, Backup, Restore };
 struct Pending {
     HANDLE  process;
     HANDLE  wait;
@@ -96,9 +96,17 @@ bool UpdateRunning() {
         if (p.process && p.op == Op::Update) return true;
     return false;
 }
-// Temporaere config.ini eines setconfig-Laufs, dessen Ende nicht ueberwacht werden kann: wird nach
-// TIMER_ORPHAN (der Prozess liest die Datei gleich nach dem Start) oder beim Beenden geloescht.
+bool BackupRunning() {
+    for (const Pending& p : g_pending)
+        if (p.process && (p.op == Op::Backup || p.op == Op::Restore)) return true;
+    return false;
+}
+// Temporaere config.ini eines setconfig-Laufs bzw. Passwortordner einer Sicherung, deren Ende nicht ueberwacht
+// werden kann: wird nach TIMER_ORPHAN (der Prozess liest die Datei gleich nach dem Start) oder beim Beenden geloescht.
 wchar_t g_orphanTmp[MAX_PATH];
+Op      g_orphanOp;
+wchar_t g_backupFile[MAX_PATH];   // Zieldatei der laufenden Sicherung (Erfolgsmeldung)
+constexpr wchar_t kPwFileName[] = L"pw.txt";
 
 constexpr int kNavW    = 240;
 constexpr int kNetCards = 3;     // Karten unter "Aktuelles Netz"; weitere Netze als "+N weitere"
@@ -113,6 +121,8 @@ RECT    g_rcTile, g_rcHead, g_rcDefCard, g_rcListCard, g_rcDetail, g_rcOptCard, 
 constexpr int kOptRows = 6;   // Verhalten: ohne Netz, Captive Portal, Wartezeit, Ueberwachung, Ersatztunnel, Leak-Schutz
 constexpr int kLeakComboW = 230;   // Auswahlliste "Schutz vor Datenlecks" (unskaliert)
 RECT    g_rcIntro, g_rcInfo, g_rcTunCard, g_rcOptRows[kOptRows], g_rcNetHead;
+RECT    g_rcBackupCard;               // Verhalten: Abschnitt "Sicherung" unter den Optionen
+constexpr int kBackupBtnW = 120, kRestoreBtnW = 170;   // unskaliert
 
 const int kTunnelIds[] = { IDC_IMPORT, IDC_CLIP, IDC_TUNLIST };
 const int kTunActIds[] = { IDC_CONNECT, IDC_EDIT, IDC_REMOVE };
@@ -122,6 +132,7 @@ const int kDetailIds[] = { IDC_RDEL, IDC_L_NAME, IDC_F_NAME, IDC_L_TYPE, IDC_F_T
                            IDC_L_BSSID, IDC_F_BSSID, IDC_L_MAC, IDC_F_MAC, IDC_L_DNS, IDC_F_DNS, IDC_L_TUNNEL, IDC_F_TUNNEL };
 const int kOptIds[]    = { IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_HEALTH, IDC_FALLBACK, IDC_LEAK };
 const int kLogIds[]    = { IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN };
+const int kBackupIds[] = { IDC_BACKUP, IDC_RESTORE };
 
 const IfKind kKinds[4] = { IfKind::Ethernet, IfKind::Wifi, IfKind::Mobile, IfKind::Other };
 
@@ -192,16 +203,25 @@ void FirstRunDefaults() {
     RegCloseKey(k);
 }
 
+// Passwortordner einer Sicherung: Datei ueberschreiben und loeschen (falls wgas.exe es nicht schon getan
+// hat, z. B. nach UAC-Abbruch), dann den Ordner.
+void CleanupPwDir(const wchar_t* dir) {
+    wchar_t file[MAX_PATH];
+    if (FormatExact(file, _countof(file), L"%ls\\%ls", dir, kPwFileName)) WipeFile(file);
+    RemoveDirectoryW(dir);
+}
+
 // M21: "wgas setconfig" loescht seine Quelldatei nicht; die Oberflaeche raeumt sie nach dem Ende
-// des Admin-Prozesses (Erfolg, Fehler oder UAC-Abbruch) selbst weg.
+// des Admin-Prozesses (Erfolg, Fehler oder UAC-Abbruch) selbst weg. Ebenso den Passwortordner (B3).
 void CleanupOpTemp(Op op, const wchar_t* tmp) {
     if (!tmp || !tmp[0]) return;
     if (op == Op::SetConfig) DeleteFileW(tmp);
     else if (op == Op::Update) CleanupUpdateDir(tmp);
+    else if (op == Op::Backup || op == Op::Restore) CleanupPwDir(tmp);
 }
 
 void DeleteOrphanTmp() {
-    if (g_orphanTmp[0]) DeleteFileW(g_orphanTmp);
+    if (g_orphanTmp[0]) CleanupOpTemp(g_orphanOp, g_orphanTmp);
     g_orphanTmp[0] = 0;
     if (g_main) KillTimer(g_main, TIMER_ORPHAN);
 }
@@ -243,9 +263,10 @@ bool RunElevated(HWND owner, const wchar_t* exe, const wchar_t* params, int show
     if (!sei.hProcess) {
         // Ende nicht ueberwachbar. Die temporaere config.ini liest der Prozess gleich nach dem Start:
         // verzoegert loeschen. Ein Update-Ordner bleibt liegen (die Installation kopiert ihn spaeter).
-        if (op == Op::SetConfig && tmp && tmp[0]) {
+        if ((op == Op::SetConfig || op == Op::Backup || op == Op::Restore) && tmp && tmp[0]) {
             DeleteOrphanTmp();
             StrCopy(g_orphanTmp, _countof(g_orphanTmp), tmp);
+            g_orphanOp = op;
             SetTimer(g_main, TIMER_ORPHAN, 60000, nullptr);
         }
         Msg(owner, T(L"Die Admin-Aktion wurde gestartet, ihr Ende kann aber nicht überwacht werden. Die Anzeige wird erst bei der nächsten Statusabfrage aktualisiert."), MB_ICONWARNING);
@@ -929,6 +950,7 @@ void ShowPage(int page) {
     for (int id : kDetailIds) ShowWindow(Item(id), detail ? SW_SHOW : SW_HIDE);
     ShowWindow(Item(IDC_F_HINT), page == 1 ? SW_SHOW : SW_HIDE);
     for (int id : kOptIds) ShowWindow(Item(id), page == 2 ? SW_SHOW : SW_HIDE);
+    for (int id : kBackupIds) ShowWindow(Item(id), page == 2 ? SW_SHOW : SW_HIDE);
     for (int id : kLogIds) ShowWindow(Item(id), page == 3 ? SW_SHOW : SW_HIDE);
     const wchar_t* heads[] = { T(L"Tunnel"), T(L"Regeln"), T(L"Verhalten"), T(L"Protokoll") };
     SetWindowTextW(Item(IDC_HEAD), heads[page]);
@@ -1176,6 +1198,10 @@ void UpdateButtons() {
     for (int id : kEditIds) EnableWindow(Item(id), !locked);
     // Ersatztunnel nur mit Ueberwachung (ohne sie erkennt der Dienst keinen Ausfall)
     EnableWindow(Item(IDC_FALLBACK), !locked && SendMessageW(Item(IDC_HEALTH), BM_GETCHECK, 0, 0) == BST_CHECKED);
+    // Sicherung: hoechstens ein Lauf; Wiederherstellen nicht waehrend Uebernehmen (ungueltige config.ini dagegen
+    // ist gerade ein Grund zum Wiederherstellen und sperrt nicht).
+    EnableWindow(Item(IDC_BACKUP), !BackupRunning());
+    EnableWindow(Item(IDC_RESTORE), !BackupRunning() && !g_applyPending);
     // Leiste unten: offene Aenderungen oder Sperrhinweis. Uebernehmen nur ohne Sperre, Verwerfen nicht waehrend setconfig.
     const bool bar = (g_page == 1 || g_page == 2) && (g_dirty || locked);
     ShowWindow(Item(IDC_APPLY), bar && g_dirty && !locked ? SW_SHOW : SW_HIDE);
@@ -1252,6 +1278,10 @@ const wchar_t* OptDesc(int i) {
          : i == 5 ? T(L"Sperrt in fremden Netzen alles außer dem Tunnel, bis er steht (höchstens 30 Sekunden). Streng: immer, auch wenn er ausfällt.")
                   : T(L"Verhindert Hin- und Herschalten beim Wechsel zwischen Access Points oder beim Andocken.");
 }
+const wchar_t* BackupDesc() {
+    return T(L"Regeln, Einstellungen und Tunnel (mit privaten Schlüsseln) in einer passwortgeschützten Datei.");
+}
+int BackupDescWidth(int w) { return w - S(18) - S(kBackupBtnW) - S(8) - S(kRestoreBtnW) - S(18) - S(16); }
 const wchar_t* NetIntro() {
     return T(L"Diese Merkmale vergleicht der Dienst mit deinen Regeln. «Aus aktuellem Netz» übernimmt sie in eine neue Regel.");
 }
@@ -1354,8 +1384,18 @@ void Layout() {
     Move(IDC_FALLBACK, x + w - S(18) - S(170), g_rcOptRows[4].top + S(18), S(170), S(240));
     Move(IDC_LEAK, x + w - S(18) - S(kLeakComboW), g_rcOptRows[5].top + S(18), S(kLeakComboW), S(240));
     {
+        const int bdw = BackupDescWidth(w);
+        const int bdh = bdw > 0 ? TextHeight(g_fontSmall, bdw, BackupDesc()) : 0;
+        const int bh2 = S(34) + bdh + S(12);
+        const int by = g_rcOptCard.bottom + S(12);
+        g_rcBackupCard = { x, by, x + w, by + (bh2 > S(68) ? bh2 : S(68)) };
+        const int btnY = by + (g_rcBackupCard.bottom - by - bh) / 2;
+        Move(IDC_RESTORE, x + w - S(18) - S(kRestoreBtnW), btnY, S(kRestoreBtnW), bh);
+        Move(IDC_BACKUP, x + w - S(18) - S(kRestoreBtnW) - S(8) - S(kBackupBtnW), btnY, S(kBackupBtnW), bh);
+    }
+    {
         const int ih = TextHeight(g_font, w, NetIntro());
-        g_rcNetHead = { x, g_rcOptCard.bottom + S(18), x + w, g_rcOptCard.bottom + S(18) + S(32) + (ih > S(22) ? ih : S(22)) };
+        g_rcNetHead = { x, g_rcBackupCard.bottom + S(18), x + w, g_rcBackupCard.bottom + S(18) + S(32) + (ih > S(22) ? ih : S(22)) };
     }
     g_rcNetCard = { x, g_rcNetHead.bottom + S(10), x + w, g_rcBar.top - S(12) };
 
@@ -1506,6 +1546,13 @@ void PaintMain(HDC dc, const RECT& client) {
         }
         r = { g_rcOptRows[2].right - S(18) - S(80), g_rcOptRows[2].top + S(18), g_rcOptRows[2].right - S(18), g_rcOptRows[2].top + S(48) };
         DrawTextIn(dc, g_font, fc::Text2, r, T(L"Sekunden"), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        FillRound(dc, g_rcBackupCard, S(8), fc::Surface, fc::Border);
+        const int bdw = BackupDescWidth(g_rcBackupCard.right - g_rcBackupCard.left);
+        r = { g_rcBackupCard.left + S(18), g_rcBackupCard.top + S(12), g_rcBackupCard.left + S(18) + bdw, g_rcBackupCard.top + S(34) };
+        DrawTextIn(dc, g_font, fc::Text, r, T(L"Sicherung"), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        r = { g_rcBackupCard.left + S(18), g_rcBackupCard.top + S(34), g_rcBackupCard.left + S(18) + bdw, g_rcBackupCard.bottom - S(4) };
+        DrawTextIn(dc, g_fontSmall, fc::Text2, r, BackupDesc(), DT_LEFT | DT_WORDBREAK);
 
         r = { g_rcNetHead.left, g_rcNetHead.top, g_rcNetHead.right, g_rcNetHead.top + S(30) };
         DrawTextIn(dc, g_fontHead, fc::Text, r, T(L"Aktuelles Netz"), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -1710,6 +1757,8 @@ void CreateMainControls() {
     Ctl(g_main, WC_BUTTONW, T(L"Tunnel überwachen und bei Ausfall neu starten"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_HEALTH);
     Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_FALLBACK);
     Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_LEAK);
+    Ctl(g_main, WC_BUTTONW, T(L"Sichern …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_BACKUP);
+    Ctl(g_main, WC_BUTTONW, T(L"Wiederherstellen …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_RESTORE);
 
     Ctl(g_main, WC_BUTTONW, T(L"In der Ereignisanzeige öffnen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_LOG_OPEN);
     const DWORD lvStyle = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP;
@@ -1917,6 +1966,114 @@ void ApplyConfig() {
     }
 }
 
+// Neuer Ordner unter %TEMP% nur fuer den angemeldeten Benutzer (dazu SYSTEM und Administratoren fuer den
+// Admin-Prozess), darin pw.txt mit dem Passwort als UTF-8. dir/file: Pfade bei Erfolg; pw wird nicht veraendert.
+bool WritePasswordFile(const wchar_t* pw, wchar_t* dir, wchar_t* file) {
+    wchar_t tmp[MAX_PATH], sddl[256], userSid[128] = L"";
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        union { TOKEN_USER tu; BYTE raw[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } u;
+        DWORD need = 0;
+        LPWSTR str = nullptr;
+        if (GetTokenInformation(tok, TokenUser, &u, sizeof u, &need) && ConvertSidToStringSidW(u.tu.User.Sid, &str)) {
+            StrCopy(userSid, _countof(userSid), str);
+            LocalFree(str);
+        }
+        CloseHandle(tok);
+    }
+    const DWORD tn = GetTempPathW(MAX_PATH, tmp);
+    if (!userSid[0] || !tn || tn >= MAX_PATH ||
+        !FormatExact(sddl, _countof(sddl), L"D:P(A;OICI;FA;;;%ls)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", userSid))
+        return false;
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof sa);
+    sa.nLength = sizeof sa;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr)) return false;
+    bool made = false;
+    for (unsigned i = 0; i < 16 && !made; ++i) {   // neu anlegen, nie einen vorhandenen Ordner verwenden
+        made = FormatExact(dir, MAX_PATH, L"%lswgas-pw-%lu-%llu-%u", tmp, GetCurrentProcessId(), GetTickCount64(), i) &&
+               CreateDirectoryW(dir, &sa);
+    }
+    LocalFree(sa.lpSecurityDescriptor);
+    if (!made) return false;
+    const int wn = StrLen(pw);
+    static char utf8[1100];
+    const int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, pw, wn, utf8, static_cast<int>(sizeof utf8), nullptr, nullptr);
+    bool ok = n > 0 && FormatExact(file, MAX_PATH, L"%ls\\%ls", dir, kPwFileName);
+    if (ok) {
+        HANDLE f = CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD w = 0;
+        ok = f != INVALID_HANDLE_VALUE && WriteFile(f, utf8, static_cast<DWORD>(n), &w, nullptr) && w == static_cast<DWORD>(n);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    }
+    SecureZeroMemory(utf8, sizeof utf8);
+    if (!ok) CleanupPwDir(dir);
+    return ok;
+}
+
+// Sicherung bzw. Wiederherstellung: Datei waehlen, (Wiederherstellen: bestaetigen), Passwort, dann
+// "wgas backup|restore <datei> /pwfile:<pw.txt>" per UAC. Den Passwortordner raeumt CleanupOpTemp in jedem Fall weg.
+void StartBackupRestore(bool backup) {
+    if (BackupRunning()) { MessageBeep(MB_ICONWARNING); return; }
+    if (!backup && (g_dirty || g_applyPending)) {
+        Msg(g_main, T(L"Bitte zuerst die offenen Änderungen übernehmen oder verwerfen."), MB_ICONINFORMATION);
+        return;
+    }
+    wchar_t file[MAX_PATH] = L"";
+    wchar_t filter[256];
+    {
+        wchar_t* p = filter;
+        const wchar_t* end = filter + _countof(filter) - 1;
+        auto addPart = [&](const wchar_t* s) {
+            while (*s && p < end) *p++ = *s++;
+            if (p < end) *p++ = 0;
+        };
+        addPart(T(L"WG-AutoSwitch-Sicherung (*.wgasbackup)"));
+        addPart(L"*.wgasbackup");
+        addPart(T(L"Alle Dateien"));
+        addPart(L"*.*");
+        *p = 0;
+    }
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g_main;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"wgasbackup";
+    if (backup) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        FormatBuf(file, _countof(file), L"wg-autoswitch-%04u-%02u-%02u.wgasbackup", static_cast<unsigned>(st.wYear),
+                  static_cast<unsigned>(st.wMonth), static_cast<unsigned>(st.wDay));
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_NOREADONLYRETURN;
+        if (!GetSaveFileNameW(&ofn)) return;
+    } else {
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (!GetOpenFileNameW(&ofn)) return;
+        if (MessageBoxW(g_main, T(L"Regeln und Einstellungen werden ersetzt; Tunnel werden ergänzt bzw. überschrieben.\n\nFortfahren?"),
+                        kTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+            return;
+    }
+    static wchar_t pw[260];
+    if (!AskBackupPassword(g_main, backup, pw, _countof(pw))) return;
+    wchar_t dir[MAX_PATH], pwFile[MAX_PATH], params[3 * MAX_PATH + 64];
+    const bool written = WritePasswordFile(pw, dir, pwFile);
+    SecureZeroMemory(pw, sizeof pw);
+    if (!written) {
+        Msg(g_main, T(L"Temporäre Datei konnte nicht geschrieben werden."), MB_ICONERROR);
+        return;
+    }
+    if (!FormatExact(params, _countof(params), L"%ls \"%ls\" \"/pwfile:%ls\"", backup ? L"backup" : L"restore", file, pwFile)) {
+        CleanupPwDir(dir);
+        Msg(g_main, T(L"Die Aktion konnte nicht mit Administratorrechten gestartet werden."), MB_ICONERROR);
+        return;
+    }
+    StrCopy(g_backupFile, _countof(g_backupFile), file);
+    if (RunWgasElevated(g_main, params, backup ? Op::Backup : Op::Restore, dir)) UpdateButtons();
+}
+
 void OnCommand(int id) {
     const int t = TunSel();
     const TunInfo* tun = (t >= 0 && t < g_m.nTun) ? &g_m.tun[t] : nullptr;
@@ -1971,6 +2128,10 @@ void OnCommand(int id) {
     }
     case IDC_CLIP:
         RunSelfElevated(g_main, L"--clip");
+        break;
+    case IDC_BACKUP:
+    case IDC_RESTORE:
+        StartBackupRestore(id == IDC_BACKUP);
         break;
     case IDC_EDIT:
         if (tun && FormatExact(params, _countof(params), L"--edit %ls", tun->name))
@@ -2192,6 +2353,19 @@ void OnElevatedFinished(Pending* p) {
     }
     CleanupOpTemp(op, p->tmp);
     ZeroBytes(p, sizeof *p);
+    // Sicherung/Wiederherstellung: Fehler meldet wgas.exe selbst (--gui), den Erfolg die Oberflaeche.
+    if (code == 0 && op == Op::Backup) {
+        wchar_t text[MAX_PATH + 300];
+        FormatBuf(text, _countof(text), T(L"Sicherung gespeichert:\n%ls\n\nSie enthält die privaten Schlüssel deiner Tunnel und ist nur durch das Passwort geschützt. Bewahre Datei und Passwort sicher auf."),
+                  g_backupFile);
+        Msg(g_main, text, MB_ICONINFORMATION);
+    }
+    if (op == Op::Restore && code == 0) {
+        g_dirty = false;   // Wiederherstellen war nur ohne offene Aenderungen moeglich: Seiten neu aus dem Dienst fuellen
+        Msg(g_main, T(L"Wiederherstellung abgeschlossen. Regeln und Einstellungen stammen jetzt aus der Sicherung, die Tunnel wurden ergänzt bzw. ersetzt."),
+            MB_ICONINFORMATION);
+    }
+    if (op == Op::Backup || op == Op::Restore) g_backupFile[0] = 0;
     if (code == 0 && op == Op::Update) {
         RestartGui(g_paths.guiExe);
         return;
@@ -2271,7 +2445,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // Mindestgroesse hoechstens so gross wie die Arbeitsflaeche (z. B. Full HD mit 150 %): die Leiste
         // "Uebernehmen" am unteren Rand muss immer erreichbar bleiben.
         MINMAXINFO* mm = reinterpret_cast<MINMAXINFO*>(lp);
-        int minW = S(940), minH = S(830);
+        int minW = S(940), minH = S(920);   // 920: Abschnitt "Sicherung" auf der Seite Verhalten (vorher 830)
         MONITORINFO mi;
         ZeroMemory(&mi, sizeof mi);
         mi.cbSize = sizeof mi;
@@ -2435,9 +2609,10 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (Pending& p : g_pending) {
             if (p.wait) UnregisterWaitEx(p.wait, INVALID_HANDLE_VALUE);
             if (p.process) {
-                // Laufendes setconfig: kurz auf das Ende warten, dann die temporaere config.ini loeschen
-                // (die Quelle wird gleich nach dem Start gelesen). Update-Ordner nicht anfassen.
-                if (p.op == Op::SetConfig) {
+                // Laufendes setconfig bzw. backup/restore: kurz auf das Ende warten, dann die temporaere
+                // config.ini bzw. den Passwortordner loeschen (die Quelle wird gleich nach dem Start gelesen).
+                // Update-Ordner nicht anfassen.
+                if (p.op == Op::SetConfig || p.op == Op::Backup || p.op == Op::Restore) {
                     WaitForSingleObject(p.process, 2000);
                     CleanupOpTemp(p.op, p.tmp);
                 }
@@ -2743,6 +2918,7 @@ bool OnCard(int id) {
     if (id == IDC_DEFLBL || id == IDC_DEFAULT || id == IDC_F_HINT || id == IDC_LOGTEXT) return true;
     for (int k : kDetailIds) if (k == id) return true;
     for (int k : kOptIds) if (k == id) return true;
+    for (int k : kBackupIds) if (k == id) return true;
     return false;
 }
 

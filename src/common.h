@@ -120,6 +120,57 @@ DWORD RunProcessWait(const wchar_t* exe, wchar_t* cmd, DWORD timeoutMs, bool ter
 // out ist LocalAlloc'd: nach SecureZeroMemory mit LocalFree freigeben.
 bool ReadSmallFile(const wchar_t* path, DWORD maxBytes, bool strict, BYTE*& out, DWORD& outLen);
 
+// ------------------------------------------------------------------ Sicherung (.wgasbackup)
+// Datei: "WGASBK01" (8 Byte) | u32 PBKDF2-Iterationen | Salz (16) | Nonce (12) | Chiffrat | GCM-Tag (16).
+// Schluessel = PBKDF2-HMAC-SHA256(Passwort UTF-8, Salz) 32 Byte, AES-256-GCM, AAD = Magic + Iterationen.
+// Klartext-Container: u32 Anzahl, je Eintrag u8 Typ | u16 Namenslaenge (UTF-16-Zeichen) | Name |
+// u32 Datenlaenge | Daten. Alle Zahlen little endian.
+inline constexpr char  kBackupMagic[8]        = { 'W', 'G', 'A', 'S', 'B', 'K', '0', '1' };
+inline constexpr DWORD kBackupIterations      = 600000;
+inline constexpr DWORD kBackupMinIterations   = 100000;     // Lesen: weniger gilt als defekt
+inline constexpr DWORD kBackupMaxIterations   = 10000000;   // Lesen: mehr gilt als defekt (keine Endlos-Ableitung)
+inline constexpr DWORD kBackupSaltBytes       = 16;
+inline constexpr DWORD kBackupNonceBytes      = 12;
+inline constexpr DWORD kBackupTagBytes        = 16;
+inline constexpr DWORD kBackupHeaderBytes     = 8 + 4 + kBackupSaltBytes + kBackupNonceBytes;   // 40
+inline constexpr DWORD kBackupMaxFileBytes    = 8u * 1024 * 1024;
+inline constexpr int   kBackupMaxEntries      = 1 + 2 * kMaxKnown;   // config.ini + Tunnel
+inline constexpr int   kBackupNameMax         = 64;                  // UTF-16-Zeichen
+inline constexpr DWORD kBackupMaxConfigBytes  = 512 * 1024;          // wie setconfig
+inline constexpr DWORD kBackupMaxTunnelBytes  = 64 * 1024;           // wie import
+inline constexpr int   kMinBackupPasswordChars = 8;
+enum BackupEntryType : BYTE { kBackupConfig = 1, kBackupTunnel = 2 };
+
+// Wachsender Puffer fuer den Klartext-Container (HeapAlloc). BackupBufFree ueberschreibt ihn mit Nullen.
+struct BackupBuf {
+    BYTE* p;
+    DWORD len;
+    DWORD cap;
+};
+// Haengt einen Eintrag an (der erste Aufruf legt den Zaehler an). false bei ungueltigen Werten oder Speichermangel.
+bool BackupAddEntry(BackupBuf& b, BYTE type, const wchar_t* name, const BYTE* data, DWORD dataLen);
+void BackupBufFree(BackupBuf& b);
+
+// Ein Eintrag des entschluesselten Containers; data zeigt in den Klartextpuffer.
+struct BackupEntry {
+    BYTE        type;
+    wchar_t     name[kBackupNameMax + 1];
+    const BYTE* data;
+    DWORD       len;
+};
+// Prueft und zerlegt den Container: jede Laenge und Anzahl gegen die Puffergrenze, bekannte Typen, genau eine
+// config.ini, gueltige und eindeutige Tunnelnamen, Groessengrenzen, keine Bytes am Ende. false = ERROR_INVALID_DATA.
+bool BackupParse(const BYTE* plain, DWORD len, BackupEntry* out, int cap, int& count);
+
+// Verschluesselt den Container zur Sicherungsdatei. out: HeapAlloc, mit BackupFreeBytes freigeben.
+bool BackupEncrypt(const BYTE* plain, DWORD plainLen, const BYTE* pw, DWORD pwLen, DWORD iterations,
+                   BYTE*& out, DWORD& outLen);
+// Entschluesselt eine Sicherungsdatei. false + GetLastError(): ERROR_BAD_FORMAT (keine Sicherung, falsche
+// Version, Laenge oder Iterationen), ERROR_INVALID_PASSWORD (falsches Passwort oder Datei veraendert).
+// plain: HeapAlloc, mit BackupFreeBytes freigeben.
+bool BackupDecrypt(const BYTE* file, DWORD fileLen, const BYTE* pw, DWORD pwLen, BYTE*& plain, DWORD& plainLen);
+void BackupFreeBytes(BYTE*& p, DWORD len);   // Nullen + HeapFree
+
 // ------------------------------------------------------------------ Tunneldateien (tunDir)
 // <tunDir>\<name>.conf.dpapi (dpapi = true) bzw. <tunDir>\<name>.conf (Altbestand).
 bool TunnelFilePath(const Paths& p, const wchar_t* name, bool dpapi, wchar_t* out, size_t cap);

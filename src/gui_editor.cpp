@@ -63,8 +63,10 @@ bool RunForm(Form& f, HWND owner, int firstFocus) {
         }
     }
     if (owner) { EnableWindow(owner, TRUE); SetForegroundWindow(owner); }
-    // Privaten Schluessel vor dem Zerstoeren aus dem Textfeld leeren
-    if (HWND ed = GetDlgItem(f.hwnd, IDC_F_TEXT)) SetWindowTextW(ed, L"");
+    // Privaten Schluessel bzw. Passwort vor dem Zerstoeren aus den Textfeldern leeren
+    const int secretIds[] = { IDC_F_TEXT, IDC_PW1, IDC_PW2 };
+    for (int id : secretIds)
+        if (HWND ed = GetDlgItem(f.hwnd, id)) SetWindowTextW(ed, L"");
     DestroyWindow(f.hwnd);
     return f.ok;
 }
@@ -312,7 +314,83 @@ void SuggestName(const wchar_t* path, wchar_t* out) {
     out[o] = 0;
 }
 
+// Passwortdialog der Sicherung (siehe AskBackupPassword).
+constexpr int kBackupPwMax = 256;   // wie wgas.exe (kMaxPwChars)
+
+struct PwForm {
+    bool     backup;
+    wchar_t* out;
+    int      cap;
+};
+
+bool PwFormOk(Form& f) {
+    PwForm& pf = *static_cast<PwForm*>(f.data);
+    static wchar_t a[kBackupPwMax + 2], b[kBackupPwMax + 2];
+    GetWindowTextW(GetDlgItem(f.hwnd, IDC_PW1), a, _countof(a));
+    const int an = StrLen(a);
+    int chars = 0;   // Codepunkte: niedrige Surrogate zaehlen nicht
+    for (int i = 0; i < an; ++i) if (a[i] < 0xDC00 || a[i] > 0xDFFF) ++chars;
+    const wchar_t* problem = nullptr;
+    int focus = IDC_PW1;
+    if (an == 0) {
+        problem = T(L"Bitte ein Passwort eingeben.");
+    } else if (an >= pf.cap) {
+        problem = T(L"Das Passwort ist zu lang.");
+    } else if (pf.backup) {
+        GetWindowTextW(GetDlgItem(f.hwnd, IDC_PW2), b, _countof(b));
+        if (chars < kMinBackupPasswordChars) {
+            problem = T(L"Das Passwort muss mindestens 8 Zeichen lang sein.");
+        } else if (!StrEq(a, b)) {
+            problem = T(L"Die beiden Passwörter stimmen nicht überein.");
+            focus = IDC_PW2;
+        }
+    }
+    if (!problem) StrCopy(pf.out, static_cast<SizeT>(pf.cap), a);
+    SecureZeroMemory(a, sizeof a);
+    SecureZeroMemory(b, sizeof b);
+    if (problem) {
+        Msg(f.hwnd, problem, MB_ICONWARNING);
+        SetFocus(GetDlgItem(f.hwnd, focus));
+        return false;
+    }
+    return true;
+}
+
 } // namespace
+
+bool AskBackupPassword(HWND owner, bool backup, wchar_t* out, int cap) {
+    out[0] = 0;
+    PwForm pf = { backup, out, cap };
+    Form f;
+    ZeroBytes(&f, sizeof f);
+    f.onOk = PwFormOk;
+    f.data = &pf;
+    const int w = 440, rowY = 72, btnY = backup ? 150 : 116;
+    if (!CreateForm(f, owner, backup ? T(L"Sichern – Passwort") : T(L"Wiederherstellen – Passwort"), w, btnY + 28 + 14))
+        return false;
+    HWND h = f.hwnd;
+    HWND hint = Ctl(h, L"STATIC",
+                    backup ? T(L"Die Sicherung enthält die privaten Schlüssel deiner Tunnel und ist nur durch dieses Passwort geschützt. Ohne das Passwort lässt sie sich nicht wiederherstellen.")
+                           : T(L"Gib das Passwort ein, mit dem die Sicherung erstellt wurde."),
+                    SS_LEFT | SS_NOPREFIX, IDC_F_HINT);
+    MoveWindow(hint, S(12), S(12), S(w - 24), S(50), FALSE);
+    const int ids[2] = { IDC_PW1, IDC_PW2 };
+    const wchar_t* labels[2] = { T(L"Passwort:"), T(L"Wiederholen:") };
+    for (int i = 0; i < (backup ? 2 : 1); ++i) {
+        HWND lbl = Ctl(h, L"STATIC", labels[i], SS_LEFT, -1);
+        MoveWindow(lbl, S(12), S(rowY + i * 34 + 3), S(130), S(20), FALSE);
+        HWND ed = Ctl(h, WC_EDITW, L"", ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP, ids[i], WS_EX_CLIENTEDGE);
+        SendMessageW(ed, EM_SETLIMITTEXT, static_cast<WPARAM>(kBackupPwMax), 0);
+        MoveWindow(ed, S(146), S(rowY + i * 34), S(w - 158), S(26), FALSE);
+    }
+    HWND ok = Ctl(h, WC_BUTTONW, backup ? T(L"Sichern") : T(L"Wiederherstellen"), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
+    HWND cancel = Ctl(h, WC_BUTTONW, T(L"Abbrechen"), BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
+    MoveWindow(ok, S(w - 12 - 120 - 8 - 100), S(btnY), S(120), S(28), FALSE);
+    MoveWindow(cancel, S(w - 12 - 100), S(btnY), S(100), S(28), FALSE);
+    const bool done = RunForm(f, owner, IDC_PW1);
+    if (!done) SecureZeroMemory(out, static_cast<SizeT>(cap) * sizeof(wchar_t));
+    return done;
+}
 
 LRESULT CALLBACK FormProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     Form* f = reinterpret_cast<Form*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));

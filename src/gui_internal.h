@@ -46,8 +46,10 @@ enum : int {
     IDC_IMPORT, IDC_CLIP, IDC_EDIT, IDC_REMOVE,
     IDC_TRUST, IDC_RULES, IDC_RNEW, IDC_RDEL, IDC_RUP, IDC_RDOWN,
     IDC_DEFLBL, IDC_DEFAULT, IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_APPLY, IDC_HEALTH, IDC_FALLBACK, IDC_LEAK,
+    IDC_BACKUP, IDC_RESTORE,
     IDC_F_NAME = 300, IDC_F_TYPE, IDC_F_SSID, IDC_F_BSSID, IDC_F_MAC, IDC_F_DNS, IDC_F_TUNNEL, IDC_F_TEXT, IDC_F_HINT,
     IDC_L_NAME = 360, IDC_L_TYPE, IDC_L_SSID, IDC_L_BSSID, IDC_L_MAC, IDC_L_DNS, IDC_L_TUNNEL,
+    IDC_PW1 = 380, IDC_PW2,   // Passwortfelder (Sicherung)
     IDF_GEAR = 400, IDF_MAIN, IDF_TRUST, IDF_P15, IDF_P60, IDF_P480, IDF_MANAGE,
     IDF_TUN0 = 420,   // IDF_TUN0 .. IDF_TUN0 + kFlyMaxTun - 1
     IDC_NAV_TUN = 500, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG, IDC_DISCARD, IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN,
@@ -155,6 +157,9 @@ bool IsHotItem(HWND list, int i);
 
 LRESULT CALLBACK FormProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg);
+// Passwort fuer Sicherung (backup = true: zwei Felder, mindestens kMinBackupPasswordChars Zeichen) bzw.
+// Wiederherstellung (ein Feld). out: UTF-16, nach Gebrauch mit SecureZeroMemory loeschen. false = abgebrochen.
+bool AskBackupPassword(HWND owner, bool backup, wchar_t* out, int cap);
 
 // =====================================================================================
 // gui_eventlog.cpp - Ereignisprotokoll des Dienstes

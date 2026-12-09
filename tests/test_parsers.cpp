@@ -1,4 +1,4 @@
-// test_parsers.cpp - Unit-Tests fuer Konfiguration, Status-Protokoll, Release-JSON und SHA256SUMS.
+// test_parsers.cpp - Unit-Tests fuer Konfiguration, Status-Protokoll, Release-JSON, SHA256SUMS und Sicherungsdatei.
 // Windows:  build.cmd test
 #include "../src/common.h"
 #include "../src/update.h"
@@ -624,6 +624,221 @@ static void TestSha256Sums() {
 }
 
 // 1.7.1: Tunnel-Editor zeigt private Schluessel und PresharedKeys als "(hidden)" und setzt sie beim Speichern ein.
+// 1.8.0 (B3): Sicherungsdatei - Rundweg, falsches Passwort, gekuerzte/defekte/veraenderte Dateien.
+namespace {
+const char kPw[] = "richtiges Pferd 9";
+const char kTun1[] = "[Interface]\nPrivateKey = aaaa\n\n[Peer]\nPublicKey = bbbb\nAllowedIPs = 0.0.0.0/0\n";
+const char kTun2[] = "[Interface]\r\nPrivateKey = cccc\r\n[Peer]\r\nPublicKey = dddd\r\n";
+const wchar_t kCfg[] = L"\xFEFF[general]\r\ndefault_tunnel = wg-home\r\n";
+
+DWORD PwLen(const char* s) { return static_cast<DWORD>(std::strlen(s)); }
+const BYTE* Bytes(const void* p) { return static_cast<const BYTE*>(p); }
+
+bool BuildSample(BackupBuf& b) {
+    return BackupAddEntry(b, kBackupConfig, L"config.ini", Bytes(kCfg), static_cast<DWORD>(sizeof kCfg - sizeof(wchar_t))) &&
+           BackupAddEntry(b, kBackupTunnel, L"wg-home", Bytes(kTun1), static_cast<DWORD>(sizeof kTun1 - 1)) &&
+           BackupAddEntry(b, kBackupTunnel, L"wg-office.2", Bytes(kTun2), static_cast<DWORD>(sizeof kTun2 - 1));
+}
+
+// Container von Hand schreiben (auch ungueltige), little endian.
+struct Raw {
+    BYTE  b[1024];
+    DWORD n;
+    void U8(unsigned v) { if (n < sizeof b) b[n++] = static_cast<BYTE>(v); }
+    void U16(unsigned v) { U8(v & 0xFFu); U8((v >> 8) & 0xFFu); }
+    void U32(DWORD v) { for (int i = 0; i < 4; ++i) U8((v >> (8 * i)) & 0xFFu); }
+    void Name(const wchar_t* s) { U16(static_cast<unsigned>(StrLen(s))); for (const wchar_t* p = s; *p; ++p) U16(static_cast<unsigned>(*p)); }
+    void Entry(unsigned type, const wchar_t* name, const char* data) {
+        U8(type);
+        Name(name);
+        const DWORD len = static_cast<DWORD>(std::strlen(data));
+        U32(len);
+        for (DWORD i = 0; i < len; ++i) U8(static_cast<unsigned char>(data[i]));
+    }
+};
+
+bool ParseRaw(const Raw& r) {
+    static BackupEntry e[kBackupMaxEntries];
+    int count = -1;
+    const bool ok = BackupParse(r.b, r.n, e, kBackupMaxEntries, count);
+    if (!ok && (count != 0 || GetLastError() != ERROR_INVALID_DATA)) return true;   // Fehlschlag muss sauber sein
+    return ok;
+}
+} // namespace
+
+static void TestBackupContainer() {
+    BackupBuf b = {};
+    CHECK(BuildSample(b));
+    CHECK(b.len == 4 + (1 + 2 + 20 + 4 + (sizeof kCfg - 2)) + (1 + 2 + 14 + 4 + (sizeof kTun1 - 1)) +
+                   (1 + 2 + 22 + 4 + (sizeof kTun2 - 1)));
+    CHECK(b.p[0] == 3 && b.p[1] == 0 && b.p[2] == 0 && b.p[3] == 0);
+    CHECK(b.p[4] == kBackupConfig && b.p[5] == 10 && b.p[6] == 0 && b.p[7] == 'c' && b.p[8] == 0);
+
+    static BackupEntry e[kBackupMaxEntries];
+    int count = 0;
+    CHECK(BackupParse(b.p, b.len, e, kBackupMaxEntries, count) && count == 3);
+    CHECK(e[0].type == kBackupConfig && StrEq(e[0].name, L"config.ini") && e[0].len == sizeof kCfg - 2 &&
+          std::memcmp(e[0].data, kCfg, e[0].len) == 0);
+    CHECK(e[1].type == kBackupTunnel && StrEq(e[1].name, L"wg-home") && e[1].len == sizeof kTun1 - 1 &&
+          std::memcmp(e[1].data, kTun1, e[1].len) == 0);
+    CHECK(e[2].type == kBackupTunnel && StrEq(e[2].name, L"wg-office.2") && e[2].len == sizeof kTun2 - 1 &&
+          std::memcmp(e[2].data, kTun2, e[2].len) == 0);
+    BackupBufFree(b);
+    CHECK(b.p == nullptr && b.len == 0);
+
+    // Ungueltige Eintraege lehnt schon BackupAddEntry ab (keine Sicherung, die sich nicht einspielen laesst).
+    BackupBuf c = {};
+    CHECK(!BackupAddEntry(c, kBackupTunnel, L"Büro", Bytes(kTun2), 4));
+    CHECK(BackupAddEntry(c, kBackupConfig, L"config.ini", Bytes(kCfg), 8));
+    CHECK(!BackupAddEntry(c, kBackupTunnel, L"", Bytes(kTun1), 4));
+    CHECK(!BackupAddEntry(c, kBackupTunnel, L"wg-x", Bytes(kTun1), 0));
+    CHECK(!BackupAddEntry(c, kBackupTunnel, L"wg-x", nullptr, 4));
+    CHECK(!BackupAddEntry(c, 3, L"wg-x", Bytes(kTun1), 4));
+    CHECK(!BackupAddEntry(c, kBackupTunnel, L"wg-x", Bytes(kTun1), kBackupMaxTunnelBytes + 1));
+    CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+    for (int i = 0; i < kBackupMaxEntries - 1; ++i) {
+        wchar_t name[16];
+        FormatBuf(name, _countof(name), L"t%d", i);
+        CHECK(BackupAddEntry(c, kBackupTunnel, name, Bytes(kTun1), 4));
+    }
+    CHECK(!BackupAddEntry(c, kBackupTunnel, L"zu-viele", Bytes(kTun1), 4));   // Anzahl begrenzt
+    CHECK(BackupParse(c.p, c.len, e, kBackupMaxEntries, count) && count == kBackupMaxEntries);
+    CHECK(!BackupParse(c.p, c.len, e, kBackupMaxEntries - 1, count) && count == 0);   // passt nicht in out
+    BackupBufFree(c);
+
+    // Gueltiger Container von Hand, dann jede Abweichung
+    Raw r = {};
+    r.U32(2); r.Entry(1, L"config.ini", "cfg"); r.Entry(2, L"wg-a", "conf");
+    CHECK(ParseRaw(r));
+    Raw t = r; t.n -= 1;                       CHECK(!ParseRaw(t));   // gekuerzt (Daten)
+    t = r; t.U8(0);                             CHECK(!ParseRaw(t));   // Byte am Ende
+    t = r; t.b[0] = 3;                          CHECK(!ParseRaw(t));   // Anzahl groesser als Inhalt
+    t = r; t.b[0] = 1;                          CHECK(!ParseRaw(t));   // Anzahl kleiner (Rest bleibt uebrig)
+    t = r; t.b[0] = 0;                          CHECK(!ParseRaw(t));   // keine Eintraege
+    t = r; t.b[0] = t.b[1] = t.b[2] = t.b[3] = 0xFF;  CHECK(!ParseRaw(t));   // Anzahl-Ueberlauf
+    t = r; t.b[0] = static_cast<BYTE>(kBackupMaxEntries + 1); CHECK(!ParseRaw(t));
+    t = r; t.b[5] = 0xFF; t.b[6] = 0xFF;        CHECK(!ParseRaw(t));   // Namenslaenge 65535
+    t = r; t.b[5] = 0;                          CHECK(!ParseRaw(t));   // Namenslaenge 0
+    t = r; t.b[5] = static_cast<BYTE>(kBackupNameMax + 1);         CHECK(!ParseRaw(t));   // Name zu lang
+    {
+        const DWORD lenPos = 4 + 3 + 20;        // Datenlaenge des ersten Eintrags
+        t = r; t.b[lenPos] = t.b[lenPos + 1] = t.b[lenPos + 2] = t.b[lenPos + 3] = 0xFF;  CHECK(!ParseRaw(t));
+        t = r; t.b[lenPos + 3] = 0x80;          CHECK(!ParseRaw(t));   // Datenlaenge > 2 GB
+        t = r; t.b[lenPos] = 0;                 CHECK(!ParseRaw(t));   // Datenlaenge 0
+    }
+    t = r; t.b[4] = 7;                          CHECK(!ParseRaw(t));   // unbekannter Typ
+    t = r; t.b[4] = 2;                          CHECK(!ParseRaw(t));   // keine config.ini mehr (und "config.ini" ist ein gueltiger Tunnelname -> 2 Tunnel)
+    t = r; t.b[7] = 0;                          CHECK(!ParseRaw(t));   // NUL im Namen
+    for (DWORD cut = 0; cut < r.n; ++cut) {     // jede Kuerzung scheitert sauber
+        t = r; t.n = cut;
+        CHECK(!ParseRaw(t));
+    }
+    Raw d = {}; d.U32(2); d.Entry(1, L"config.ini", "a"); d.Entry(1, L"config.ini", "b");  CHECK(!ParseRaw(d));   // zwei config.ini
+    d = {}; d.U32(1); d.Entry(2, L"wg-a", "a");                                            CHECK(!ParseRaw(d));   // keine config.ini
+    d = {}; d.U32(3); d.Entry(1, L"c", "a"); d.Entry(2, L"wg-a", "a"); d.Entry(2, L"WG-A", "b");  CHECK(!ParseRaw(d));   // doppelt
+    d = {}; d.U32(2); d.Entry(1, L"c", "a"); d.Entry(2, L"..\\x", "a");                    CHECK(!ParseRaw(d));   // ungueltiger Name
+    d = {}; d.U32(2); d.Entry(2, L"wg-b", "a"); d.Entry(1, L"c", "a");                     CHECK(ParseRaw(d));    // Reihenfolge egal
+    CHECK(!BackupParse(nullptr, 0, e, kBackupMaxEntries, count));
+    CHECK(!BackupParse(r.b, 3, e, kBackupMaxEntries, count));
+}
+
+static void TestBackupCrypto() {
+    BackupBuf b = {};
+    CHECK(BackupAddEntry(b, kBackupConfig, L"config.ini", Bytes(kCfg), static_cast<DWORD>(sizeof kCfg - sizeof(wchar_t))));
+    CHECK(BackupAddEntry(b, kBackupTunnel, L"wg-home", Bytes(kTun1), static_cast<DWORD>(sizeof kTun1 - 1)));
+    CHECK(BackupAddEntry(b, kBackupTunnel, L"wg-office", Bytes(kTun2), static_cast<DWORD>(sizeof kTun2 - 1)));
+
+    // Rundweg mit der echten Iterationszahl
+    BYTE* file = nullptr;
+    DWORD fileLen = 0;
+    CHECK(BackupEncrypt(b.p, b.len, Bytes(kPw), PwLen(kPw), kBackupIterations, file, fileLen));
+    if (!file) { BackupBufFree(b); return; }
+    CHECK(fileLen == kBackupHeaderBytes + b.len + kBackupTagBytes);
+    CHECK(std::memcmp(file, "WGASBK01", 8) == 0);
+    CHECK(file[8] == 0xC0 && file[9] == 0x27 && file[10] == 0x09 && file[11] == 0x00);   // 600000 little endian
+    CHECK(std::memcmp(file + kBackupHeaderBytes, b.p, b.len) != 0);                      // kein Klartext
+    BYTE* plain = nullptr;
+    DWORD plainLen = 0;
+    CHECK(BackupDecrypt(file, fileLen, Bytes(kPw), PwLen(kPw), plain, plainLen));
+    CHECK(plain && plainLen == b.len && std::memcmp(plain, b.p, b.len) == 0);
+    static BackupEntry e[kBackupMaxEntries];
+    int count = 0;
+    CHECK(plain && BackupParse(plain, plainLen, e, kBackupMaxEntries, count) && count == 3 &&
+          StrEq(e[2].name, L"wg-office") && e[2].len == sizeof kTun2 - 1 && std::memcmp(e[2].data, kTun2, e[2].len) == 0);
+    BackupFreeBytes(plain, plainLen);
+    CHECK(plain == nullptr);
+
+    // Falsches Passwort (auch nur ein Zeichen anders bzw. kuerzer)
+    const char wrong[] = "richtiges Pferd 8";
+    CHECK(!BackupDecrypt(file, fileLen, Bytes(wrong), PwLen(wrong), plain, plainLen) && GetLastError() == ERROR_INVALID_PASSWORD);
+    CHECK(plain == nullptr && plainLen == 0);
+    CHECK(!BackupDecrypt(file, fileLen, Bytes(kPw), PwLen(kPw) - 1, plain, plainLen) && GetLastError() == ERROR_INVALID_PASSWORD);
+    CHECK(!BackupDecrypt(file, fileLen, Bytes(kPw), 0, plain, plainLen) && GetLastError() == ERROR_INVALID_PASSWORD);
+    BackupFreeBytes(file, fileLen);
+
+    // Veraenderungen (schneller mit der kleinsten zulaessigen Iterationszahl)
+    CHECK(BackupEncrypt(b.p, b.len, Bytes(kPw), PwLen(kPw), kBackupMinIterations, file, fileLen));
+    BYTE* other = nullptr;
+    DWORD otherLen = 0;
+    CHECK(BackupEncrypt(b.p, b.len, Bytes(kPw), PwLen(kPw), kBackupMinIterations, other, otherLen));
+    CHECK(file && other && otherLen == fileLen &&
+          std::memcmp(file + 12, other + 12, kBackupSaltBytes + kBackupNonceBytes) != 0);   // Salz/Nonce zufaellig
+    BackupFreeBytes(other, otherLen);
+    if (!file) { BackupBufFree(b); return; }
+    static BYTE t[4096];
+    CHECK(fileLen <= sizeof t);
+    auto tampered = [&](DWORD at, BYTE x, DWORD expectErr) {
+        std::memcpy(t, file, fileLen);
+        t[at] = static_cast<BYTE>(t[at] ^ x);
+        BYTE* p = nullptr;
+        DWORD n = 0;
+        const bool ok = BackupDecrypt(t, fileLen, Bytes(kPw), PwLen(kPw), p, n);
+        const DWORD err = GetLastError();
+        if (p) BackupFreeBytes(p, n);
+        return !ok && err == expectErr && p == nullptr;
+    };
+    CHECK(tampered(fileLen - 1, 0x01, ERROR_INVALID_PASSWORD));                       // Tag
+    CHECK(tampered(fileLen - kBackupTagBytes, 0x80, ERROR_INVALID_PASSWORD));         // Tag, erstes Byte
+    CHECK(tampered(kBackupHeaderBytes + 5, 0x01, ERROR_INVALID_PASSWORD));            // Chiffrat
+    CHECK(tampered(8, 0x01, ERROR_INVALID_PASSWORD));                                 // AAD: Iterationen 100001
+    CHECK(tampered(12, 0x01, ERROR_INVALID_PASSWORD));                                // Salz
+    CHECK(tampered(12 + kBackupSaltBytes, 0x01, ERROR_INVALID_PASSWORD));             // Nonce
+    CHECK(tampered(0, 0x01, ERROR_BAD_FORMAT));                                       // Magic
+    CHECK(tampered(7, 0x03, ERROR_BAD_FORMAT));                                       // Version "WGASBK02"
+    CHECK(tampered(11, 0x80, ERROR_BAD_FORMAT));                                      // Iterationen > Obergrenze
+    {
+        std::memcpy(t, file, fileLen);
+        t[8] = t[9] = t[10] = t[11] = 0;                                              // 0 Iterationen
+        BYTE* p = nullptr;
+        DWORD n = 0;
+        CHECK(!BackupDecrypt(t, fileLen, Bytes(kPw), PwLen(kPw), p, n) && GetLastError() == ERROR_BAD_FORMAT);
+    }
+    // Gekuerzt oder verlaengert
+    const DWORD cuts[] = { 0, 1, 8, 12, kBackupHeaderBytes, kBackupHeaderBytes + 3 + kBackupTagBytes };
+    for (DWORD cut : cuts) {
+        BYTE* p = nullptr;
+        DWORD n = 0;
+        CHECK(!BackupDecrypt(file, cut, Bytes(kPw), PwLen(kPw), p, n) && GetLastError() == ERROR_BAD_FORMAT && !p);
+    }
+    {
+        BYTE* p = nullptr;
+        DWORD n = 0;
+        CHECK(!BackupDecrypt(file, fileLen - 1, Bytes(kPw), PwLen(kPw), p, n) && GetLastError() == ERROR_INVALID_PASSWORD);
+        std::memcpy(t, file, fileLen);
+        t[fileLen] = 0;
+        CHECK(!BackupDecrypt(t, fileLen + 1, Bytes(kPw), PwLen(kPw), p, n) && GetLastError() == ERROR_INVALID_PASSWORD);
+        CHECK(!BackupDecrypt(file, kBackupMaxFileBytes + 1, Bytes(kPw), PwLen(kPw), p, n) && GetLastError() == ERROR_BAD_FORMAT);
+        CHECK(!BackupDecrypt(nullptr, fileLen, Bytes(kPw), PwLen(kPw), p, n) && GetLastError() == ERROR_BAD_FORMAT);
+    }
+    BackupFreeBytes(file, fileLen);
+
+    // Verschluesseln: ungueltige Parameter
+    CHECK(!BackupEncrypt(b.p, b.len, Bytes(kPw), 0, kBackupIterations, file, fileLen) && !file);
+    CHECK(!BackupEncrypt(b.p, b.len, Bytes(kPw), PwLen(kPw), kBackupMinIterations - 1, file, fileLen) && !file);
+    CHECK(!BackupEncrypt(b.p, 3, Bytes(kPw), PwLen(kPw), kBackupIterations, file, fileLen) && !file);
+    BackupBufFree(b);
+}
+
 static void TestHiddenKeys() {
     static HiddenKeys k;
     const wchar_t conf[] =
@@ -798,6 +1013,8 @@ int main() {
     TestMsiPackageName();
     TestEcdsaSignature();
     TestHiddenKeys();
+    TestBackupContainer();
+    TestBackupCrypto();
     std::printf("%d Parser-Pruefungen, %d Fehler\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }

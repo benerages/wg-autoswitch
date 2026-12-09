@@ -49,6 +49,21 @@ Your tunnel keys
   the same format WireGuard for Windows uses. Plain .conf files from older
   versions are converted automatically during the update.
 
+Backup and moving to a new PC
+  The encrypted tunnel files only work on the PC that wrote them. To keep
+  or move your setup: page "Behaviour" > "Backup" > "Back up ..." saves
+  rules, settings and all tunnels to one .wgasbackup file, protected by a
+  password (at least 8 characters). On the new PC (after installing
+  WG-AutoSwitch and WireGuard for Windows): "Restore ...", choose the file,
+  enter the password. Rules and settings are replaced by those in the
+  backup; tunnels are added, a tunnel with the same name is overwritten,
+  other tunnels are kept. Command line (administrator):
+      wgas backup <file>     /     wgas restore <file>
+  IMPORTANT: the file contains the private keys of your tunnels and is
+  protected only by the password (AES-256-GCM, key derived with PBKDF2).
+  Use a long password you do not use elsewhere, and keep the file safe.
+  Without the password the backup cannot be restored.
+
 Hotel and train Wi-Fi (captive portal)
   By default the tunnel stays on when Windows reports a login page. To log
   in, choose "Sign in to portal" in the tray flyout or tray menu (or run
@@ -156,6 +171,24 @@ Deine Tunnel-Schlüssel
   SYSTEM und Administratoren) - im selben Format wie bei WireGuard für
   Windows. Unverschlüsselte .conf-Dateien älterer Versionen werden beim
   Update automatisch umgewandelt.
+
+Sicherung und Umzug auf einen neuen PC
+  Die verschlüsselten Tunnel-Dateien gelten nur auf dem PC, der sie
+  geschrieben hat. Zum Sichern oder Umziehen: Seite "Verhalten" >
+  "Sicherung" > "Sichern ..." speichert Regeln, Einstellungen und alle
+  Tunnel in einer .wgasbackup-Datei, geschützt durch ein Passwort
+  (mindestens 8 Zeichen). Auf dem neuen PC (nach der Installation von
+  WG-AutoSwitch und WireGuard für Windows): "Wiederherstellen ...", Datei
+  wählen, Passwort eingeben. Regeln und Einstellungen werden durch die der
+  Sicherung ersetzt; Tunnel werden ergänzt, ein Tunnel mit gleichem Namen
+  wird überschrieben, andere Tunnel bleiben erhalten. Kommandozeile
+  (Administrator):
+      wgas backup <datei>     /     wgas restore <datei>
+  WICHTIG: Die Datei enthält die privaten Schlüssel deiner Tunnel und ist
+  nur durch das Passwort geschützt (AES-256-GCM, Schlüssel per PBKDF2 aus
+  dem Passwort). Ein langes, nur hierfür verwendetes Passwort wählen und
+  die Datei sicher aufbewahren. Ohne das Passwort lässt sich die Sicherung
+  nicht wiederherstellen.
 
 WLAN im Hotel oder Zug (Captive Portal)
   Standardmäßig bleibt der Tunnel an, wenn Windows eine Anmeldeseite meldet.
