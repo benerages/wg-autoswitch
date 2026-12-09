@@ -59,10 +59,14 @@
       <Component Id="WgasGuiExe" Directory="INSTALLFOLDER">
         <File Id="WgasGuiExe" Source="$(var.BinDir)\wgas-gui.exe" KeyPath="yes" />
       </Component>
-      <Component Id="Docs" Directory="INSTALLFOLDER">
+      <Component Id="LicenseTxt" Directory="INSTALLFOLDER">
         <File Id="LicenseTxt" Source="$(var.RepoDir)\LICENSE.txt" KeyPath="yes" />
-        <File Id="InstallationTxt" Source="$(var.RepoDir)\INSTALLATION.txt" />
-        <File Id="ConfigExample" Source="$(var.RepoDir)\config.example.ini" />
+      </Component>
+      <Component Id="InstallationTxt" Directory="INSTALLFOLDER">
+        <File Id="InstallationTxt" Source="$(var.RepoDir)\INSTALLATION.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="ConfigExample" Directory="INSTALLFOLDER">
+        <File Id="ConfigExample" Source="$(var.RepoDir)\config.example.ini" KeyPath="yes" />
       </Component>
       <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder">
         <Shortcut Id="GuiShortcut" Name="WG-AutoSwitch" Description="Switches WireGuard tunnels by network"
