@@ -1,4 +1,4 @@
-// test_parsers.cpp - Unit-Tests fuer Konfiguration, Status-Protokoll, Release-JSON und SHA256SUMS.
+// test_parsers.cpp - Unit-Tests fuer Konfiguration, Status-Protokoll, Release-JSON, SHA256SUMS und Sicherungsdatei.
 // Windows:  build.cmd test
 #include "../src/common.h"
 #include "../src/update.h"
@@ -133,6 +133,105 @@ static void TestConfigCaptiveDefault() {
     CHECK(!LoadIniText(L"captive-bad", L"[general]\r\ndefault_tunnel = wg-home\r\ncaptive_portal = sometimes\r\n", c));
 }
 
+// B1: health_check (Voreinstellung on) und fallback_tunnel (optional, gueltiger Tunnelname).
+static void TestConfigHealth() {
+    Config c;
+    CHECK(LoadIniText(L"health-none", L"[general]\r\ndefault_tunnel = wg-home\r\n", c));
+    CHECK(c.healthCheck == true);
+    CHECK(c.fallbackTunnel == kNoTunnel);
+    CHECK(c.tunnelCount == 1);
+
+    CHECK(LoadIniText(L"health-off", L"[general]\r\ndefault_tunnel = wg-home\r\nhealth_check = off\r\n", c));
+    CHECK(c.healthCheck == false);
+    CHECK(LoadIniText(L"health-on", L"[general]\r\ndefault_tunnel = wg-home\r\nhealth_check = ON\r\n", c));
+    CHECK(c.healthCheck == true);
+    CHECK(!LoadIniText(L"health-bad", L"[general]\r\ndefault_tunnel = wg-home\r\nhealth_check = yes\r\n", c));
+    CHECK(!LoadIniText(L"health-empty", L"[general]\r\ndefault_tunnel = wg-home\r\nhealth_check =\r\n", c));
+    CHECK(!LoadIniText(L"health-dup", L"[general]\r\ndefault_tunnel = wg-home\r\nhealth_check = on\r\nhealth_check = off\r\n", c));
+
+    CHECK(LoadIniText(L"fb-ok", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = wg-backup\r\n", c));
+    CHECK(c.fallbackTunnel >= 0 && c.fallbackTunnel < c.tunnelCount && StrEq(c.tunnels[c.fallbackTunnel], L"wg-backup"));
+    CHECK(c.fallbackTunnel != c.defaultTunnel);
+    // gleich dem Standardtunnel: erlaubt (wirkt nur, wenn ein anderer Tunnel ausfaellt)
+    CHECK(LoadIniText(L"fb-def", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = WG-HOME\r\n", c));
+    CHECK(c.fallbackTunnel == c.defaultTunnel && c.tunnelCount == 1);
+    // derselbe Tunnel wie in einer Regel: ein Eintrag in der Tunnelliste
+    CHECK(LoadIniText(L"fb-rule",
+                      L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = wg-office\r\n\r\n"
+                      L"[network.office]\r\ndns_suffix = corp.example\r\ntunnel = wg-office\r\n", c));
+    CHECK(c.tunnelCount == 2 && c.rules[0].tunnel == c.fallbackTunnel);
+    CHECK(LoadIniText(L"fb-none", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = none\r\n", c));
+    CHECK(c.fallbackTunnel == kNoTunnel && c.tunnelCount == 1);
+    CHECK(LoadIniText(L"fb-empty", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel =\r\n", c));
+    CHECK(c.fallbackTunnel == kNoTunnel);
+    // ungueltige Namen
+    CHECK(!LoadIniText(L"fb-bad", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = wg home!\r\n", c));
+    CHECK(!LoadIniText(L"fb-dos", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = CON\r\n", c));
+    CHECK(!LoadIniText(L"fb-dot", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = wg.\r\n", c));
+    CHECK(!LoadIniText(L"fb-long", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = abcdefghijklmnopqrstuvwxyz0123456\r\n", c));
+    CHECK(!LoadIniText(L"fb-dup", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = a\r\nfallback_tunnel = b\r\n", c));
+    // unbekannte Schluessel bleiben abgelehnt
+    CHECK(!LoadIniText(L"fb-unknown", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback = wg-backup\r\n", c));
+
+    // Rundweg ueber WriteConfigText; Voreinstellungen werden nicht geschrieben
+    Config w;
+    ResetConfig(w);
+    w.defaultTunnel = AddTunnel(w, L"wg-home");
+    wchar_t text[4096];
+    CHECK(WriteConfigText(w, text, _countof(text)));
+    CHECK(!ContainsI(text, L"health_check") && !ContainsI(text, L"fallback_tunnel"));
+    w.healthCheck = false;
+    w.fallbackTunnel = AddTunnel(w, L"wg-backup");
+    CHECK(WriteConfigText(w, text, _countof(text)));
+    wchar_t path[MAX_PATH], err[256];
+    MakeTempIni(path, _countof(path), L"health-rt");
+    CHECK(WriteUtf16File(path, text, false));
+    CHECK(LoadConfig(path, c, err, _countof(err)));
+    DeleteFileW(path);
+    CHECK(c.healthCheck == false);
+    CHECK(c.fallbackTunnel >= 0 && StrEq(c.tunnels[c.fallbackTunnel], L"wg-backup"));
+    w.fallbackTunnel = 7;   // ungueltiger Index
+    CHECK(!WriteConfigText(w, text, _countof(text)));
+}
+
+// B2: leak_protection (Voreinstellung switching); geschrieben nur abweichend von der Voreinstellung.
+static void TestConfigLeak() {
+    Config c;
+    CHECK(LoadIniText(L"leak-none", L"[general]\r\ndefault_tunnel = wg-home\r\n", c));
+    CHECK(c.leakMode == LeakMode::Switching);
+    CHECK(LoadIniText(L"leak-off", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_protection = off\r\n", c));
+    CHECK(c.leakMode == LeakMode::Off);
+    CHECK(LoadIniText(L"leak-strict", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_protection = STRICT\r\n", c));
+    CHECK(c.leakMode == LeakMode::Strict);
+    CHECK(LoadIniText(L"leak-sw", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_protection = switching\r\n", c));
+    CHECK(c.leakMode == LeakMode::Switching);
+    CHECK(!LoadIniText(L"leak-bad", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_protection = on\r\n", c));
+    CHECK(!LoadIniText(L"leak-empty", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_protection =\r\n", c));
+    CHECK(!LoadIniText(L"leak-dup", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_protection = off\r\nleak_protection = strict\r\n", c));
+    CHECK(!LoadIniText(L"leak-unknown", L"[general]\r\ndefault_tunnel = wg-home\r\nleak_guard = off\r\n", c));
+
+    Config w;
+    ResetConfig(w);
+    w.defaultTunnel = AddTunnel(w, L"wg-home");
+    wchar_t text[4096];
+    CHECK(WriteConfigText(w, text, _countof(text)));
+    CHECK(!ContainsI(text, L"leak_protection"));   // Voreinstellung: nicht schreiben (aeltere Versionen)
+    const LeakMode modes[2] = { LeakMode::Off, LeakMode::Strict };
+    for (LeakMode m : modes) {
+        w.leakMode = m;
+        CHECK(WriteConfigText(w, text, _countof(text)));
+        CHECK(ContainsI(text, L"leak_protection"));
+        wchar_t path[MAX_PATH], err[256];
+        MakeTempIni(path, _countof(path), L"leak-rt");
+        CHECK(WriteUtf16File(path, text, false));
+        CHECK(LoadConfig(path, c, err, _countof(err)));
+        DeleteFileW(path);
+        CHECK(c.leakMode == m);
+    }
+    w.leakMode = static_cast<LeakMode>(7);   // ungueltig
+    CHECK(!WriteConfigText(w, text, _countof(text)));
+}
+
 static void TestParseStatus() {
     wchar_t buf[2048];
     StrCopy(buf, _countof(buf),
@@ -200,6 +299,110 @@ static void TestParseStatusCaptiveTags() {
     CHECK(!m.captiveExpired);
     CHECK(!m.captive);
     CHECK(m.snapOk);
+}
+
+// B1: OPT2 <health> <ersatztunnel> und HEALTH <seq> <ereignis> <tunnel>.
+static void TestParseStatusHealth() {
+    wchar_t buf[512];
+    StatusModel m;
+    ZeroBytes(&m, sizeof m);
+
+    // Aelterer Dienst ohne die Zeilen: Voreinstellungen, kein Ereignis
+    StrCopy(buf, _countof(buf), L"V\t2\nOPT\t2500\t0\t0\twg-home\n");
+    ParseStatus(buf, m);
+    CHECK(m.cfg.healthCheck && m.cfg.fallbackTunnel == kNoTunnel);
+    CHECK(m.healthSeq == 0 && m.healthEvent == 0 && m.healthTunnel[0] == 0);
+
+    StrCopy(buf, _countof(buf), L"V\t2\nOPT\t2500\t0\t0\twg-home\nOPT2\t0\twg-backup\nHEALTH\t3\t2\twg-backup\n");
+    ParseStatus(buf, m);
+    CHECK(!m.cfg.healthCheck);
+    CHECK(m.cfg.fallbackTunnel >= 0 && StrEq(m.cfg.tunnels[m.cfg.fallbackTunnel], L"wg-backup"));
+    CHECK(m.cfg.defaultTunnel >= 0 && StrEq(m.cfg.tunnels[m.cfg.defaultTunnel], L"wg-home"));
+    CHECK(m.healthSeq == 3 && m.healthEvent == 2 && StrEq(m.healthTunnel, L"wg-backup"));
+
+    // Ohne Ersatztunnel (leeres Feld); wiederverwendetes Modell wird zurueckgesetzt
+    StrCopy(buf, _countof(buf), L"V\t2\nOPT2\t1\t\nHEALTH\t0\t0\t\n");
+    ParseStatus(buf, m);
+    CHECK(m.cfg.healthCheck && m.cfg.fallbackTunnel == kNoTunnel);
+    CHECK(m.healthSeq == 0 && m.healthEvent == 0 && m.healthTunnel[0] == 0);
+    CHECK(!m.fallbackActive && m.fallbackFrom[0] == 0);
+    StrCopy(buf, _countof(buf), L"V\t2\nHEALTH\t9\t4\twg-home\nFALLBACK\t1\twg-home\n");
+    ParseStatus(buf, m);
+    CHECK(m.healthSeq == 9 && m.healthEvent == 4 && StrEq(m.healthTunnel, L"wg-home"));
+    CHECK(m.fallbackActive && StrEq(m.fallbackFrom, L"wg-home"));
+    StrCopy(buf, _countof(buf), L"V\t2\nCONN\t4\n");
+    ParseStatus(buf, m);
+    CHECK(m.healthSeq == 0 && m.healthEvent == 0 && m.healthTunnel[0] == 0);
+    CHECK(!m.fallbackActive && m.fallbackFrom[0] == 0);
+}
+
+// B4/B5: Grund des Tunnelwechsels und Standorthinweis aus einer echten Statusantwort (IF- und RULE-Zeilen).
+static void TestParseStatusSwitchNote() {
+    wchar_t buf[2048];
+    StatusModel m;
+    ZeroBytes(&m, sizeof m);
+    // WLAN ohne SSID und BSSID (Standortzugriff aus), LAN mit Regel "office" -> wg-office
+    StrCopy(buf, _countof(buf),
+            L"V\t2\nSEQ\t7\nSVC\tauto\t0\t\nCFG\t1\t\nOPT\t2500\t0\t0\twg-home\n"
+            L"TARGET\twg-office\t0\t0\t0\n"
+            L"IF\t2\tWLAN\t00:11:22:33:44:55\t\t\t\t\n"
+            L"IF\t1\tEthernet\taa:bb:cc:dd:ee:ff\tcorp.example\t\t\toffice\n"
+            L"RULE\thome\t2\tMeinWLAN\t\t00:11:22:33:44:55\t\tnone\n"
+            L"RULE\toffice\t-1\t\t\taa:bb:cc:dd:ee:ff\tcorp.example\twg-office\n");
+    ParseStatus(buf, m);
+    CHECK(m.nIf == 2 && m.ifs[0].kind == IfKind::Wifi && !m.ifs[0].hasSsid && !m.ifs[0].hasBssid);
+    CHECK(WifiNameMissing(m.ifs, m.nIf));
+    int k = -1;
+    CHECK(SwitchNoteReason(m.cfg, m.ifRule, m.nIf, m.target, k) == SwitchReason::TunnelOn && k == 1);
+    CHECK(StrEq(m.ifRule[k], L"office"));
+
+    // WLAN mit SSID (Regel home, vertraut): kein Hinweis, Tunnel aus mit Regelname
+    StrCopy(buf, _countof(buf),
+            L"V\t2\nSVC\tauto\t0\t\nCFG\t1\t\nOPT\t2500\t0\t0\twg-home\n"
+            L"TARGET\t\t0\t0\t0\n"
+            L"IF\t2\tWLAN\t00:11:22:33:44:55\t\tMeinWLAN\t02:00:00:00:00:09\thome\n"
+            L"RULE\thome\t2\tMeinWLAN\t\t00:11:22:33:44:55\t\tnone\n");
+    ParseStatus(buf, m);
+    CHECK(!WifiNameMissing(m.ifs, m.nIf));
+    CHECK(SwitchNoteReason(m.cfg, m.ifRule, m.nIf, m.target, k) == SwitchReason::OffTrusted && k == 0);
+
+    // kein Netz
+    StrCopy(buf, _countof(buf), L"V\t2\nSVC\tauto\t0\t\nTARGET\t\t0\t0\t0\n");
+    ParseStatus(buf, m);
+    CHECK(!WifiNameMissing(m.ifs, m.nIf));
+    CHECK(SwitchNoteReason(m.cfg, m.ifRule, m.nIf, m.target, k) == SwitchReason::OffNoNetwork);
+}
+
+// B2: GUARD <aktiv> <modus> <seq> <ereignis>.
+static void TestParseStatusGuard() {
+    wchar_t buf[512];
+    StatusModel m;
+    ZeroBytes(&m, sizeof m);
+
+    // Aelterer Dienst ohne GUARD: unbekannt, nicht aktiv, Voreinstellung des Modus
+    StrCopy(buf, _countof(buf), L"V\t2\nOPT\t2500\t0\t0\twg-home\n");
+    ParseStatus(buf, m);
+    CHECK(!m.guardKnown && !m.guardActive && m.guardSeq == 0 && m.guardEvent == 0);
+    CHECK(m.cfg.leakMode == LeakMode::Switching);
+
+    StrCopy(buf, _countof(buf), L"V\t2\nGUARD\t1\t2\t5\t1\n");
+    ParseStatus(buf, m);
+    CHECK(m.guardKnown && m.guardActive && m.cfg.leakMode == LeakMode::Strict);
+    CHECK(m.guardSeq == 5 && m.guardEvent == kGuardUnprotected);
+
+    StrCopy(buf, _countof(buf), L"V\t2\nGUARD\t0\t0\t0\t0\n");
+    ParseStatus(buf, m);
+    CHECK(m.guardKnown && !m.guardActive && m.cfg.leakMode == LeakMode::Off && m.guardSeq == 0);
+
+    // Ungueltiger Modus: Voreinstellung bleibt
+    StrCopy(buf, _countof(buf), L"V\t2\nGUARD\t0\t9\t1\t1\n");
+    ParseStatus(buf, m);
+    CHECK(m.cfg.leakMode == LeakMode::Switching && m.guardSeq == 1);
+
+    // Wiederverwendetes Modell wird zurueckgesetzt
+    StrCopy(buf, _countof(buf), L"V\t2\nCONN\t4\n");
+    ParseStatus(buf, m);
+    CHECK(!m.guardKnown && !m.guardActive && m.guardSeq == 0 && m.guardEvent == 0);
 }
 
 // Portal-Anmeldemodus: PLOGIN <Restsekunden> und PLEND <seq> <grund>.
@@ -458,6 +661,221 @@ static void TestSha256Sums() {
 }
 
 // 1.7.1: Tunnel-Editor zeigt private Schluessel und PresharedKeys als "(hidden)" und setzt sie beim Speichern ein.
+// 1.8.0 (B3): Sicherungsdatei - Rundweg, falsches Passwort, gekuerzte/defekte/veraenderte Dateien.
+namespace {
+const char kPw[] = "richtiges Pferd 9";
+const char kTun1[] = "[Interface]\nPrivateKey = aaaa\n\n[Peer]\nPublicKey = bbbb\nAllowedIPs = 0.0.0.0/0\n";
+const char kTun2[] = "[Interface]\r\nPrivateKey = cccc\r\n[Peer]\r\nPublicKey = dddd\r\n";
+const wchar_t kCfg[] = L"\xFEFF[general]\r\ndefault_tunnel = wg-home\r\n";
+
+DWORD PwLen(const char* s) { return static_cast<DWORD>(std::strlen(s)); }
+const BYTE* Bytes(const void* p) { return static_cast<const BYTE*>(p); }
+
+bool BuildSample(BackupBuf& b) {
+    return BackupAddEntry(b, kBackupConfig, L"config.ini", Bytes(kCfg), static_cast<DWORD>(sizeof kCfg - sizeof(wchar_t))) &&
+           BackupAddEntry(b, kBackupTunnel, L"wg-home", Bytes(kTun1), static_cast<DWORD>(sizeof kTun1 - 1)) &&
+           BackupAddEntry(b, kBackupTunnel, L"wg-office.2", Bytes(kTun2), static_cast<DWORD>(sizeof kTun2 - 1));
+}
+
+// Container von Hand schreiben (auch ungueltige), little endian.
+struct Raw {
+    BYTE  b[1024];
+    DWORD n;
+    void U8(unsigned v) { if (n < sizeof b) b[n++] = static_cast<BYTE>(v); }
+    void U16(unsigned v) { U8(v & 0xFFu); U8((v >> 8) & 0xFFu); }
+    void U32(DWORD v) { for (int i = 0; i < 4; ++i) U8((v >> (8 * i)) & 0xFFu); }
+    void Name(const wchar_t* s) { U16(static_cast<unsigned>(StrLen(s))); for (const wchar_t* p = s; *p; ++p) U16(static_cast<unsigned>(*p)); }
+    void Entry(unsigned type, const wchar_t* name, const char* data) {
+        U8(type);
+        Name(name);
+        const DWORD len = static_cast<DWORD>(std::strlen(data));
+        U32(len);
+        for (DWORD i = 0; i < len; ++i) U8(static_cast<unsigned char>(data[i]));
+    }
+};
+
+bool ParseRaw(const Raw& r) {
+    static BackupEntry e[kBackupMaxEntries];
+    int count = -1;
+    const bool ok = BackupParse(r.b, r.n, e, kBackupMaxEntries, count);
+    if (!ok && (count != 0 || GetLastError() != ERROR_INVALID_DATA)) return true;   // Fehlschlag muss sauber sein
+    return ok;
+}
+} // namespace
+
+static void TestBackupContainer() {
+    BackupBuf b = {};
+    CHECK(BuildSample(b));
+    CHECK(b.len == 4 + (1 + 2 + 20 + 4 + (sizeof kCfg - 2)) + (1 + 2 + 14 + 4 + (sizeof kTun1 - 1)) +
+                   (1 + 2 + 22 + 4 + (sizeof kTun2 - 1)));
+    CHECK(b.p[0] == 3 && b.p[1] == 0 && b.p[2] == 0 && b.p[3] == 0);
+    CHECK(b.p[4] == kBackupConfig && b.p[5] == 10 && b.p[6] == 0 && b.p[7] == 'c' && b.p[8] == 0);
+
+    static BackupEntry e[kBackupMaxEntries];
+    int count = 0;
+    CHECK(BackupParse(b.p, b.len, e, kBackupMaxEntries, count) && count == 3);
+    CHECK(e[0].type == kBackupConfig && StrEq(e[0].name, L"config.ini") && e[0].len == sizeof kCfg - 2 &&
+          std::memcmp(e[0].data, kCfg, e[0].len) == 0);
+    CHECK(e[1].type == kBackupTunnel && StrEq(e[1].name, L"wg-home") && e[1].len == sizeof kTun1 - 1 &&
+          std::memcmp(e[1].data, kTun1, e[1].len) == 0);
+    CHECK(e[2].type == kBackupTunnel && StrEq(e[2].name, L"wg-office.2") && e[2].len == sizeof kTun2 - 1 &&
+          std::memcmp(e[2].data, kTun2, e[2].len) == 0);
+    BackupBufFree(b);
+    CHECK(b.p == nullptr && b.len == 0);
+
+    // Ungueltige Eintraege lehnt schon BackupAddEntry ab (keine Sicherung, die sich nicht einspielen laesst).
+    BackupBuf c = {};
+    CHECK(!BackupAddEntry(c, kBackupTunnel, L"Büro", Bytes(kTun2), 4));
+    CHECK(BackupAddEntry(c, kBackupConfig, L"config.ini", Bytes(kCfg), 8));
+    CHECK(!BackupAddEntry(c, kBackupTunnel, L"", Bytes(kTun1), 4));
+    CHECK(!BackupAddEntry(c, kBackupTunnel, L"wg-x", Bytes(kTun1), 0));
+    CHECK(!BackupAddEntry(c, kBackupTunnel, L"wg-x", nullptr, 4));
+    CHECK(!BackupAddEntry(c, 3, L"wg-x", Bytes(kTun1), 4));
+    CHECK(!BackupAddEntry(c, kBackupTunnel, L"wg-x", Bytes(kTun1), kBackupMaxTunnelBytes + 1));
+    CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+    for (int i = 0; i < kBackupMaxEntries - 1; ++i) {
+        wchar_t name[16];
+        FormatBuf(name, _countof(name), L"t%d", i);
+        CHECK(BackupAddEntry(c, kBackupTunnel, name, Bytes(kTun1), 4));
+    }
+    CHECK(!BackupAddEntry(c, kBackupTunnel, L"zu-viele", Bytes(kTun1), 4));   // Anzahl begrenzt
+    CHECK(BackupParse(c.p, c.len, e, kBackupMaxEntries, count) && count == kBackupMaxEntries);
+    CHECK(!BackupParse(c.p, c.len, e, kBackupMaxEntries - 1, count) && count == 0);   // passt nicht in out
+    BackupBufFree(c);
+
+    // Gueltiger Container von Hand, dann jede Abweichung
+    Raw r = {};
+    r.U32(2); r.Entry(1, L"config.ini", "cfg"); r.Entry(2, L"wg-a", "conf");
+    CHECK(ParseRaw(r));
+    Raw t = r; t.n -= 1;                       CHECK(!ParseRaw(t));   // gekuerzt (Daten)
+    t = r; t.U8(0);                             CHECK(!ParseRaw(t));   // Byte am Ende
+    t = r; t.b[0] = 3;                          CHECK(!ParseRaw(t));   // Anzahl groesser als Inhalt
+    t = r; t.b[0] = 1;                          CHECK(!ParseRaw(t));   // Anzahl kleiner (Rest bleibt uebrig)
+    t = r; t.b[0] = 0;                          CHECK(!ParseRaw(t));   // keine Eintraege
+    t = r; t.b[0] = t.b[1] = t.b[2] = t.b[3] = 0xFF;  CHECK(!ParseRaw(t));   // Anzahl-Ueberlauf
+    t = r; t.b[0] = static_cast<BYTE>(kBackupMaxEntries + 1); CHECK(!ParseRaw(t));
+    t = r; t.b[5] = 0xFF; t.b[6] = 0xFF;        CHECK(!ParseRaw(t));   // Namenslaenge 65535
+    t = r; t.b[5] = 0;                          CHECK(!ParseRaw(t));   // Namenslaenge 0
+    t = r; t.b[5] = static_cast<BYTE>(kBackupNameMax + 1);         CHECK(!ParseRaw(t));   // Name zu lang
+    {
+        const DWORD lenPos = 4 + 3 + 20;        // Datenlaenge des ersten Eintrags
+        t = r; t.b[lenPos] = t.b[lenPos + 1] = t.b[lenPos + 2] = t.b[lenPos + 3] = 0xFF;  CHECK(!ParseRaw(t));
+        t = r; t.b[lenPos + 3] = 0x80;          CHECK(!ParseRaw(t));   // Datenlaenge > 2 GB
+        t = r; t.b[lenPos] = 0;                 CHECK(!ParseRaw(t));   // Datenlaenge 0
+    }
+    t = r; t.b[4] = 7;                          CHECK(!ParseRaw(t));   // unbekannter Typ
+    t = r; t.b[4] = 2;                          CHECK(!ParseRaw(t));   // keine config.ini mehr (und "config.ini" ist ein gueltiger Tunnelname -> 2 Tunnel)
+    t = r; t.b[7] = 0;                          CHECK(!ParseRaw(t));   // NUL im Namen
+    for (DWORD cut = 0; cut < r.n; ++cut) {     // jede Kuerzung scheitert sauber
+        t = r; t.n = cut;
+        CHECK(!ParseRaw(t));
+    }
+    Raw d = {}; d.U32(2); d.Entry(1, L"config.ini", "a"); d.Entry(1, L"config.ini", "b");  CHECK(!ParseRaw(d));   // zwei config.ini
+    d = {}; d.U32(1); d.Entry(2, L"wg-a", "a");                                            CHECK(!ParseRaw(d));   // keine config.ini
+    d = {}; d.U32(3); d.Entry(1, L"c", "a"); d.Entry(2, L"wg-a", "a"); d.Entry(2, L"WG-A", "b");  CHECK(!ParseRaw(d));   // doppelt
+    d = {}; d.U32(2); d.Entry(1, L"c", "a"); d.Entry(2, L"..\\x", "a");                    CHECK(!ParseRaw(d));   // ungueltiger Name
+    d = {}; d.U32(2); d.Entry(2, L"wg-b", "a"); d.Entry(1, L"c", "a");                     CHECK(ParseRaw(d));    // Reihenfolge egal
+    CHECK(!BackupParse(nullptr, 0, e, kBackupMaxEntries, count));
+    CHECK(!BackupParse(r.b, 3, e, kBackupMaxEntries, count));
+}
+
+static void TestBackupCrypto() {
+    BackupBuf b = {};
+    CHECK(BackupAddEntry(b, kBackupConfig, L"config.ini", Bytes(kCfg), static_cast<DWORD>(sizeof kCfg - sizeof(wchar_t))));
+    CHECK(BackupAddEntry(b, kBackupTunnel, L"wg-home", Bytes(kTun1), static_cast<DWORD>(sizeof kTun1 - 1)));
+    CHECK(BackupAddEntry(b, kBackupTunnel, L"wg-office", Bytes(kTun2), static_cast<DWORD>(sizeof kTun2 - 1)));
+
+    // Rundweg mit der echten Iterationszahl
+    BYTE* file = nullptr;
+    DWORD fileLen = 0;
+    CHECK(BackupEncrypt(b.p, b.len, Bytes(kPw), PwLen(kPw), kBackupIterations, file, fileLen));
+    if (!file) { BackupBufFree(b); return; }
+    CHECK(fileLen == kBackupHeaderBytes + b.len + kBackupTagBytes);
+    CHECK(std::memcmp(file, "WGASBK01", 8) == 0);
+    CHECK(file[8] == 0xC0 && file[9] == 0x27 && file[10] == 0x09 && file[11] == 0x00);   // 600000 little endian
+    CHECK(std::memcmp(file + kBackupHeaderBytes, b.p, b.len) != 0);                      // kein Klartext
+    BYTE* plain = nullptr;
+    DWORD plainLen = 0;
+    CHECK(BackupDecrypt(file, fileLen, Bytes(kPw), PwLen(kPw), plain, plainLen));
+    CHECK(plain && plainLen == b.len && std::memcmp(plain, b.p, b.len) == 0);
+    static BackupEntry e[kBackupMaxEntries];
+    int count = 0;
+    CHECK(plain && BackupParse(plain, plainLen, e, kBackupMaxEntries, count) && count == 3 &&
+          StrEq(e[2].name, L"wg-office") && e[2].len == sizeof kTun2 - 1 && std::memcmp(e[2].data, kTun2, e[2].len) == 0);
+    BackupFreeBytes(plain, plainLen);
+    CHECK(plain == nullptr);
+
+    // Falsches Passwort (auch nur ein Zeichen anders bzw. kuerzer)
+    const char wrong[] = "richtiges Pferd 8";
+    CHECK(!BackupDecrypt(file, fileLen, Bytes(wrong), PwLen(wrong), plain, plainLen) && GetLastError() == ERROR_INVALID_PASSWORD);
+    CHECK(plain == nullptr && plainLen == 0);
+    CHECK(!BackupDecrypt(file, fileLen, Bytes(kPw), PwLen(kPw) - 1, plain, plainLen) && GetLastError() == ERROR_INVALID_PASSWORD);
+    CHECK(!BackupDecrypt(file, fileLen, Bytes(kPw), 0, plain, plainLen) && GetLastError() == ERROR_INVALID_PASSWORD);
+    BackupFreeBytes(file, fileLen);
+
+    // Veraenderungen (schneller mit der kleinsten zulaessigen Iterationszahl)
+    CHECK(BackupEncrypt(b.p, b.len, Bytes(kPw), PwLen(kPw), kBackupMinIterations, file, fileLen));
+    BYTE* other = nullptr;
+    DWORD otherLen = 0;
+    CHECK(BackupEncrypt(b.p, b.len, Bytes(kPw), PwLen(kPw), kBackupMinIterations, other, otherLen));
+    CHECK(file && other && otherLen == fileLen &&
+          std::memcmp(file + 12, other + 12, kBackupSaltBytes + kBackupNonceBytes) != 0);   // Salz/Nonce zufaellig
+    BackupFreeBytes(other, otherLen);
+    if (!file) { BackupBufFree(b); return; }
+    static BYTE t[4096];
+    CHECK(fileLen <= sizeof t);
+    auto tampered = [&](DWORD at, BYTE x, DWORD expectErr) {
+        std::memcpy(t, file, fileLen);
+        t[at] = static_cast<BYTE>(t[at] ^ x);
+        BYTE* p = nullptr;
+        DWORD n = 0;
+        const bool ok = BackupDecrypt(t, fileLen, Bytes(kPw), PwLen(kPw), p, n);
+        const DWORD err = GetLastError();
+        if (p) BackupFreeBytes(p, n);
+        return !ok && err == expectErr && p == nullptr;
+    };
+    CHECK(tampered(fileLen - 1, 0x01, ERROR_INVALID_PASSWORD));                       // Tag
+    CHECK(tampered(fileLen - kBackupTagBytes, 0x80, ERROR_INVALID_PASSWORD));         // Tag, erstes Byte
+    CHECK(tampered(kBackupHeaderBytes + 5, 0x01, ERROR_INVALID_PASSWORD));            // Chiffrat
+    CHECK(tampered(8, 0x01, ERROR_INVALID_PASSWORD));                                 // AAD: Iterationen 100001
+    CHECK(tampered(12, 0x01, ERROR_INVALID_PASSWORD));                                // Salz
+    CHECK(tampered(12 + kBackupSaltBytes, 0x01, ERROR_INVALID_PASSWORD));             // Nonce
+    CHECK(tampered(0, 0x01, ERROR_BAD_FORMAT));                                       // Magic
+    CHECK(tampered(7, 0x03, ERROR_BAD_FORMAT));                                       // Version "WGASBK02"
+    CHECK(tampered(11, 0x80, ERROR_BAD_FORMAT));                                      // Iterationen > Obergrenze
+    {
+        std::memcpy(t, file, fileLen);
+        t[8] = t[9] = t[10] = t[11] = 0;                                              // 0 Iterationen
+        BYTE* p = nullptr;
+        DWORD n = 0;
+        CHECK(!BackupDecrypt(t, fileLen, Bytes(kPw), PwLen(kPw), p, n) && GetLastError() == ERROR_BAD_FORMAT);
+    }
+    // Gekuerzt oder verlaengert
+    const DWORD cuts[] = { 0, 1, 8, 12, kBackupHeaderBytes, kBackupHeaderBytes + 3 + kBackupTagBytes };
+    for (DWORD cut : cuts) {
+        BYTE* p = nullptr;
+        DWORD n = 0;
+        CHECK(!BackupDecrypt(file, cut, Bytes(kPw), PwLen(kPw), p, n) && GetLastError() == ERROR_BAD_FORMAT && !p);
+    }
+    {
+        BYTE* p = nullptr;
+        DWORD n = 0;
+        CHECK(!BackupDecrypt(file, fileLen - 1, Bytes(kPw), PwLen(kPw), p, n) && GetLastError() == ERROR_INVALID_PASSWORD);
+        std::memcpy(t, file, fileLen);
+        t[fileLen] = 0;
+        CHECK(!BackupDecrypt(t, fileLen + 1, Bytes(kPw), PwLen(kPw), p, n) && GetLastError() == ERROR_INVALID_PASSWORD);
+        CHECK(!BackupDecrypt(file, kBackupMaxFileBytes + 1, Bytes(kPw), PwLen(kPw), p, n) && GetLastError() == ERROR_BAD_FORMAT);
+        CHECK(!BackupDecrypt(nullptr, fileLen, Bytes(kPw), PwLen(kPw), p, n) && GetLastError() == ERROR_BAD_FORMAT);
+    }
+    BackupFreeBytes(file, fileLen);
+
+    // Verschluesseln: ungueltige Parameter
+    CHECK(!BackupEncrypt(b.p, b.len, Bytes(kPw), 0, kBackupIterations, file, fileLen) && !file);
+    CHECK(!BackupEncrypt(b.p, b.len, Bytes(kPw), PwLen(kPw), kBackupMinIterations - 1, file, fileLen) && !file);
+    CHECK(!BackupEncrypt(b.p, 3, Bytes(kPw), PwLen(kPw), kBackupIterations, file, fileLen) && !file);
+    BackupBufFree(b);
+}
+
 static void TestHiddenKeys() {
     static HiddenKeys k;
     const wchar_t conf[] =
@@ -613,9 +1031,14 @@ int main() {
     TestConfigRoundTrip();
     TestConfigErrors();
     TestConfigCaptiveDefault();
+    TestConfigHealth();
+    TestConfigLeak();
     TestParseStatus();
     TestParseStatusCaptiveTags();
     TestParseStatusPortalLogin();
+    TestParseStatusHealth();
+    TestParseStatusGuard();
+    TestParseStatusSwitchNote();
     TestReleaseJsonValid();
     TestReleaseJsonForeignZipSameArch();
     TestReleaseJsonOnlyForeign();
@@ -628,6 +1051,8 @@ int main() {
     TestMsiPackageName();
     TestEcdsaSignature();
     TestHiddenKeys();
+    TestBackupContainer();
+    TestBackupCrypto();
     std::printf("%d Parser-Pruefungen, %d Fehler\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }

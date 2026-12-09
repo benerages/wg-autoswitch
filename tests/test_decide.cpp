@@ -307,6 +307,324 @@ int main() {
         CHECK(!ParseVersion(L"", a));
     }
 
+    // Toter Tunnel (B1): Voreinstellungen
+    {
+        Config c;
+        ResetConfig(c);
+        CHECK(c.healthCheck);
+        CHECK(c.fallbackTunnel == kNoTunnel);
+    }
+
+    // Toter Tunnel: ruhender Tunnel (tx unveraendert) ist nie tot, auch nach langer Zeit
+    {
+        TunnelHealth h;
+        HealthReset(h, 1000);
+        CHECK(HealthUpdate(h, 1000, 0, 0) == HealthVerdict::Wait);   // Basismessung
+        bool dead = false;
+        for (unsigned long long t = 11000; t <= 3600000; t += 10000)
+            if (HealthUpdate(h, t, 5000, 7000 + (t > 500000 ? 100 : 0)) == HealthVerdict::Dead) dead = true;
+        CHECK(!dead);   // tx waechst insgesamt nur um 100 Byte (< 512)
+    }
+
+    // Toter Tunnel: nur tx waechst -> tot nach >= 30 s ohne rx (nicht vorher)
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        CHECK(HealthUpdate(h, 0, 100, 100) == HealthVerdict::Wait);
+        CHECK(HealthUpdate(h, 10000, 100, 400) == HealthVerdict::Wait);    // Anlaufzeit (15 s)
+        CHECK(HealthUpdate(h, 20000, 100, 800) == HealthVerdict::Quiet);   // erst 20 s ohne rx
+        CHECK(HealthUpdate(h, 29999, 100, 900) == HealthVerdict::Quiet);   // knapp unter 30 s
+        CHECK(HealthUpdate(h, 30000, 100, 1000) == HealthVerdict::Dead);
+    }
+
+    // Toter Tunnel: Schwelle 512 Byte tx seit der letzten rx-Zunahme
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 1000);
+        for (unsigned long long t = 10000; t <= 30000; t += 10000) HealthUpdate(h, t, 0, 1200);
+        CHECK(HealthUpdate(h, 40000, 0, 1511) == HealthVerdict::Quiet);   // 511 Byte
+        CHECK(HealthUpdate(h, 50000, 0, 1512) == HealthVerdict::Dead);    // 512 Byte
+    }
+
+    // Toter Tunnel: Anlaufzeit 15 s - vorher nie tot, auch wenn alles andere passt
+    {
+        TunnelHealth h;
+        HealthReset(h, 100000);
+        HealthUpdate(h, 100000, 0, 0);
+        h.rxSinceMs = 60000;   // kuenstlich alte rx-Zeit: nur die Anlaufzeit darf schuetzen
+        CHECK(HealthUpdate(h, 114999, 0, 100000) == HealthVerdict::Wait);
+        CHECK(HealthUpdate(h, 115000, 0, 100100) == HealthVerdict::Dead);
+    }
+
+    // Toter Tunnel: rx kommt wieder -> lebendig, Zeitfenster beginnt neu
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 0);
+        CHECK(HealthUpdate(h, 20000, 0, 600) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 30000, 50, 700) == HealthVerdict::Alive);
+        CHECK(HealthUpdate(h, 40000, 50, 2000) == HealthVerdict::Quiet);   // erst 10 s seit rx
+        CHECK(HealthUpdate(h, 59999, 50, 3000) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 60000, 50, 3000) == HealthVerdict::Dead);   // 30 s seit rx, 2300 Byte tx
+        // Lebenszeichen auch in der Anlaufzeit (Antwort gleich nach dem Neustart)
+        HealthReset(h, 100000);
+        HealthUpdate(h, 100000, 0, 0);
+        CHECK(HealthUpdate(h, 105000, 10, 10) == HealthVerdict::Alive);
+    }
+
+    // Toter Tunnel: Zaehler kleiner (Adapter neu angelegt) -> neue Basis statt falscher Differenz
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 900000, 900000);
+        CHECK(HealthUpdate(h, 20000, 900000, 901000) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 30000, 0, 200) == HealthVerdict::Wait);     // Reset erkannt
+        CHECK(HealthUpdate(h, 50000, 0, 1000) == HealthVerdict::Quiet);   // 20 s seit neuer Basis
+        CHECK(HealthUpdate(h, 60000, 0, 1000) == HealthVerdict::Dead);    // 30 s, 800 Byte
+        // nur tx zurueckgesetzt, rx nicht: ebenfalls neue Basis
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 10, 5000);
+        CHECK(HealthUpdate(h, 40000, 10, 100) == HealthVerdict::Wait);
+    }
+
+    // Toter Tunnel: Messluecke (Standby) -> neue Basis und neue Anlaufzeit
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 100, 100);
+        CHECK(HealthUpdate(h, 20000, 100, 300) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 3620000, 100, 5000) == HealthVerdict::Wait);   // 1 h spaeter: Luecke
+        CHECK(HealthUpdate(h, 3630000, 100, 6000) == HealthVerdict::Wait);   // Anlaufzeit neu
+        CHECK(HealthUpdate(h, 3640000, 100, 7000) == HealthVerdict::Quiet);  // 20 s seit neuer Basis
+        CHECK(HealthUpdate(h, 3650000, 100, 8000) == HealthVerdict::Dead);   // 30 s, 3000 Byte
+        // normale Taktabweichung (Toleranz, verzoegerter Takt) ist keine Luecke
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 0);
+        CHECK(HealthUpdate(h, 25000, 0, 600) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 55000, 0, 700) == HealthVerdict::Dead);       // Abstand 30 s = kHealthGapMs
+    }
+
+    // Toter Tunnel: Vorgehen nach dem n-ten Ausfall in Folge
+    {
+        CHECK(HealthOnDead(1, true) == HealthAction::Restart);
+        CHECK(HealthOnDead(2, true) == HealthAction::Restart);
+        CHECK(HealthOnDead(3, true) == HealthAction::Fallback);
+        CHECK(HealthOnDead(1, false) == HealthAction::Restart);
+        CHECK(HealthOnDead(2, false) == HealthAction::Restart);
+        CHECK(HealthOnDead(3, false) == HealthAction::Backoff);
+        CHECK(HealthOnDead(9, false) == HealthAction::Backoff);
+        CHECK(HealthBackoffMs(3) == 60000ull);
+        CHECK(HealthBackoffMs(4) == 300000ull);
+        CHECK(HealthBackoffMs(5) == 900000ull);
+        CHECK(HealthBackoffMs(50) == 900000ull);
+    }
+
+    // Schutz vor Datenlecks (B2): Voreinstellung
+    {
+        Config c;
+        ResetConfig(c);
+        CHECK(c.leakMode == LeakMode::Switching);
+        CHECK(static_cast<int>(LeakMode::Off) == 0 && static_cast<int>(LeakMode::Switching) == 1 &&
+              static_cast<int>(LeakMode::Strict) == 2);   // Werte der Statuszeile GUARD
+    }
+
+    // Schutz vor Datenlecks: GuardDecide
+    {
+        // Grundfall: fremdes Netz, Tunnel gewollt, laeuft noch nicht, Umschaltung laeuft
+        GuardInput b{ LeakMode::Switching, true, true, false, false, false, false, true, false };
+        GuardInput in = b;
+        GuardWant w = GuardDecide(in);
+        CHECK(w.on && !w.tunnelPermit);
+        // switching: Tunnel laeuft -> aus
+        in = b; in.tunnelUp = true;
+        CHECK(!GuardDecide(in).on);
+        // switching: Zeitgrenze abgelaufen -> aus (Tunnel laeuft noch nicht)
+        in = b; in.capExpired = true;
+        CHECK(!GuardDecide(in).on);
+        // switching: keine Umschaltung -> aus
+        in = b; in.switching = false;
+        CHECK(!GuardDecide(in).on);
+        // vertrautes Netz / kein Tunnel gewollt -> aus (beide Modi)
+        in = b; in.wantTunnel = false;
+        CHECK(!GuardDecide(in).on);
+        in.mode = LeakMode::Strict;
+        CHECK(!GuardDecide(in).on);
+        // manuell verbunden in einem vertrauten Netz: keine Sperre (beide Modi)
+        in = b; in.untrusted = false;
+        CHECK(!GuardDecide(in).on);
+        in.mode = LeakMode::Strict;
+        CHECK(!GuardDecide(in).on);
+        // Pause, manuelles Trennen, Portal-Anmeldung heben immer auf (beide Modi)
+        for (int m = 1; m <= 2; ++m) {
+            const LeakMode mode = static_cast<LeakMode>(m);
+            in = b; in.mode = mode; in.paused = true;
+            CHECK(!GuardDecide(in).on);
+            in = b; in.mode = mode; in.manualOff = true;
+            CHECK(!GuardDecide(in).on);
+            in = b; in.mode = mode; in.portal = true;
+            CHECK(!GuardDecide(in).on);
+        }
+        // off: nie
+        in = b; in.mode = LeakMode::Off;
+        CHECK(!GuardDecide(in).on);
+        // strict: an, solange der Tunnel startet (ohne Freigabe), auch ohne Umschaltung
+        in = b; in.mode = LeakMode::Strict; in.switching = false;
+        w = GuardDecide(in);
+        CHECK(w.on && !w.tunnelPermit);
+        // strict: Tunnel laeuft -> an, mit Freigabe des Tunnel-Adapters
+        in.tunnelUp = true;
+        w = GuardDecide(in);
+        CHECK(w.on && w.tunnelPermit);
+        // strict: keine Zeitgrenze
+        in.tunnelUp = false; in.switching = true; in.capExpired = true;
+        w = GuardDecide(in);
+        CHECK(w.on && !w.tunnelPermit);
+        // switching braucht nie die Freigabe (aus, sobald der Tunnel laeuft)
+        in = b;
+        CHECK(!GuardDecide(in).tunnelPermit);
+    }
+
+    // Schutz vor Datenlecks: Beginn einer Umschaltung
+    {
+        const LeakMode S = LeakMode::Switching;
+        CHECK(GuardBeginSwitch(S, true, true, false, false, false, false));
+        CHECK(!GuardBeginSwitch(LeakMode::Strict, true, true, false, false, false, false));   // strict: ohne Zeitgrenze
+        CHECK(!GuardBeginSwitch(LeakMode::Off, true, true, false, false, false, false));
+        CHECK(!GuardBeginSwitch(S, false, true, false, false, false, false));   // kein Tunnel gewollt
+        CHECK(!GuardBeginSwitch(S, true, false, false, false, false, false));   // vertrautes Netz
+        CHECK(!GuardBeginSwitch(S, true, true, true, false, false, false));     // Tunnel laeuft schon
+        CHECK(!GuardBeginSwitch(S, true, true, false, true, false, false));     // Pause
+        CHECK(!GuardBeginSwitch(S, true, true, false, false, true, false));     // Portal-Anmeldung
+        CHECK(!GuardBeginSwitch(S, true, true, false, false, false, true));     // Zeitgrenze in diesem Netz abgelaufen
+        CHECK(kGuardSwitchMs == 30000ull);
+    }
+
+    // Hinweis bei Tunnelwechsel (B4): Ausgangsstand, Entprellung, Endstand
+    {
+        auto view = [](const wchar_t* target, unsigned long long seq = 5, bool automatic = true, bool fallback = false) {
+            SwitchView v{ true, automatic, fallback, seq, target };
+            return v;
+        };
+        SwitchNotifier n;
+        ZeroBytes(&n, sizeof n);
+        // erster Stand nach dem Start: kein Hinweis
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home"), 1000));
+        CHECK(!n.pending);
+        CHECK(!SwitchNoteOnTimer(n, view(L"wg-home"), 1000));
+        // gleicher Stand: nichts
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home"), 2000));
+        CHECK(!n.pending);
+        // automatischer Wechsel: Zeitgeber, danach Hinweis
+        CHECK(SwitchNoteOnStatus(n, view(L""), 3000));
+        CHECK(n.pending && n.dueMs == 3000 + kSwitchNoteSettleMs);
+        CHECK(SwitchNoteOnTimer(n, view(L""), 6000));
+        CHECK(!n.pending && n.base[0] == 0);
+        // naechster Wechsel innerhalb von 10 s: wartet bis 10 s nach dem letzten Hinweis
+        CHECK(SwitchNoteOnStatus(n, view(L"wg-home"), 7000));
+        CHECK(n.dueMs == 6000 + kSwitchNoteGapMs);
+        // weitere Aenderungen waehrend des Wartens: kein neuer Zeitgeber, gemeldet wird der Endstand
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-office"), 8000));
+        CHECK(n.pending && n.dueMs == 16000);
+        CHECK(SwitchNoteOnTimer(n, view(L"wg-office"), 16000));
+        CHECK(StrEq(n.base, L"wg-office"));
+        // Wechsel und zurueck vor Ablauf: nichts (auch nicht, wenn der Zeitgeber noch kommt)
+        CHECK(SwitchNoteOnStatus(n, view(L"wg-home"), 30000));
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-office"), 31000));
+        CHECK(!n.pending);
+        CHECK(!SwitchNoteOnTimer(n, view(L"wg-office"), 33000));
+        // Zeitgeber laeuft ab, Stand inzwischen wieder wie gemeldet: nichts
+        CHECK(SwitchNoteOnStatus(n, view(L"wg-home"), 40000));
+        CHECK(!SwitchNoteOnTimer(n, view(L"WG-OFFICE"), 43000));   // Gross-/Kleinschreibung egal
+        // von Hand geschaltet: kein Hinweis, auch nicht beim Zurueck zur Automatik
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home", 6, false), 50000));
+        CHECK(!n.pending);
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-backup", 7, true), 51000));
+        CHECK(!n.pending && StrEq(n.base, L"wg-backup"));
+        // Wechsel wartet, dann manuell: verworfen
+        CHECK(SwitchNoteOnStatus(n, view(L"", 8), 60000));
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home", 9, false), 61000));
+        CHECK(!n.pending);
+        CHECK(!SwitchNoteOnTimer(n, view(L"wg-home", 9, false), 63000));
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home", 10), 64000));
+        // Ersatztunnel: Umschalten darauf ohne Hinweis; Netzwechsel danach (Ersatz aufgehoben) mit Hinweis
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-backup", 11, true, true), 70000));
+        CHECK(!n.pending && StrEq(n.base, L"wg-backup"));
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-backup", 12, true, true), 71000));
+        CHECK(SwitchNoteOnStatus(n, view(L"", 13), 80000));
+        CHECK(SwitchNoteOnTimer(n, view(L"", 13), 83000));
+        // Dienst getrennt und wieder verbunden: neuer Ausgangsstand, kein Hinweis
+        SwitchView off = view(L"");
+        off.connected = false;
+        CHECK(!SwitchNoteOnStatus(n, off, 90000));
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home", 1), 91000));
+        CHECK(!n.pending && StrEq(n.base, L"wg-home"));
+        // Wechsel wartet, Dienst bricht weg: verworfen
+        CHECK(SwitchNoteOnStatus(n, view(L"", 2), 100000));
+        CHECK(!SwitchNoteOnStatus(n, off, 101000));
+        CHECK(!SwitchNoteOnTimer(n, view(L"", 2), 103000));
+        CHECK(!SwitchNoteOnStatus(n, view(L"", 3), 104000));
+        // Dienst neu gestartet ohne beobachtete Trennung (SEQ kleiner): neuer Ausgangsstand
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home", 1), 110000));
+        CHECK(!n.pending && StrEq(n.base, L"wg-home"));
+        CHECK(SwitchNoteOnStatus(n, view(L"", 2), 120000));
+    }
+
+    // Hinweis bei Tunnelwechsel (B4): Grund aus den Regeln je Schnittstelle
+    {
+        wchar_t ifRule[3][kRuleLen] = {};
+        int idx = 99;
+        // Tunnel an: Regel, deren Tunnel dem Soll entspricht
+        StrCopy(ifRule[0], kRuleLen, L"office");
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"wg-office", idx) == SwitchReason::TunnelOn && idx == 0);
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"WG-Office", idx) == SwitchReason::TunnelOn && idx == 0);
+        // Tunnel an, Regel verlangt einen anderen Tunnel (z. B. Konflikt -> Standardtunnel): unbekanntes Netz
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"wg-home", idx) == SwitchReason::TunnelOn && idx == -1);
+        // Tunnel an ohne Regel
+        ifRule[0][0] = 0;
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"wg-home", idx) == SwitchReason::TunnelOn && idx == -1);
+        // Tunnel aus: vertrautes Netz (zweite Schnittstelle)
+        StrCopy(ifRule[1], kRuleLen, L"home-lan");
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 2, L"", idx) == SwitchReason::OffTrusted && idx == 1);
+        // Tunnel aus ohne Netz
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 0, L"", idx) == SwitchReason::OffNoNetwork && idx == -1);
+        // Tunnel aus, Regel "none" fehlt (kein Standardtunnel): unbekanntes Netz
+        ifRule[1][0] = 0;
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 2, L"", idx) == SwitchReason::OffUnknown && idx == -1);
+        // Regelname, den die Konfiguration nicht kennt (Status unvollstaendig)
+        StrCopy(ifRule[0], kRuleLen, L"gibt-es-nicht");
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"", idx) == SwitchReason::OffUnknown && idx == -1);
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"wg-office", idx) == SwitchReason::TunnelOn && idx == -1);
+    }
+
+    // Standorthinweis (B5): WLAN ohne SSID und BSSID, erst nach 10 s ununterbrochen
+    {
+        IfInfo f[2] = { MakeIf(IfKind::Ethernet, kHomeMac, L"home.lan", nullptr), MakeIf(IfKind::Wifi, kOtherMac, L"", nullptr) };
+        CHECK(WifiNameMissing(f, 2));
+        CHECK(!WifiNameMissing(f, 1));                  // nur LAN
+        CHECK(!WifiNameMissing(nullptr, 0));            // kein Netz
+        f[1].hasBssid = true;                           // BSSID lesbar: Standortzugriff ist es nicht
+        CHECK(!WifiNameMissing(f, 2));
+        f[1].hasBssid = false;
+        StrCopy(f[1].ssid, kSsidLen, L"MeinWLAN"); f[1].hasSsid = true;
+        CHECK(!WifiNameMissing(f, 2));
+        IfInfo m = MakeIf(IfKind::Mobile, nullptr, L"", nullptr);
+        CHECK(!WifiNameMissing(&m, 1));                 // Mobilfunk hat keine SSID
+
+        LocationHint h;
+        ZeroBytes(&h, sizeof h);
+        CHECK(!LocationHintUpdate(h, true, true, 1000));          // erstes Auftreten
+        CHECK(!LocationHintUpdate(h, true, true, 1000 + kLocationHintMs - 1));
+        CHECK(LocationHintUpdate(h, true, true, 1000 + kLocationHintMs));
+        CHECK(LocationHintUpdate(h, true, true, 60000));
+        CHECK(!LocationHintUpdate(h, true, false, 61000));        // SSID wieder lesbar
+        CHECK(!LocationHintUpdate(h, true, true, 62000));         // neu: Frist beginnt von vorn
+        CHECK(!LocationHintUpdate(h, true, true, 70000));
+        CHECK(LocationHintUpdate(h, true, true, 72000));
+        CHECK(!LocationHintUpdate(h, false, true, 73000));        // Dienst weg: kein Hinweis, Frist von vorn
+        CHECK(!LocationHintUpdate(h, true, true, 74000));
+    }
+
     std::printf("%d Pruefungen, %d Fehler\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }

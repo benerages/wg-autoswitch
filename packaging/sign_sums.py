@@ -2,12 +2,20 @@
 """Signiert SHA256SUMS.txt fuer die Update-Pruefung von WG-AutoSwitch.
 
     python3 packaging/sign_sums.py <privater-schluessel.pem> <SHA256SUMS.txt>
+            [--pub <oeffentlicher-schluessel.pem>] [--key-header <release_key.h>]
+    python3 packaging/sign_sums.py --emit-header <schluessel.pem> <release_key_test.h>
 
 Schreibt <SHA256SUMS.txt>.sig: ECDSA P-256 ueber SHA-256, 64 Byte r||s (big endian) - das Format,
 das BCryptVerifySignature erwartet. Danach wird die Signatur mit dem oeffentlichen Schluessel aus
 packaging/release-signing-key.pub.pem geprueft, und es wird kontrolliert, dass derselbe Schluessel
 in src/release_key.h eingebaut ist. Nur Python-Standardbibliothek und openssl.
+
+Nur fuer den CI-Test des In-App-Updates (Wegwerfschluessel, nie fuer Releases):
+  --emit-header  schreibt fuer einen (privaten oder oeffentlichen) P-256-Schluessel einen Header im
+                 Format von src/release_key.h (build.cmd mit WGAS_TEST_KEY_DIR bindet ihn ein).
+  --pub / --key-header  pruefen gegen diesen Schluessel bzw. Header statt gegen die echten Dateien.
 """
+import argparse
 import os
 import re
 import subprocess
@@ -55,17 +63,18 @@ def raw_to_der(raw):
     return b"\x30" + bytes([len(body)]) + body
 
 
-def pub_xy(pem_path):
-    der = subprocess.run(["openssl", "pkey", "-pubin", "-in", pem_path, "-outform", "DER"],
-                         check=True, capture_output=True).stdout
+def pub_xy(pem_path, private=False):
+    cmd = ["openssl", "pkey", "-in", pem_path, "-pubout", "-outform", "DER"] if private else \
+          ["openssl", "pkey", "-pubin", "-in", pem_path, "-outform", "DER"]
+    der = subprocess.run(cmd, check=True, capture_output=True).stdout
     # SubjectPublicKeyInfo fuer P-256 endet mit 0x04 || X || Y
     if len(der) != 91 or der[-65] != 0x04:
         raise ValueError("Kein unkomprimierter P-256-Schluessel: " + pem_path)
     return der[-64:]
 
 
-def embedded_keys():
-    text = open(KEY_HEADER, encoding="utf-8").read()
+def embedded_keys(header):
+    text = open(header, encoding="utf-8").read()
     keys = []
     for block in re.findall(r"\{([^{}]*)\}", text):
         vals = re.findall(r"0x([0-9a-fA-F]{2})", block)
@@ -74,10 +83,42 @@ def embedded_keys():
     return keys
 
 
+def is_private_pem(path):
+    return b"PRIVATE KEY" in open(path, "rb").read()
+
+
+def emit_header(key, out):
+    xy = pub_xy(key, private=is_private_pem(key))
+    rows = []
+    for i in range(0, 64, 16):
+        rows.append(", ".join("0x%02x" % b for b in xy[i:i + 16]))
+    body = ",\n      ".join(rows)
+    text = ("#pragma once\n"
+            "// release_key_test.h - von packaging/sign_sums.py --emit-header erzeugt.\n"
+            "// NUR fuer den CI-Test des In-App-Updates: Wegwerfschluessel, nie ausliefern.\n\n"
+            "namespace wgas {\n\n"
+            "inline constexpr unsigned char kReleaseKeys[][64] = {\n"
+            "    { " + body + " },\n"
+            "};\n\n"
+            "} // namespace wgas\n")
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    if embedded_keys(out) != [xy]:
+        sys.exit("Erzeugter Header laesst sich nicht wieder lesen: " + out)
+    print("Header geschrieben:", out)
+
+
 def main():
-    if len(sys.argv) != 3:
-        sys.exit(__doc__)
-    key, sums = sys.argv[1], sys.argv[2]
+    if len(sys.argv) == 4 and sys.argv[1] == "--emit-header":
+        emit_header(sys.argv[2], sys.argv[3])
+        return
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("key")
+    ap.add_argument("sums")
+    ap.add_argument("--pub", default=PUB_PEM)
+    ap.add_argument("--key-header", default=KEY_HEADER)
+    args = ap.parse_args()
+    key, sums, pub_pem, key_header = args.key, args.sums, args.pub, args.key_header
     with tempfile.TemporaryDirectory() as tmp:
         der_path = os.path.join(tmp, "sig.der")
         subprocess.run(["openssl", "dgst", "-sha256", "-sign", key, "-out", der_path, sums], check=True)
@@ -85,20 +126,12 @@ def main():
         # Gegenprobe: genau die geschriebenen 64 Byte mit dem veroeffentlichten Schluessel pruefen.
         chk = os.path.join(tmp, "chk.der")
         open(chk, "wb").write(raw_to_der(raw))
-        subprocess.run(["openssl", "dgst", "-sha256", "-verify", PUB_PEM, "-signature", chk, sums],
+        subprocess.run(["openssl", "dgst", "-sha256", "-verify", pub_pem, "-signature", chk, sums],
                        check=True, capture_output=True)
-    signer_pub = subprocess.run(["openssl", "pkey", "-in", key, "-pubout"], check=True,
-                                capture_output=True).stdout
-    with tempfile.NamedTemporaryFile(suffix=".pem", delete=False) as f:
-        f.write(signer_pub)
-        signer_pem = f.name
-    try:
-        if pub_xy(signer_pem) != pub_xy(PUB_PEM):
-            sys.exit("Der private Schluessel passt nicht zu packaging/release-signing-key.pub.pem")
-    finally:
-        os.unlink(signer_pem)
-    if pub_xy(PUB_PEM) not in embedded_keys():
-        sys.exit("packaging/release-signing-key.pub.pem ist nicht in src/release_key.h eingebaut")
+    if pub_xy(key, private=True) != pub_xy(pub_pem):
+        sys.exit("Der private Schluessel passt nicht zu " + pub_pem)
+    if pub_xy(pub_pem) not in embedded_keys(key_header):
+        sys.exit(pub_pem + " ist nicht in " + key_header + " eingebaut")
     with open(sums + ".sig", "wb") as f:
         f.write(raw)
     print("Signiert:", sums + ".sig")

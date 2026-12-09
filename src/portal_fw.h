@@ -22,6 +22,16 @@ DWORD PortalFwStart(const wchar_t* browserPath, const wchar_t* wgExe);
 void  PortalFwStop();     // Handle schliessen -> alle Filter weg
 bool  PortalFwActive();
 
+// Schutz vor Datenlecks (B2): eigener WFP-Filtersatz in einer eigenen dynamischen Sitzung. Erlaubt nur
+// Loopback, DHCP, DNS zu den DNS-Servern des Netzes, IPv6-Nachbarerkennung, wireguard.exe (Handshake),
+// wgas.exe (ausgehend) und - wenn tunnelLuid != 0 - allen Verkehr ueber diesen Tunnel-Adapter; alles andere
+// ist an ALE connect/accept (IPv4/IPv6) gesperrt. Baut nur neu auf, wenn sich DNS-Server oder LUID
+// geaendert haben, und dann ohne Luecke (neuer Satz zuerst). Bei einem Fehler ist danach KEIN Satz aktiv
+// (fail-open). Waehrend der Portal-Anmeldung (PortalFwActive) wird nichts gesetzt (ERROR_BUSY).
+DWORD GuardFwApply(const wchar_t* wgExe, UINT64 tunnelLuid);
+void  GuardFwStop();      // Handle schliessen -> alle Filter weg
+bool  GuardFwActive();
+
 // GET http://www.msftconnecttest.com/connecttest.txt ohne Proxy und ohne Weiterleitungen;
 // true nur bei HTTP 200 und genau "Microsoft Connect Test".
 bool  PortalProbeInternet();

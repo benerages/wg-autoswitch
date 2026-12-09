@@ -26,6 +26,8 @@ constexpr int kNoTunnel   = -1;   // "kein Tunnel"
 
 enum class IfKind : unsigned char { Other, Ethernet, Wifi, Mobile };
 enum class Connectivity : unsigned char { Unknown, None, Local, Constrained, Internet };
+// Schutz vor Datenlecks (B2), Werte wie in der Statuszeile GUARD: 0 aus, 1 beim Umschalten, 2 streng
+enum class LeakMode : unsigned char { Off = 0, Switching = 1, Strict = 2 };
 
 // Bewusst ohne Default-Member-Initialisierer: globale Instanzen landen so in .bss
 // statt als initialisierte Daten im Binary (Groessenziel < 100 KB).
@@ -56,6 +58,9 @@ struct Config {
     int      defaultTunnel;              // fuer unbekannte Netze und Fail-safe
     bool     noNetworkOn;                // no_network = on -> Tunnel auch ohne Netz an
     bool     captiveWait;                // captive_portal = wait
+    bool     healthCheck;                // health_check = on -> toten Tunnel erkennen und neu starten
+    int      fallbackTunnel;             // fallback_tunnel: Index oder kNoTunnel
+    LeakMode leakMode;                   // leak_protection = off|switching|strict
     int      tunnelCount;
     wchar_t  tunnels[kMaxTunnels][kNameLen];
     int      ruleCount;
@@ -84,6 +89,9 @@ inline void ResetConfig(Config& c) {
     c.defaultTunnel = kNoTunnel;
     c.noNetworkOn   = false;
     c.captiveWait   = false;
+    c.healthCheck   = true;
+    c.fallbackTunnel = kNoTunnel;
+    c.leakMode      = LeakMode::Switching;
 }
 
 inline int StrLen(const wchar_t* s) { int n = 0; while (s[n]) ++n; return n; }
@@ -412,6 +420,271 @@ inline unsigned long long CaptiveRemaining(CaptiveEpisode& e, bool hold, unsigne
     if (!e.sinceMs) e.sinceMs = nowMs ? nowMs : 1;
     const unsigned long long elapsed = nowMs >= e.sinceMs ? nowMs - e.sinceMs : 0;
     return elapsed >= timeoutMs ? 1 : timeoutMs - elapsed;
+}
+
+// ------------------------------------------------------------ Toter Tunnel (B1)
+//
+// Der Dienst liest alle kHealthTickMs die Zaehler des Tunnel-Adapters (Bytes empfangen/gesendet).
+// "Tot" heisst: seit mindestens kHealthDeadMs kommt nichts mehr an (rx unveraendert), obwohl in dieser
+// Zeit mindestens kHealthTxBytes gesendet wurden. Ein ruhender Tunnel (tx unveraendert) ist nie tot.
+// Die ersten kHealthGraceMs nach dem (Neu-)Start fuehren nie zu "tot" (Handshake).
+// Ablauf: HealthReset beim (Neu-)Start, gleich danach eine Basismessung (HealthUpdate liefert Wait),
+// dann je Takt HealthUpdate.
+
+constexpr unsigned long long kHealthTickMs   = 10000;
+constexpr unsigned long long kHealthGraceMs  = 15000;
+constexpr unsigned long long kHealthDeadMs   = 30000;
+constexpr unsigned long long kHealthTxBytes  = 512;
+constexpr unsigned long long kHealthGapMs    = 3 * kHealthTickMs;   // laengere Messluecke (Standby) -> neue Basis
+constexpr int                kHealthRestarts = 2;     // Neustarts, bevor Ersatztunnel/Backoff greift
+
+enum class HealthVerdict : unsigned char {
+    Wait,    // Anlaufzeit oder erste Messung: noch kein Urteil
+    Quiet,   // nichts empfangen, aber (noch) nicht tot
+    Alive,   // seit der letzten Messung Daten empfangen
+    Dead,
+};
+
+struct TunnelHealth {
+    unsigned long long startMs;     // (Neu-)Start des Tunnels bzw. Beginn der Ueberwachung
+    unsigned long long rxSinceMs;   // Zeitpunkt der letzten rx-Zunahme (bzw. der Basismessung)
+    unsigned long long lastMs;      // Zeitpunkt der letzten Messung
+    unsigned long long lastRx, lastTx;
+    unsigned long long txAtRx;      // tx zum Zeitpunkt rxSinceMs
+    bool               have;        // Basismessung vorhanden
+};
+
+inline void HealthReset(TunnelHealth& h, unsigned long long nowMs) {
+    ZeroBytes(&h, sizeof h);
+    h.startMs = nowMs;
+}
+
+inline HealthVerdict HealthUpdate(TunnelHealth& h, unsigned long long nowMs, unsigned long long rx,
+                                  unsigned long long tx) {
+    // Erste Messung oder Zaehler kleiner geworden (Adapter neu angelegt): neue Basis, kein Urteil.
+    // Grosse Messluecke (Standby: GetTickCount64 laeuft weiter, Netz kommt erst wieder): neue Basis
+    // samt neuer Anlaufzeit, sonst wuerde die Schlafenszeit als "nichts empfangen" gezaehlt.
+    const bool gap = h.have && (nowMs < h.lastMs || nowMs - h.lastMs > kHealthGapMs);
+    if (gap) h.startMs = nowMs;
+    h.lastMs = nowMs;
+    if (!h.have || gap || rx < h.lastRx || tx < h.lastTx) {
+        h.have = true;
+        h.rxSinceMs = nowMs;
+        h.lastRx = rx;
+        h.lastTx = tx;
+        h.txAtRx = tx;
+        return HealthVerdict::Wait;
+    }
+    const bool rxGrew = rx > h.lastRx;
+    h.lastRx = rx;
+    h.lastTx = tx;
+    if (rxGrew) {
+        h.rxSinceMs = nowMs;
+        h.txAtRx = tx;
+    }
+    if (rxGrew) return HealthVerdict::Alive;   // Lebenszeichen zaehlt auch in der Anlaufzeit
+    if (nowMs - h.startMs < kHealthGraceMs) return HealthVerdict::Wait;
+    if (nowMs - h.rxSinceMs >= kHealthDeadMs && tx - h.txAtRx >= kHealthTxBytes) return HealthVerdict::Dead;
+    return HealthVerdict::Quiet;
+}
+
+// Was tun nach dem fails-ten Ausfall in Folge (1, 2, ...)? Die ersten kHealthRestarts Ausfaelle: Neustart.
+// Danach einmal auf den Ersatztunnel (wenn moeglich), sonst Neustart mit Wartezeit (HealthBackoffMs).
+enum class HealthAction : unsigned char { Restart, Fallback, Backoff };
+
+inline HealthAction HealthOnDead(int fails, bool canFallback) {
+    if (fails <= kHealthRestarts) return HealthAction::Restart;
+    return canFallback ? HealthAction::Fallback : HealthAction::Backoff;
+}
+
+// Wartezeit vor dem naechsten Neustart im Backoff: 1 min, 5 min, danach alle 15 min.
+inline unsigned long long HealthBackoffMs(int fails) {
+    const int stage = fails - kHealthRestarts;   // 1, 2, 3, ...
+    return stage <= 1 ? 60000ull : stage == 2 ? 300000ull : 900000ull;
+}
+
+// ------------------------------------------------------------ Schutz vor Datenlecks (B2)
+//
+// Ein WFP-Filtersatz ("Guard") sperrt in nicht vertrauten Netzen allen Verkehr ausser Infrastruktur
+// (Loopback, DHCP, DNS zum Netz, IPv6-Nachbarerkennung), wireguard.exe und dem laufenden Tunnel-Adapter.
+//   switching: nur waehrend des Umschaltens zu einem Tunnel, hoechstens kGuardSwitchMs; laeuft der Tunnel
+//              dann noch nicht, wird der Schutz aufgehoben (Ereignis "ungeschuetzt").
+//   strict:    immer, wenn die Entscheidung ein Tunnel ist - auch waehrend der Tunnel laeuft (dann ist
+//              der Tunnel-Adapter freigegeben) und wenn er ausfaellt; ohne Zeitgrenze.
+// Pause, manuelles Trennen (Soll leer) und die Portal-Anmeldung heben ihn immer auf.
+
+constexpr unsigned long long kGuardSwitchMs = 30000;
+
+struct GuardInput {
+    LeakMode mode;
+    bool     wantTunnel;   // Soll ist ein Tunnel (leer: vertrautes Netz, kein Netz, Captive-Wartezeit, manuell getrennt)
+    bool     untrusted;    // die automatische Entscheidung fuer das Netz ist ein Tunnel
+    bool     tunnelUp;     // der Soll-Tunnel laeuft
+    bool     paused;
+    bool     manualOff;    // manuell getrennt
+    bool     portal;       // Portal-Anmeldung (deren eigene Filter haben Vorrang)
+    bool     switching;    // Umschaltung zum Tunnel laeuft (nur switching)
+    bool     capExpired;   // Zeitgrenze der Umschaltung abgelaufen
+};
+
+struct GuardWant {
+    bool on;             // Filtersatz aktiv
+    bool tunnelPermit;   // Tunnel-Adapter (LUID) freigeben
+};
+
+inline GuardWant GuardDecide(const GuardInput& in) {
+    GuardWant w{ false, false };
+    if (in.mode == LeakMode::Off || in.paused || in.portal || in.manualOff || !in.wantTunnel || !in.untrusted)
+        return w;
+    if (in.mode == LeakMode::Strict) {
+        w.on = true;
+        w.tunnelPermit = in.tunnelUp;
+        return w;
+    }
+    // switching: nur bis der Tunnel laeuft, hoechstens bis zur Zeitgrenze
+    w.on = in.switching && !in.capExpired && !in.tunnelUp;
+    return w;
+}
+
+// Beginnt eine Umschaltung (nur switching)? cappedHere: in diesem Netz ist die Zeitgrenze schon einmal
+// abgelaufen, ohne dass der Tunnel lief - dann keine neue Sperre bis zum naechsten Netzwechsel (sonst
+// sperrte jede Startwiederholung erneut bis zu 30 s).
+inline bool GuardBeginSwitch(LeakMode mode, bool wantTunnel, bool untrusted, bool tunnelUp, bool paused, bool portal,
+                             bool cappedHere) {
+    return mode == LeakMode::Switching && wantTunnel && untrusted && !tunnelUp && !paused && !portal && !cappedHere;
+}
+
+// ------------------------------------------------------------ Hinweis bei Tunnelwechsel (B4, nur Oberflaeche)
+//
+// Die Oberflaeche meldet per Sprechblase, wenn die Automatik den Soll-Tunnel (Statuszeile TARGET) wechselt.
+// Kein Hinweis fuer den ersten Stand nach dem Start bzw. nach dem (Wieder-)Verbinden mit dem Dienst, fuer
+// Wechsel von Hand, Pause, Portal-Anmeldung und Captive-Warten (auch nicht beim Uebergang zurueck in die
+// Automatik) und fuer das Umschalten auf den Ersatztunnel (dafuer gibt es den Hinweis der Ueberwachung).
+// Entprellt: Eine Aenderung wartet kSwitchNoteSettleMs und mindestens bis kSwitchNoteGapMs nach dem letzten
+// Hinweis; gemeldet wird nur der Endstand, und nichts, wenn er wieder dem zuletzt gemeldeten entspricht.
+
+constexpr unsigned long long kSwitchNoteGapMs    = 10000;   // hoechstens ein Hinweis je 10 s
+constexpr unsigned long long kSwitchNoteSettleMs = 3000;    // kurz warten, damit Zwischenstaende entfallen
+
+struct SwitchView {
+    bool               connected;   // Dienst erreichbar, Stand gueltig
+    bool               automatic;   // Modus auto, keine Portal-Anmeldung, kein Captive-Warten
+    bool               fallback;    // Ersatztunnel aktiv (FALLBACK)
+    unsigned long long seq;         // SEQ des Dienstes; kleiner als zuletzt = Dienst neu gestartet
+    const wchar_t*     target;      // Soll-Tunnel, leer = kein Tunnel
+};
+
+struct SwitchNotifier {
+    bool               have;            // Vergleichsstand bekannt
+    bool               prevAutomatic;   // letzter Stand war automatisch
+    bool               prevFallback;    // letzter Stand mit Ersatztunnel
+    bool               pending;         // Aenderung wartet bis dueMs
+    bool               shownAny;        // schon ein Hinweis gezeigt (lastShownMs gueltig)
+    unsigned long long seq, dueMs, lastShownMs;
+    wchar_t            base[kNameLen];  // zuletzt gemeldeter bzw. Ausgangs-Soll-Tunnel
+};
+
+// Neuer Statusstand. true = Zeitgeber auf dueMs stellen (neu wartende Aenderung). Ist danach pending == false,
+// kann ein laufender Zeitgeber entfallen.
+inline bool SwitchNoteOnStatus(SwitchNotifier& n, const SwitchView& v, unsigned long long nowMs) {
+    if (!v.connected) {   // Dienst weg: beim Wiederverbinden neuer Ausgangsstand
+        n.have = n.pending = false;
+        return false;
+    }
+    const bool restarted = n.have && v.seq < n.seq;
+    const bool intoFallback = v.fallback && !(n.have && n.prevFallback);
+    const bool rebase = !n.have || restarted || !v.automatic || !n.prevAutomatic || intoFallback;
+    n.seq = v.seq;
+    n.prevAutomatic = v.automatic;
+    n.prevFallback = v.fallback;
+    if (rebase) {
+        n.have = true;
+        n.pending = false;
+        StrCopy(n.base, kNameLen, v.target);
+        return false;
+    }
+    if (StrIEq(v.target, n.base)) {   // zurueck beim gemeldeten Stand: nichts melden
+        n.pending = false;
+        return false;
+    }
+    if (n.pending) return false;      // Zeitgeber laeuft schon; gemeldet wird der Stand bei Ablauf
+    n.pending = true;
+    n.dueMs = nowMs + kSwitchNoteSettleMs;
+    if (n.shownAny && n.lastShownMs + kSwitchNoteGapMs > n.dueMs) n.dueMs = n.lastShownMs + kSwitchNoteGapMs;
+    return true;
+}
+
+// Zeitgeber abgelaufen (v = aktueller Stand). true = Hinweis fuer v.target zeigen.
+inline bool SwitchNoteOnTimer(SwitchNotifier& n, const SwitchView& v, unsigned long long nowMs) {
+    if (!n.pending) return false;
+    n.pending = false;
+    if (!n.have || !v.connected || !v.automatic || StrIEq(v.target, n.base)) return false;
+    StrCopy(n.base, kNameLen, v.target);
+    n.shownAny = true;
+    n.lastShownMs = nowMs;
+    return true;
+}
+
+enum class SwitchReason : unsigned char {
+    TunnelOn,       // "Tunnel X an – <Regel>" bzw. "unbekanntes Netz" (ifIdx < 0)
+    OffTrusted,     // "Tunnel aus – <Regel> (vertrautes Netz)"
+    OffNoNetwork,   // "Tunnel aus – kein Netz"
+    OffUnknown,     // "Tunnel aus – unbekanntes Netz" (kein Standardtunnel)
+};
+
+// Grund des Stands: Regel (Name in ifRule[ifIdx], wie der Dienst sie je Schnittstelle meldet), deren Tunnel
+// dem Soll entspricht bzw. die "none" verlangt. ifIdx = -1, wenn keine Regel ihn erklaert.
+inline SwitchReason SwitchNoteReason(const Config& c, const wchar_t (*ifRule)[kRuleLen], int nIf, const wchar_t* target,
+                                     int& ifIdx) {
+    ifIdx = -1;
+    const bool on = target[0] != 0;
+    if (!on && nIf <= 0) return SwitchReason::OffNoNetwork;
+    for (int k = 0; k < nIf && ifIdx < 0; ++k) {
+        if (!ifRule[k][0]) continue;
+        for (int ri = 0; ri < c.ruleCount; ++ri) {
+            const Rule& r = c.rules[ri];
+            if (!StrIEq(r.name, ifRule[k])) continue;
+            const bool match = on ? (r.tunnel >= 0 && r.tunnel < c.tunnelCount && StrIEq(c.tunnels[r.tunnel], target))
+                                  : r.tunnel == kNoTunnel;
+            if (match) ifIdx = k;
+            break;
+        }
+    }
+    if (on) return SwitchReason::TunnelOn;
+    return ifIdx >= 0 ? SwitchReason::OffTrusted : SwitchReason::OffUnknown;
+}
+
+// ------------------------------------------------------------ Standorthinweis (B5, nur Oberflaeche)
+//
+// Ohne Standortzugriff liefert Windows 11 24H2+ fuer WLAN weder SSID noch BSSID. Die Statusliste enthaelt nur
+// Schnittstellen, die verbunden sind (Betriebszustand "up" mit Standard-Gateway). Eine WLAN-Schnittstelle dort
+// ohne SSID und ohne BSSID gilt als Anzeichen; kurz beim Verbinden oder Roaming kann das auch so aussehen,
+// deshalb muss der Zustand kLocationHintMs lang bestehen, bevor der Hinweis erscheint.
+
+constexpr unsigned long long kLocationHintMs = 10000;
+
+inline bool WifiNameMissing(const IfInfo* ifs, int n) {
+    for (int i = 0; i < n; ++i)
+        if (ifs[i].kind == IfKind::Wifi && !ifs[i].hasSsid && !ifs[i].hasBssid) return true;
+    return false;
+}
+
+struct LocationHint {
+    bool               seen;       // Anzeichen im letzten Stand
+    unsigned long long sinceMs;    // erstes Auftreten (ununterbrochen seitdem)
+};
+
+// valid = Dienst erreichbar. true = Hinweis zeigen.
+inline bool LocationHintUpdate(LocationHint& h, bool valid, bool missing, unsigned long long nowMs) {
+    if (!valid || !missing) {
+        h.seen = false;
+        return false;
+    }
+    if (!h.seen) {
+        h.seen = true;
+        h.sinceMs = nowMs;
+    }
+    return nowMs - h.sinceMs >= kLocationHintMs;
 }
 
 } // namespace wgas

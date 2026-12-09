@@ -49,8 +49,15 @@ bool       g_lastPortal, g_lastCaptiveTo; // letzter bekannter Stand (Hinweise n
 ULONGLONG  g_portalDeadline;             // Ende der Portal-Anmeldung (GetTickCount64), 0 = nicht aktiv
 bool       g_portalEndKnown;             // portalEndSeq schon einmal gesehen (erster Stand nach dem Start: kein Hinweis)
 unsigned   g_lastPortalEnd;              // zuletzt gesehenes portalEndSeq
+bool       g_healthKnown;                // healthSeq schon einmal gesehen (erster Stand nach dem Start: kein Hinweis)
+unsigned   g_lastHealthSeq;              // zuletzt gesehenes healthSeq (Tunnel-Ueberwachung)
+bool       g_guardSeqKnown;              // guardSeq schon einmal gesehen (erster Stand nach dem Start: kein Hinweis)
+unsigned   g_lastGuardSeq;               // zuletzt gesehenes guardSeq (Schutz vor Datenlecks)
 bool       g_iconic;                     // Hauptfenster minimiert
-int        g_balloon;                    // letzter Tray-Hinweis: 0 keiner, 1 Update, 2 Captive Portal
+int        g_balloon;                    // letzter Tray-Hinweis: 0 keiner, 1 Update, 2 Captive Portal/Tunnel-Ueberwachung/-wechsel
+SwitchNotifier g_switchNote;             // Hinweis bei Tunnelwechsel (B4): Ausgangsstand und Entprellung
+LocationHint   g_locTrack;               // Standorthinweis (B5): seit wann SSID und BSSID fehlen
+bool       g_locHint;                    // Standorthinweis wird angezeigt
 
 // Hintergrund-Threads: Handles bleiben bis zum Ende bzw. bis zur Meldung erhalten (sauberes Beenden).
 HANDLE     g_quitEv;                     // manuell zurueckgesetzt: Programmende / Abbruch fuer alle Threads
@@ -78,7 +85,7 @@ struct StatusResult {
 constexpr int kMaxBusy = 3;          // so oft "beschaeftigt" hintereinander, bevor "nicht erreichbar" gilt
 
 // Admin-Aktionen per UAC. Ende wird ueber einen Threadpool-Wait gemeldet (Ersatz: Abfrage per Timer).
-enum class Op { None, Generic, Install, SetConfig, Update };
+enum class Op { None, Generic, Install, SetConfig, Update, Backup, Restore };
 struct Pending {
     HANDLE  process;
     HANDLE  wait;
@@ -92,9 +99,17 @@ bool UpdateRunning() {
         if (p.process && p.op == Op::Update) return true;
     return false;
 }
-// Temporaere config.ini eines setconfig-Laufs, dessen Ende nicht ueberwacht werden kann: wird nach
-// TIMER_ORPHAN (der Prozess liest die Datei gleich nach dem Start) oder beim Beenden geloescht.
+bool BackupRunning() {
+    for (const Pending& p : g_pending)
+        if (p.process && (p.op == Op::Backup || p.op == Op::Restore)) return true;
+    return false;
+}
+// Temporaere config.ini eines setconfig-Laufs bzw. Passwortordner einer Sicherung, deren Ende nicht ueberwacht
+// werden kann: wird nach TIMER_ORPHAN (der Prozess liest die Datei gleich nach dem Start) oder beim Beenden geloescht.
 wchar_t g_orphanTmp[MAX_PATH];
+Op      g_orphanOp;
+wchar_t g_backupFile[MAX_PATH];   // Zieldatei der laufenden Sicherung (Erfolgsmeldung)
+constexpr wchar_t kPwFileName[] = L"pw.txt";
 
 constexpr int kNavW    = 240;
 constexpr int kNetCards = 3;     // Karten unter "Aktuelles Netz"; weitere Netze als "+N weitere"
@@ -106,7 +121,13 @@ bool    g_filling;
 wchar_t g_ruleErr[320];
 int     g_info;          // Hinweisbalken auf der Seite Tunnel: 0 keiner, 1 Problem, 2 Hinweis
 RECT    g_rcTile, g_rcHead, g_rcDefCard, g_rcListCard, g_rcDetail, g_rcOptCard, g_rcNetCard, g_rcBar, g_rcLogCard;
-RECT    g_rcIntro, g_rcInfo, g_rcTunCard, g_rcOptRows[3], g_rcNetHead;
+constexpr int kOptRows = 6;   // Verhalten: ohne Netz, Captive Portal, Wartezeit, Ueberwachung, Ersatztunnel, Leak-Schutz
+constexpr int kLeakComboW = 230;   // Auswahlliste "Schutz vor Datenlecks" (unskaliert)
+RECT    g_rcIntro, g_rcInfo, g_rcTunCard, g_rcOptRows[kOptRows], g_rcNetHead;
+RECT    g_rcBackupCard;               // Verhalten: Abschnitt "Sicherung" unter den Optionen
+constexpr int kBackupBtnW = 120, kRestoreBtnW = 170;   // unskaliert
+RECT    g_rcLocBar;                   // Verhalten: Hinweisbalken "WLAN-Name nicht lesbar" (leer = keiner)
+constexpr int kLocBtnW = 220;         // "Standorteinstellungen oeffnen" (unskaliert)
 
 const int kTunnelIds[] = { IDC_IMPORT, IDC_CLIP, IDC_TUNLIST };
 const int kTunActIds[] = { IDC_CONNECT, IDC_EDIT, IDC_REMOVE };
@@ -114,8 +135,10 @@ const int kInfoIds[]   = { IDC_STATUS, IDC_INSTALL, IDC_AUTO };
 const int kRuleIds[]   = { IDC_DEFLBL, IDC_DEFAULT, IDC_RULES, IDC_RNEW, IDC_TRUST, IDC_RUP, IDC_RDOWN };
 const int kDetailIds[] = { IDC_RDEL, IDC_L_NAME, IDC_F_NAME, IDC_L_TYPE, IDC_F_TYPE, IDC_L_SSID, IDC_F_SSID,
                            IDC_L_BSSID, IDC_F_BSSID, IDC_L_MAC, IDC_F_MAC, IDC_L_DNS, IDC_F_DNS, IDC_L_TUNNEL, IDC_F_TUNNEL };
-const int kOptIds[]    = { IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE };
+const int kOptIds[]    = { IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_HEALTH, IDC_FALLBACK, IDC_LEAK };
 const int kLogIds[]    = { IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN };
+const int kBackupIds[] = { IDC_BACKUP, IDC_RESTORE };
+const int kLocIds[]    = { IDC_LOCTEXT, IDC_LOCATION };
 
 const IfKind kKinds[4] = { IfKind::Ethernet, IfKind::Wifi, IfKind::Mobile, IfKind::Other };
 
@@ -186,16 +209,25 @@ void FirstRunDefaults() {
     RegCloseKey(k);
 }
 
+// Passwortordner einer Sicherung: Datei ueberschreiben und loeschen (falls wgas.exe es nicht schon getan
+// hat, z. B. nach UAC-Abbruch), dann den Ordner.
+void CleanupPwDir(const wchar_t* dir) {
+    wchar_t file[MAX_PATH];
+    if (FormatExact(file, _countof(file), L"%ls\\%ls", dir, kPwFileName)) WipeFile(file);
+    RemoveDirectoryW(dir);
+}
+
 // M21: "wgas setconfig" loescht seine Quelldatei nicht; die Oberflaeche raeumt sie nach dem Ende
-// des Admin-Prozesses (Erfolg, Fehler oder UAC-Abbruch) selbst weg.
+// des Admin-Prozesses (Erfolg, Fehler oder UAC-Abbruch) selbst weg. Ebenso den Passwortordner (B3).
 void CleanupOpTemp(Op op, const wchar_t* tmp) {
     if (!tmp || !tmp[0]) return;
     if (op == Op::SetConfig) DeleteFileW(tmp);
     else if (op == Op::Update) CleanupUpdateDir(tmp);
+    else if (op == Op::Backup || op == Op::Restore) CleanupPwDir(tmp);
 }
 
 void DeleteOrphanTmp() {
-    if (g_orphanTmp[0]) DeleteFileW(g_orphanTmp);
+    if (g_orphanTmp[0]) CleanupOpTemp(g_orphanOp, g_orphanTmp);
     g_orphanTmp[0] = 0;
     if (g_main) KillTimer(g_main, TIMER_ORPHAN);
 }
@@ -237,9 +269,10 @@ bool RunElevated(HWND owner, const wchar_t* exe, const wchar_t* params, int show
     if (!sei.hProcess) {
         // Ende nicht ueberwachbar. Die temporaere config.ini liest der Prozess gleich nach dem Start:
         // verzoegert loeschen. Ein Update-Ordner bleibt liegen (die Installation kopiert ihn spaeter).
-        if (op == Op::SetConfig && tmp && tmp[0]) {
+        if ((op == Op::SetConfig || op == Op::Backup || op == Op::Restore) && tmp && tmp[0]) {
             DeleteOrphanTmp();
             StrCopy(g_orphanTmp, _countof(g_orphanTmp), tmp);
+            g_orphanOp = op;
             SetTimer(g_main, TIMER_ORPHAN, 60000, nullptr);
         }
         Msg(owner, T(L"Die Admin-Aktion wurde gestartet, ihr Ende kann aber nicht überwacht werden. Die Anzeige wird erst bei der nächsten Statusabfrage aktualisiert."), MB_ICONWARNING);
@@ -415,6 +448,7 @@ void UpdateTray(DWORD action) {
         }
     }
     if (g_updDownloading) Appendf(tip, _countof(tip), L"\n%ls", T(L"Update wird heruntergeladen …"));
+    else if (UpdateRunning()) Appendf(tip, _countof(tip), L"\n%ls", T(L"Update wird installiert …"));
     g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
     g_nid.hIcon = TrayIcon(icon);
     StrCopy(g_nid.szTip, _countof(g_nid.szTip), tip);
@@ -428,7 +462,8 @@ void UpdateTray(DWORD action) {
     SendMessageW(g_main, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(TrayIcon(icon)));
 }
 
-// Tray-Hinweis (Sprechblase). kind: 1 Update (Klick zeigt den Update-Dialog), 2 Captive Portal (Klick oeffnet das Flyout).
+// Tray-Hinweis (Sprechblase). kind: 1 Update (Klick zeigt den Update-Dialog), 2 Captive Portal,
+// Tunnel-Ueberwachung oder Tunnelwechsel (Klick oeffnet das Flyout).
 void ShowBalloon(int kind, const wchar_t* title, const wchar_t* text) {
     g_balloon = kind;
     g_nid.uFlags = NIF_INFO;
@@ -591,7 +626,7 @@ void StartUpdateCheck(bool manual) {
 }
 
 void StartUpdateInstall() {
-    if (g_updDownloading) return;
+    if (g_updDownloading || UpdateRunning()) return;
     if (!FileExists(g_paths.exe)) {
         Msg(g_main, T(L"Für Updates muss WG-AutoSwitch installiert sein (Dienst installieren)."), MB_ICONWARNING);
         return;
@@ -613,7 +648,7 @@ void StartUpdateInstall() {
 }
 
 void ShowUpdateDialog() {
-    if (!g_upd.available) return;
+    if (!g_upd.available || g_updDownloading || UpdateRunning()) return;
     wchar_t ver[24], notes[620], text[1600];
     FormatBuf(ver, _countof(ver), L"%u.%u.%u", g_upd.version[0], g_upd.version[1], g_upd.version[2]);
     StrCopy(notes, 600, g_upd.notes);
@@ -713,7 +748,32 @@ void OnUpdateDownloaded(DWORD e) {
         Msg(g_main, text, MB_ICONERROR);
         return;
     }
-    RunWgasElevated(g_main, params, Op::Update, g_updDir);   // raeumt den Ordner bei einem Fehler selbst auf
+    // raeumt den Ordner bei einem Fehler selbst auf
+    if (!RunWgasElevated(g_main, params, Op::Update, g_updDir)) return;
+    // Laeuft: Tooltip zeigt die Installation, das Tray-Menue sperrt "Update installieren" (UpdateRunning).
+    // Nach Erfolg startet OnElevatedFinished die neue Oberflaeche; bei einem Fehler meldet sich wgas.exe
+    // selbst (--gui), und OnElevatedFinished stellt den normalen Tooltip wieder her.
+    UpdateTray(NIM_MODIFY);
+    wchar_t ver[24], info[128];
+    FormatBuf(ver, _countof(ver), L"%u.%u.%u", g_upd.version[0], g_upd.version[1], g_upd.version[2]);
+    FormatBuf(info, _countof(info), T(L"Update auf %ls wird installiert …"), ver);
+    ShowBalloon(0, kTitle, info);
+}
+
+// Erster Start nach einem Update: Hinweis mit der neuen Version. Die zuletzt gestartete Version steht
+// in HKCU (LastRunVersion) und wird bei jedem Start aktualisiert; beim allerersten Start kein Hinweis.
+void NoteVersionChange() {
+    wchar_t last[32] = L"";
+    DWORD cb = sizeof last;
+    const bool haveLast = RegGetValueW(HKEY_CURRENT_USER, kUserKey, L"LastRunVersion", RRF_RT_REG_SZ, nullptr, last, &cb) == ERROR_SUCCESS;
+    if (!StrEq(last, WGAS_VERSION_WSTR))
+        SetUserValue(L"LastRunVersion", REG_SZ, WGAS_VERSION_WSTR, static_cast<DWORD>(sizeof(WGAS_VERSION_WSTR)));
+    unsigned prev[3], cur[3];
+    CurrentVersion(cur);
+    if (!haveLast || !ParseVersion(last, prev) || CompareVersion(prev, cur) >= 0) return;
+    wchar_t info[128];
+    FormatBuf(info, _countof(info), T(L"WG-AutoSwitch wurde auf %ls aktualisiert."), WGAS_VERSION_WSTR);
+    ShowBalloon(0, kTitle, info);
 }
 
 void OnUpdateTimer() {
@@ -766,7 +826,8 @@ void SetThemeChoice(DWORD choice) {
     ApplyTheme();
 }
 
-void FillTunnelChoices(HWND combo, const Config& cfg, bool withNone, const wchar_t* selected) {
+// withNone: erster Eintrag "kein Tunnel" (Text noneText, sonst "Kein Tunnel (vertrautes Netz)").
+void FillTunnelChoices(HWND combo, const Config& cfg, bool withNone, const wchar_t* selected, const wchar_t* noneText = nullptr) {
     KnownTunnels names;
     names.n = 0;
     for (int i = 0; i < g_m.nTun; ++i)
@@ -774,6 +835,7 @@ void FillTunnelChoices(HWND combo, const Config& cfg, bool withNone, const wchar
     for (int i = 0; i < cfg.tunnelCount; ++i)
         if (FindKnown(names, cfg.tunnels[i]) < 0 && names.n < kMaxKnown) StrCopy(names.names[names.n++], kNameLen, cfg.tunnels[i]);
     const int first = withNone ? 1 : 0;
+    const wchar_t* none = noneText ? noneText : T(L"Kein Tunnel (vertrautes Netz)");
     bool same = static_cast<int>(SendMessageW(combo, CB_GETCOUNT, 0, 0)) == names.n + first;
     wchar_t item[kNameLen + 64];
     for (int i = 0; i < names.n && same; ++i) {
@@ -783,7 +845,7 @@ void FillTunnelChoices(HWND combo, const Config& cfg, bool withNone, const wchar
     }
     if (!same) {
         SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-        if (withNone) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(T(L"Kein Tunnel (vertrautes Netz)")));
+        if (withNone) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(none));
         for (int i = 0; i < names.n; ++i) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(names.names[i]));
     }
     int sel = withNone ? 0 : -1;
@@ -894,6 +956,7 @@ void ShowPage(int page) {
     for (int id : kDetailIds) ShowWindow(Item(id), detail ? SW_SHOW : SW_HIDE);
     ShowWindow(Item(IDC_F_HINT), page == 1 ? SW_SHOW : SW_HIDE);
     for (int id : kOptIds) ShowWindow(Item(id), page == 2 ? SW_SHOW : SW_HIDE);
+    for (int id : kBackupIds) ShowWindow(Item(id), page == 2 ? SW_SHOW : SW_HIDE);
     for (int id : kLogIds) ShowWindow(Item(id), page == 3 ? SW_SHOW : SW_HIDE);
     const wchar_t* heads[] = { T(L"Tunnel"), T(L"Regeln"), T(L"Verhalten"), T(L"Protokoll") };
     SetWindowTextW(Item(IDC_HEAD), heads[page]);
@@ -943,6 +1006,8 @@ void TunnelUsage(const TunInfo& t, wchar_t* out, size_t cap) {
     for (int r = 0; r < c.ruleCount; ++r)
         if (c.rules[r].tunnel >= 0 && StrIEq(c.tunnels[c.rules[r].tunnel], t.name))
             Appendf(out, cap, T(L"%lsRegel %ls"), out[0] ? L", " : L"", c.rules[r].name);
+    if (c.fallbackTunnel >= 0 && c.fallbackTunnel < c.tunnelCount && StrIEq(c.tunnels[c.fallbackTunnel], t.name))
+        Appendf(out, cap, L"%ls%ls", out[0] ? L", " : L"", T(L"Ersatztunnel"));
     if (!out[0]) StrCopy(out, cap, T(L"Von keiner Regel verwendet"));
 }
 
@@ -1001,6 +1066,19 @@ void FillOptions() {
     FillTunnelChoices(Item(IDC_DEFAULT), g_edit, false, def);
     SendMessageW(Item(IDC_NONET), BM_SETCHECK, g_edit.noNetworkOn ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(Item(IDC_CAPTIVE), BM_SETCHECK, g_edit.captiveWait ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(Item(IDC_HEALTH), BM_SETCHECK, g_edit.healthCheck ? BST_CHECKED : BST_UNCHECKED, 0);
+    const bool hasFb = g_edit.fallbackTunnel >= 0 && g_edit.fallbackTunnel < g_edit.tunnelCount;
+    FillTunnelChoices(Item(IDC_FALLBACK), g_edit, true, hasFb ? g_edit.tunnels[g_edit.fallbackTunnel] : nullptr,
+                      T(L"Kein Ersatztunnel"));
+    // Schutz vor Datenlecks: Eintraege in der Reihenfolge von LeakMode (0 aus, 1 beim Umschalten, 2 streng)
+    HWND leak = Item(IDC_LEAK);
+    if (SendMessageW(leak, CB_GETCOUNT, 0, 0) != 3) {
+        SendMessageW(leak, CB_RESETCONTENT, 0, 0);
+        SendMessageW(leak, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(T(L"Aus")));
+        SendMessageW(leak, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(T(L"Beim Umschalten (empfohlen)")));
+        SendMessageW(leak, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(T(L"Streng")));
+    }
+    SendMessageW(leak, CB_SETCURSEL, static_cast<WPARAM>(g_edit.leakMode), 0);
     wchar_t v[16];
     FormatSeconds(g_edit.debounceMs, v, _countof(v));
     g_filling = true;
@@ -1108,6 +1186,8 @@ void UpdateButtons() {
     const bool info = g_page == 0 && g_info != 0;
     ShowWindow(Item(IDC_STATUS), info ? SW_SHOW : SW_HIDE);
     ShowWindow(Item(IDC_INSTALL), (info && g_haveStatus && WireGuardInstalled() && !g_m.installed) ? SW_SHOW : SW_HIDE);
+    const bool loc = g_page == 2 && g_locHint;
+    for (int id : kLocIds) ShowWindow(Item(id), loc ? SW_SHOW : SW_HIDE);
     const bool autoBtn = info && conn && !StrEq(g_m.mode, L"auto");
     ShowWindow(Item(IDC_AUTO), autoBtn ? SW_SHOW : SW_HIDE);
     SetTextIfChanged(Item(IDC_AUTO), g_cmdBusy ? T(L"Schaltet …")
@@ -1121,8 +1201,15 @@ void UpdateButtons() {
     EnableWindow(Item(IDC_RNEW), !locked && !full);
     EnableWindow(Item(IDC_TRUST), !locked && !full && conn && g_m.nIf > 0 && TrustCandidate(nullptr) >= 0);
     static const int kEditIds[] = { IDC_DEFAULT, IDC_RDEL, IDC_F_NAME, IDC_F_TYPE, IDC_F_SSID, IDC_F_BSSID, IDC_F_MAC,
-                                    IDC_F_DNS, IDC_F_TUNNEL, IDC_NONET, IDC_CAPTIVE, IDC_DEBOUNCE };
+                                    IDC_F_DNS, IDC_F_TUNNEL, IDC_NONET, IDC_CAPTIVE, IDC_DEBOUNCE, IDC_HEALTH,
+                                    IDC_LEAK };
     for (int id : kEditIds) EnableWindow(Item(id), !locked);
+    // Ersatztunnel nur mit Ueberwachung (ohne sie erkennt der Dienst keinen Ausfall)
+    EnableWindow(Item(IDC_FALLBACK), !locked && SendMessageW(Item(IDC_HEALTH), BM_GETCHECK, 0, 0) == BST_CHECKED);
+    // Sicherung: hoechstens ein Lauf; Wiederherstellen nicht waehrend Uebernehmen (ungueltige config.ini dagegen
+    // ist gerade ein Grund zum Wiederherstellen und sperrt nicht).
+    EnableWindow(Item(IDC_BACKUP), !BackupRunning());
+    EnableWindow(Item(IDC_RESTORE), !BackupRunning() && !g_applyPending);
     // Leiste unten: offene Aenderungen oder Sperrhinweis. Uebernehmen nur ohne Sperre, Verwerfen nicht waehrend setconfig.
     const bool bar = (g_page == 1 || g_page == 2) && (g_dirty || locked);
     ShowWindow(Item(IDC_APPLY), bar && g_dirty && !locked ? SW_SHOW : SW_HIDE);
@@ -1187,18 +1274,28 @@ void UpdateUi() {
 
 // Texte der Seite "Verhalten" bzw. "Regeln", die umbrechen (Layout und Zeichnen muessen dieselben verwenden).
 const wchar_t* OptTitle(int i) {
-    return i == 0 ? T(L"Ohne Netz Tunnel an") : i == 1 ? T(L"Captive Portal abwarten (max. 5 Min.)") : nullptr;
+    return i == 0 ? T(L"Ohne Netz Tunnel an") : i == 1 ? T(L"Captive Portal abwarten (max. 5 Min.)")
+         : i == 3 ? T(L"Tunnel überwachen und bei Ausfall neu starten") : i == 4 ? T(L"Ersatztunnel")
+         : i == 5 ? T(L"Schutz vor Datenlecks") : nullptr;
 }
 const wchar_t* OptDesc(int i) {
     return i == 0 ? T(L"Normalerweise aus: ohne Netz bleibt der Tunnel aus und spart Strom.")
          : i == 1 ? T(L"Im Hotel oder Zug bleibt der Tunnel bis zur Anmeldung im Browser aus – höchstens 5 Minuten, danach ist er wieder an.")
+         : i == 3 ? T(L"Kommt 30 Sekunden lang nichts an, obwohl gesendet wird, startet der Dienst den Tunnel neu.")
+         : i == 4 ? T(L"Wird verwendet, wenn der Tunnel nach zwei Neustarts weiter nicht antwortet – bis zum nächsten Netzwechsel.")
+         : i == 5 ? T(L"Sperrt in fremden Netzen alles außer dem Tunnel, bis er steht (höchstens 30 Sekunden). Streng: immer, auch wenn er ausfällt.")
                   : T(L"Verhindert Hin- und Herschalten beim Wechsel zwischen Access Points oder beim Andocken.");
 }
+const wchar_t* BackupDesc() {
+    return T(L"Regeln, Einstellungen und Tunnel (mit privaten Schlüsseln) in einer passwortgeschützten Datei.");
+}
+int BackupDescWidth(int w) { return w - S(18) - S(kBackupBtnW) - S(8) - S(kRestoreBtnW) - S(18) - S(16); }
 const wchar_t* NetIntro() {
     return T(L"Diese Merkmale vergleicht der Dienst mit deinen Regeln. «Aus aktuellem Netz» übernimmt sie in eine neue Regel.");
 }
 const wchar_t* DefCardSub() { return T(L"Mobilfunk, Hotspots, offenes WLAN und jedes Netz ohne passende Regel"); }
 int OptDescWidth(int w) { return w - S(18) - S(190); }
+int LocTextWidth(int w) { return w - S(44) - S(kLocBtnW) - S(28); }
 int DefSubWidth(int w) { return w - S(18) - S(370); }
 
 void Layout() {
@@ -1279,22 +1376,48 @@ void Layout() {
     {
         int oy = y0;
         const int descW = OptDescWidth(w);
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < kOptRows; ++i) {
             const int dh = descW > 0 ? TextHeight(g_fontSmall, descW, OptDesc(i)) : 0;
             const int rh = S(34) + dh + S(12);
             g_rcOptRows[i] = { x, oy, x + w, oy + (rh > S(68) ? rh : S(68)) };
             oy = g_rcOptRows[i].bottom;
         }
     }
-    g_rcOptCard = { x, y0, x + w, g_rcOptRows[2].bottom };
+    g_rcOptCard = { x, y0, x + w, g_rcOptRows[kOptRows - 1].bottom };
     const int cbx = x + w - S(18) - S(24);
     Move(IDC_NONET, cbx, g_rcOptRows[0].top + S(22), S(24), S(24));
     Move(IDC_CAPTIVE, cbx, g_rcOptRows[1].top + S(22), S(24), S(24));
     Move(IDC_DEBLBL, x + S(18), g_rcOptRows[2].top + S(12), w - S(260), S(20));
     Move(IDC_DEBOUNCE, x + w - S(18) - S(80) - S(8) - S(70), g_rcOptRows[2].top + S(18), S(70), S(30));
+    Move(IDC_HEALTH, cbx, g_rcOptRows[3].top + S(22), S(24), S(24));
+    Move(IDC_FALLBACK, x + w - S(18) - S(170), g_rcOptRows[4].top + S(18), S(170), S(240));
+    Move(IDC_LEAK, x + w - S(18) - S(kLeakComboW), g_rcOptRows[5].top + S(18), S(kLeakComboW), S(240));
     {
-        const int ih = TextHeight(g_font, w, NetIntro());
-        g_rcNetHead = { x, g_rcOptCard.bottom + S(18), x + w, g_rcOptCard.bottom + S(18) + S(32) + (ih > S(22) ? ih : S(22)) };
+        const int bdw = BackupDescWidth(w);
+        const int bdh = bdw > 0 ? TextHeight(g_fontSmall, bdw, BackupDesc()) : 0;
+        const int bh2 = S(34) + bdh + S(12);
+        const int by = g_rcOptCard.bottom + S(12);
+        g_rcBackupCard = { x, by, x + w, by + (bh2 > S(68) ? bh2 : S(68)) };
+        const int btnY = by + (g_rcBackupCard.bottom - by - bh) / 2;
+        Move(IDC_RESTORE, x + w - S(18) - S(kRestoreBtnW), btnY, S(kRestoreBtnW), bh);
+        Move(IDC_BACKUP, x + w - S(18) - S(kRestoreBtnW) - S(8) - S(kBackupBtnW), btnY, S(kBackupBtnW), bh);
+    }
+    {
+        const int hy = g_rcBackupCard.bottom + S(18);
+        if (g_locHint) {
+            // Standorthinweis (B5) statt des Einleitungstexts: haelt die Mindesthoehe des Fensters
+            const int tw = LocTextWidth(w);
+            const int th = tw > 0 ? TextHeight(g_font, tw, LocationHintText()) : 0;
+            const int barH = th + S(16) > S(52) ? th + S(16) : S(52);
+            g_rcLocBar = { x, hy + S(32), x + w, hy + S(32) + barH };
+            Move(IDC_LOCTEXT, x + S(44), g_rcLocBar.top + (barH - th) / 2, tw, th);
+            Move(IDC_LOCATION, x + w - S(14) - S(kLocBtnW), g_rcLocBar.top + (barH - bh) / 2, S(kLocBtnW), bh);
+            g_rcNetHead = { x, hy, x + w, g_rcLocBar.bottom };
+        } else {
+            SetRectEmpty(&g_rcLocBar);
+            const int ih = TextHeight(g_font, w, NetIntro());
+            g_rcNetHead = { x, hy, x + w, hy + S(32) + (ih > S(22) ? ih : S(22)) };
+        }
     }
     g_rcNetCard = { x, g_rcNetHead.bottom + S(10), x + w, g_rcBar.top - S(12) };
 
@@ -1363,13 +1486,29 @@ void PaintNetCards(HDC dc) {
         keys[rows] = T(L"DNS-Suffix"); vals[rows] = f.dnsSuffix[0] ? f.dnsSuffix : L"–"; mono[rows++] = false;
         if (k == 0) { keys[rows] = T(L"Konnektivität"); vals[rows] = ConnName(static_cast<Connectivity>(g_m.conn)); mono[rows++] = false; }
         int y = c.top + S(46);
-        for (int i = 0; i < rows; ++i, y += S(24)) {
+        for (int i = 0; i < rows && y + S(22) <= c.bottom - S(4); ++i, y += S(24)) {   // kleine Fenster: nur ganze Zeilen
             RECT kr = { c.left + S(16), y, c.left + S(16) + S(120), y + S(22) };
             DrawTextIn(dc, g_fontSmall, fc::Text2, kr, keys[i], DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             RECT vr = { kr.right, y, c.right - S(16), y + S(22) };
             DrawTextIn(dc, mono[i] ? g_mono : g_font, fc::Text, vr, vals[i], DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
     }
+}
+
+// Hinweisbalken (Seite Tunnel, Standorthinweis auf Verhalten): Flaeche und Symbol; der Text ist ein STATIC-Feld.
+void PaintNoticeBar(HDC dc, const RECT& bar, bool warn) {
+    FillRound(dc, bar, S(6), warn ? fc::WarnBg : fc::BlueSoft, warn ? fc::WarnBorder : fc::BlueSoft);
+    const int cx = bar.left + S(22), cy = (bar.top + bar.bottom) / 2;
+    const COLORREF ic = warn ? fc::WarnText : fc::Blue;
+    HPEN p = CreatePen(PS_SOLID, S(2) > 1 ? S(2) - 1 : 1, ic);
+    HGDIOBJ op = SelectObject(dc, p), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Ellipse(dc, cx - S(9), cy - S(9), cx + S(9), cy + S(9));
+    if (warn) { MoveToEx(dc, cx, cy - S(5), nullptr); LineTo(dc, cx, cy + S(1)); }
+    else { MoveToEx(dc, cx, cy - S(1), nullptr); LineTo(dc, cx, cy + S(5)); }
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(p);
+    FillDot(dc, cx, warn ? cy + S(4) : cy - S(4), 1, ic);
 }
 
 void PaintMain(HDC dc, const RECT& client) {
@@ -1379,21 +1518,7 @@ void PaintMain(HDC dc, const RECT& client) {
         DrawTextIn(dc, g_font, fc::Text2, g_rcIntro,
                    T(L"Klick auf einen Tunnel zeigt, was du damit tun kannst. Die Automatik schaltet die Tunnel selbst; von Hand verbinden gilt bis zum nächsten Netzwechsel."),
                    DT_LEFT | DT_WORDBREAK);
-        if (g_info) {
-            const bool warn = g_info == 1;
-            FillRound(dc, g_rcInfo, S(6), warn ? fc::WarnBg : fc::BlueSoft, warn ? fc::WarnBorder : fc::BlueSoft);
-            const int cx = g_rcInfo.left + S(22), cy = (g_rcInfo.top + g_rcInfo.bottom) / 2;
-            const COLORREF ic = warn ? fc::WarnText : fc::Blue;
-            HPEN p = CreatePen(PS_SOLID, S(2) > 1 ? S(2) - 1 : 1, ic);
-            HGDIOBJ op = SelectObject(dc, p), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            Ellipse(dc, cx - S(9), cy - S(9), cx + S(9), cy + S(9));
-            if (warn) { MoveToEx(dc, cx, cy - S(5), nullptr); LineTo(dc, cx, cy + S(1)); }
-            else { MoveToEx(dc, cx, cy - S(1), nullptr); LineTo(dc, cx, cy + S(5)); }
-            SelectObject(dc, op);
-            SelectObject(dc, ob);
-            DeleteObject(p);
-            FillDot(dc, cx, warn ? cy + S(4) : cy - S(4), 1, ic);
-        }
+        if (g_info) PaintNoticeBar(dc, g_rcInfo, g_info == 1);
         FillRound(dc, g_rcTunCard, S(8), fc::Surface, fc::Border);
         if (g_m.nTun == 0) {
             // Ohne Verbindung zum Dienst sind die Tunnel unbekannt: nicht wie "keine Tunnel" aussehen lassen.
@@ -1431,11 +1556,13 @@ void PaintMain(HDC dc, const RECT& client) {
     } else if (g_page == 2) {
         FillRound(dc, g_rcOptCard, S(8), fc::Surface, fc::Border);
         const int dw = OptDescWidth(g_rcOptCard.right - g_rcOptCard.left);
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < kOptRows; ++i) {
             const RECT& row = g_rcOptRows[i];
             if (i > 0) { const RECT line = { row.left + 1, row.top, row.right - 1, row.top + 1 }; FillRectColor(dc, line, fc::Divider); }
             if (const wchar_t* title = OptTitle(i)) {
-                r = { row.left + S(18), row.top + S(12), row.right - S(80), row.top + S(34) };
+                const int titleRight = i == 4 ? row.right - S(18) - S(170) - S(12)   // 4, 5: Auswahlliste rechts
+                                     : i == 5 ? row.right - S(18) - S(kLeakComboW) - S(12) : row.right - S(80);
+                r = { row.left + S(18), row.top + S(12), titleRight, row.top + S(34) };
                 DrawTextIn(dc, g_font, fc::Text, r, title, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
             r = { row.left + S(18), row.top + S(34), row.left + S(18) + dw, row.bottom - S(4) };
@@ -1444,6 +1571,13 @@ void PaintMain(HDC dc, const RECT& client) {
         r = { g_rcOptRows[2].right - S(18) - S(80), g_rcOptRows[2].top + S(18), g_rcOptRows[2].right - S(18), g_rcOptRows[2].top + S(48) };
         DrawTextIn(dc, g_font, fc::Text2, r, T(L"Sekunden"), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
+        FillRound(dc, g_rcBackupCard, S(8), fc::Surface, fc::Border);
+        const int bdw = BackupDescWidth(g_rcBackupCard.right - g_rcBackupCard.left);
+        r = { g_rcBackupCard.left + S(18), g_rcBackupCard.top + S(12), g_rcBackupCard.left + S(18) + bdw, g_rcBackupCard.top + S(34) };
+        DrawTextIn(dc, g_font, fc::Text, r, T(L"Sicherung"), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        r = { g_rcBackupCard.left + S(18), g_rcBackupCard.top + S(34), g_rcBackupCard.left + S(18) + bdw, g_rcBackupCard.bottom - S(4) };
+        DrawTextIn(dc, g_fontSmall, fc::Text2, r, BackupDesc(), DT_LEFT | DT_WORDBREAK);
+
         r = { g_rcNetHead.left, g_rcNetHead.top, g_rcNetHead.right, g_rcNetHead.top + S(30) };
         DrawTextIn(dc, g_fontHead, fc::Text, r, T(L"Aktuelles Netz"), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         if (g_m.nIf > kNetCards) {   // weitere Netze nicht still weglassen
@@ -1451,8 +1585,12 @@ void PaintMain(HDC dc, const RECT& client) {
             FormatBuf(more, _countof(more), T(L"+%d weitere"), g_m.nIf - kNetCards);
             DrawTextIn(dc, g_font, fc::Text2, r, more, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
-        r = { g_rcNetHead.left, g_rcNetHead.top + S(32), g_rcNetHead.right, g_rcNetHead.bottom };
-        DrawTextIn(dc, g_font, fc::Text2, r, NetIntro(), DT_LEFT | DT_WORDBREAK);
+        if (!IsRectEmpty(&g_rcLocBar)) {
+            PaintNoticeBar(dc, g_rcLocBar, true);
+        } else {
+            r = { g_rcNetHead.left, g_rcNetHead.top + S(32), g_rcNetHead.right, g_rcNetHead.bottom };
+            DrawTextIn(dc, g_font, fc::Text2, r, NetIntro(), DT_LEFT | DT_WORDBREAK);
+        }
         PaintNetCards(dc);
     } else {
         FillRound(dc, g_rcLogCard, S(8), fc::Surface, fc::Border);
@@ -1644,6 +1782,13 @@ void CreateMainControls() {
     Ctl(g_main, L"STATIC", T(L"Wartezeit nach Netzwechsel"), SS_LEFT, IDC_DEBLBL);
     Ctl(g_main, WC_EDITW, L"", ES_AUTOHSCROLL | ES_RIGHT | WS_TABSTOP, IDC_DEBOUNCE, WS_EX_CLIENTEDGE);
     SendMessageW(Item(IDC_DEBOUNCE), EM_SETLIMITTEXT, 6, 0);
+    Ctl(g_main, WC_BUTTONW, T(L"Tunnel überwachen und bei Ausfall neu starten"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_HEALTH);
+    Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_FALLBACK);
+    Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_LEAK);
+    Ctl(g_main, WC_BUTTONW, T(L"Sichern …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_BACKUP);
+    Ctl(g_main, WC_BUTTONW, T(L"Wiederherstellen …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_RESTORE);
+    Ctl(g_main, L"STATIC", LocationHintText(), SS_LEFT | SS_NOPREFIX, IDC_LOCTEXT);
+    Ctl(g_main, WC_BUTTONW, T(L"Standorteinstellungen öffnen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_LOCATION);
 
     Ctl(g_main, WC_BUTTONW, T(L"In der Ereignisanzeige öffnen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_LOG_OPEN);
     const DWORD lvStyle = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP;
@@ -1794,6 +1939,18 @@ void ApplyConfig() {
     g_edit.debounceMs = ms;
     g_edit.noNetworkOn = SendMessageW(Item(IDC_NONET), BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_edit.captiveWait = SendMessageW(Item(IDC_CAPTIVE), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    g_edit.healthCheck = SendMessageW(Item(IDC_HEALTH), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const LRESULT leakSel = SendMessageW(Item(IDC_LEAK), CB_GETCURSEL, 0, 0);
+    g_edit.leakMode = leakSel == 0 ? LeakMode::Off : leakSel == 2 ? LeakMode::Strict : LeakMode::Switching;
+    wchar_t fb[kNameLen] = L"";   // Ersatztunnel; Eintrag 0 = keiner
+    const LRESULT fbSel = SendMessageW(Item(IDC_FALLBACK), CB_GETCURSEL, 0, 0);
+    if (fbSel > 0) {
+        if (SendMessageW(Item(IDC_FALLBACK), CB_GETLBTEXTLEN, static_cast<WPARAM>(fbSel), 0) >= kNameLen) {
+            Msg(g_main, T(L"Zu viele Tunnel."), MB_ICONWARNING);
+            return;
+        }
+        SendMessageW(Item(IDC_FALLBACK), CB_GETLBTEXT, static_cast<WPARAM>(fbSel), reinterpret_cast<LPARAM>(fb));
+    }
     const LRESULT sel = SendMessageW(Item(IDC_DEFAULT), CB_GETCURSEL, 0, 0);
     if (sel < 0) { ShowPage(1); Msg(g_main, T(L"Bitte einen Standardtunnel wählen (zuerst einen Tunnel importieren)."), MB_ICONWARNING); return; }
     wchar_t def[kNameLen];
@@ -1813,6 +1970,8 @@ void ApplyConfig() {
         }
     }
     if (compacted.defaultTunnel < 0) { Msg(g_main, T(L"Zu viele Tunnel."), MB_ICONWARNING); return; }
+    compacted.fallbackTunnel = fb[0] ? AddTunnel(compacted, fb) : kNoTunnel;
+    if (fb[0] && compacted.fallbackTunnel < 0) { Msg(g_main, T(L"Zu viele Tunnel."), MB_ICONWARNING); return; }
     g_edit = compacted;
 
     static wchar_t text[48 * 1024];
@@ -1837,6 +1996,114 @@ void ApplyConfig() {
     }
 }
 
+// Neuer Ordner unter %TEMP% nur fuer den angemeldeten Benutzer (dazu SYSTEM und Administratoren fuer den
+// Admin-Prozess), darin pw.txt mit dem Passwort als UTF-8. dir/file: Pfade bei Erfolg; pw wird nicht veraendert.
+bool WritePasswordFile(const wchar_t* pw, wchar_t* dir, wchar_t* file) {
+    wchar_t tmp[MAX_PATH], sddl[256], userSid[128] = L"";
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        union { TOKEN_USER tu; BYTE raw[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } u;
+        DWORD need = 0;
+        LPWSTR str = nullptr;
+        if (GetTokenInformation(tok, TokenUser, &u, sizeof u, &need) && ConvertSidToStringSidW(u.tu.User.Sid, &str)) {
+            StrCopy(userSid, _countof(userSid), str);
+            LocalFree(str);
+        }
+        CloseHandle(tok);
+    }
+    const DWORD tn = GetTempPathW(MAX_PATH, tmp);
+    if (!userSid[0] || !tn || tn >= MAX_PATH ||
+        !FormatExact(sddl, _countof(sddl), L"D:P(A;OICI;FA;;;%ls)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", userSid))
+        return false;
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof sa);
+    sa.nLength = sizeof sa;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr)) return false;
+    bool made = false;
+    for (unsigned i = 0; i < 16 && !made; ++i) {   // neu anlegen, nie einen vorhandenen Ordner verwenden
+        made = FormatExact(dir, MAX_PATH, L"%lswgas-pw-%lu-%llu-%u", tmp, GetCurrentProcessId(), GetTickCount64(), i) &&
+               CreateDirectoryW(dir, &sa);
+    }
+    LocalFree(sa.lpSecurityDescriptor);
+    if (!made) return false;
+    const int wn = StrLen(pw);
+    static char utf8[1100];
+    const int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, pw, wn, utf8, static_cast<int>(sizeof utf8), nullptr, nullptr);
+    bool ok = n > 0 && FormatExact(file, MAX_PATH, L"%ls\\%ls", dir, kPwFileName);
+    if (ok) {
+        HANDLE f = CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD w = 0;
+        ok = f != INVALID_HANDLE_VALUE && WriteFile(f, utf8, static_cast<DWORD>(n), &w, nullptr) && w == static_cast<DWORD>(n);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    }
+    SecureZeroMemory(utf8, sizeof utf8);
+    if (!ok) CleanupPwDir(dir);
+    return ok;
+}
+
+// Sicherung bzw. Wiederherstellung: Datei waehlen, (Wiederherstellen: bestaetigen), Passwort, dann
+// "wgas backup|restore <datei> /pwfile:<pw.txt>" per UAC. Den Passwortordner raeumt CleanupOpTemp in jedem Fall weg.
+void StartBackupRestore(bool backup) {
+    if (BackupRunning()) { MessageBeep(MB_ICONWARNING); return; }
+    if (!backup && (g_dirty || g_applyPending)) {
+        Msg(g_main, T(L"Bitte zuerst die offenen Änderungen übernehmen oder verwerfen."), MB_ICONINFORMATION);
+        return;
+    }
+    wchar_t file[MAX_PATH] = L"";
+    wchar_t filter[256];
+    {
+        wchar_t* p = filter;
+        const wchar_t* end = filter + _countof(filter) - 1;
+        auto addPart = [&](const wchar_t* s) {
+            while (*s && p < end) *p++ = *s++;
+            if (p < end) *p++ = 0;
+        };
+        addPart(T(L"WG-AutoSwitch-Sicherung (*.wgasbackup)"));
+        addPart(L"*.wgasbackup");
+        addPart(T(L"Alle Dateien"));
+        addPart(L"*.*");
+        *p = 0;
+    }
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g_main;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"wgasbackup";
+    if (backup) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        FormatBuf(file, _countof(file), L"wg-autoswitch-%04u-%02u-%02u.wgasbackup", static_cast<unsigned>(st.wYear),
+                  static_cast<unsigned>(st.wMonth), static_cast<unsigned>(st.wDay));
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_NOREADONLYRETURN;
+        if (!GetSaveFileNameW(&ofn)) return;
+    } else {
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (!GetOpenFileNameW(&ofn)) return;
+        if (MessageBoxW(g_main, T(L"Regeln und Einstellungen werden ersetzt; Tunnel werden ergänzt bzw. überschrieben.\n\nFortfahren?"),
+                        kTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+            return;
+    }
+    static wchar_t pw[260];
+    if (!AskBackupPassword(g_main, backup, pw, _countof(pw))) return;
+    wchar_t dir[MAX_PATH], pwFile[MAX_PATH], params[3 * MAX_PATH + 64];
+    const bool written = WritePasswordFile(pw, dir, pwFile);
+    SecureZeroMemory(pw, sizeof pw);
+    if (!written) {
+        Msg(g_main, T(L"Temporäre Datei konnte nicht geschrieben werden."), MB_ICONERROR);
+        return;
+    }
+    if (!FormatExact(params, _countof(params), L"%ls \"%ls\" \"/pwfile:%ls\"", backup ? L"backup" : L"restore", file, pwFile)) {
+        CleanupPwDir(dir);
+        Msg(g_main, T(L"Die Aktion konnte nicht mit Administratorrechten gestartet werden."), MB_ICONERROR);
+        return;
+    }
+    StrCopy(g_backupFile, _countof(g_backupFile), file);
+    if (RunWgasElevated(g_main, params, backup ? Op::Backup : Op::Restore, dir)) UpdateButtons();
+}
+
 void OnCommand(int id) {
     const int t = TunSel();
     const TunInfo* tun = (t >= 0 && t < g_m.nTun) ? &g_m.tun[t] : nullptr;
@@ -1853,6 +2120,9 @@ void OnCommand(int id) {
         break;
     case IDC_INSTALL:
         RunWgasElevated(g_main, L"install", Op::Install);
+        break;
+    case IDC_LOCATION:
+        OpenLocationSettings();
         break;
     case IDC_CONNECT:
         if (tun && tun->state == static_cast<int>(TState::Running)) SendCommand(L"disconnect");
@@ -1891,6 +2161,10 @@ void OnCommand(int id) {
     }
     case IDC_CLIP:
         RunSelfElevated(g_main, L"--clip");
+        break;
+    case IDC_BACKUP:
+    case IDC_RESTORE:
+        StartBackupRestore(id == IDC_BACKUP);
         break;
     case IDC_EDIT:
         if (tun && FormatExact(params, _countof(params), L"--edit %ls", tun->name))
@@ -1992,13 +2266,54 @@ void OnMainCommand(WPARAM wp, LPARAM lp) {
     case IDC_DEBOUNCE:
         if (code == EN_CHANGE && !g_filling) { g_dirty = true; UpdateButtons(); }
         return;
-    case IDC_NONET: case IDC_CAPTIVE:
+    case IDC_NONET: case IDC_CAPTIVE: case IDC_HEALTH:
         if (code == BN_CLICKED) { g_dirty = true; UpdateButtons(); }
+        return;
+    case IDC_FALLBACK: case IDC_LEAK:
+        if (code == CBN_SELCHANGE) { g_dirty = true; UpdateButtons(); }
         return;
     default:
         break;
     }
     if (code == BN_CLICKED) OnCommand(id);
+}
+
+// Stand aus Sicht des Hinweises bei Tunnelwechsel: automatisch nur im Modus auto, ohne Portal-Anmeldung und
+// ohne Captive-Warten (beides hat eigene Hinweise).
+SwitchView CurrentSwitchView() {
+    SwitchView v;
+    v.connected = g_m.connected;
+    v.automatic = StrEq(g_m.mode, L"auto") && g_m.portalLoginLeft <= 0 && !g_m.captive;
+    v.fallback = g_m.fallbackActive;
+    v.seq = g_m.stateSeq;
+    v.target = g_m.target;
+    return v;
+}
+
+// Entprellzeit abgelaufen: Endstand melden, wenn er sich vom zuletzt gemeldeten unterscheidet.
+void OnSwitchNoteTimer() {
+    KillTimer(g_main, TIMER_SWITCHNOTE);
+    if (!SwitchNoteOnTimer(g_switchNote, CurrentSwitchView(), GetTickCount64())) return;
+    if (!GetUserDword(L"NotifySwitch", 1)) return;   // abgeschaltet: Stand trotzdem als gemeldet merken
+    int k = -1;
+    const SwitchReason why = SwitchNoteReason(g_m.cfg, g_m.ifRule, g_m.nIf, g_m.target, k);
+    wchar_t text[256];
+    switch (why) {
+    case SwitchReason::TunnelOn:
+        if (k >= 0) FormatBuf(text, _countof(text), T(L"Tunnel %ls an – %ls"), g_m.target, g_m.ifRule[k]);
+        else FormatBuf(text, _countof(text), T(L"Tunnel %ls an – unbekanntes Netz"), g_m.target);
+        break;
+    case SwitchReason::OffTrusted:
+        FormatBuf(text, _countof(text), T(L"Tunnel aus – %ls (vertrautes Netz)"), g_m.ifRule[k]);
+        break;
+    case SwitchReason::OffNoNetwork:
+        StrCopy(text, _countof(text), T(L"Tunnel aus – kein Netz"));
+        break;
+    default:
+        StrCopy(text, _countof(text), T(L"Tunnel aus – unbekanntes Netz"));
+        break;
+    }
+    ShowBalloon(2, kTitle, text);
 }
 
 // Ergebnis einer Statusabfrage uebernehmen (Fenster-Thread). Gibt r frei.
@@ -2044,6 +2359,18 @@ void OnStatusResult(StatusResult* r) {
     }
     if (!g_m.connected || !g_stateEv[0] || !g_stateEv[1]) SetTimer(g_main, TIMER_RECONNECT, 30000, nullptr);
     else KillTimer(g_main, TIMER_RECONNECT);
+    // Standorthinweis (B5): erst, wenn SSID und BSSID 10 s lang fehlen (nicht beim Verbinden oder Roaming)
+    const ULONGLONG nowMs = GetTickCount64();
+    const bool loc = LocationHintUpdate(g_locTrack, g_m.connected, g_m.connected && WifiNameMissing(g_m.ifs, g_m.nIf), nowMs);
+    if (loc != g_locHint) {
+        g_locHint = loc;
+        if (g_built) Layout();
+    }
+    // Hinweis bei Tunnelwechsel (B4): Ausgangsstand beim Start/Wiederverbinden, danach entprellt (TIMER_SWITCHNOTE)
+    if (SwitchNoteOnStatus(g_switchNote, CurrentSwitchView(), nowMs))
+        SetTimer(g_main, TIMER_SWITCHNOTE, static_cast<UINT>(g_switchNote.dueMs > nowMs ? g_switchNote.dueMs - nowMs : 1), nullptr);
+    else if (!g_switchNote.pending)
+        KillTimer(g_main, TIMER_SWITCHNOTE);
     if (MainVisible()) UpdateUi();   // unsichtbar/minimiert: ShowMain bzw. Wiederherstellen holt es nach
     UpdateTray(NIM_MODIFY);
     FlyoutUpdate();
@@ -2063,6 +2390,32 @@ void OnStatusResult(StatusResult* r) {
         }
         g_portalEndKnown = true;
         g_lastPortalEnd = g_m.portalEndSeq;   // auch kleiner (Dienst neu gestartet): nur merken
+        // Tunnel-Ueberwachung (B1): ein Hinweis je neuem Ereignis, nicht fuer den Stand beim Start der Oberflaeche.
+        if (g_healthKnown && g_m.healthSeq > g_lastHealthSeq && g_m.healthTunnel[0]) {
+            wchar_t text[256];
+            const wchar_t* fmt = g_m.healthEvent == kHealthRestarted ? T(L"Tunnel %ls hat nicht geantwortet und wurde neu gestartet.")
+                               : g_m.healthEvent == kHealthFallback ? T(L"Der Tunnel antwortet nicht – Ersatztunnel %ls ist jetzt aktiv.")
+                               : g_m.healthEvent == kHealthStillDead ? T(L"Tunnel %ls antwortet weiterhin nicht. Der Dienst versucht es in Abständen erneut.")
+                               : g_m.healthEvent == kHealthRecovered ? T(L"Tunnel %ls antwortet wieder.") : nullptr;
+            if (fmt) {
+                FormatBuf(text, _countof(text), fmt, g_m.healthTunnel);
+                ShowBalloon(2, kTitle, text);
+            }
+        }
+        g_healthKnown = true;
+        g_lastHealthSeq = g_m.healthSeq;
+        // Schutz vor Datenlecks (B2): Hinweis je neuem Ereignis, nicht fuer den Stand beim Start der Oberflaeche.
+        if (g_guardSeqKnown && g_m.guardSeq > g_lastGuardSeq && g_m.guardEvent == kGuardUnprotected) {
+            wchar_t text[256];
+            if (g_m.target[0])
+                FormatBuf(text, _countof(text), T(L"Tunnel %ls steht nach 30 Sekunden noch nicht – die Sperre ist aufgehoben, der Datenverkehr ist ungeschützt."),
+                          g_m.target);
+            else
+                StrCopy(text, _countof(text), T(L"Der Tunnel steht nach 30 Sekunden noch nicht – die Sperre ist aufgehoben, der Datenverkehr ist ungeschützt."));
+            ShowBalloon(2, kTitle, text);
+        }
+        g_guardSeqKnown = true;
+        g_lastGuardSeq = g_m.guardSeq;
         g_lastPortal = g_m.portal;
         g_lastCaptiveTo = g_m.captiveExpired;
     }
@@ -2083,10 +2436,24 @@ void OnElevatedFinished(Pending* p) {
     }
     CleanupOpTemp(op, p->tmp);
     ZeroBytes(p, sizeof *p);
+    // Sicherung/Wiederherstellung: Fehler meldet wgas.exe selbst (--gui), den Erfolg die Oberflaeche.
+    if (code == 0 && op == Op::Backup) {
+        wchar_t text[MAX_PATH + 300];
+        FormatBuf(text, _countof(text), T(L"Sicherung gespeichert:\n%ls\n\nSie enthält die privaten Schlüssel deiner Tunnel und ist nur durch das Passwort geschützt. Bewahre Datei und Passwort sicher auf."),
+                  g_backupFile);
+        Msg(g_main, text, MB_ICONINFORMATION);
+    }
+    if (op == Op::Restore && code == 0) {
+        g_dirty = false;   // Wiederherstellen war nur ohne offene Aenderungen moeglich: Seiten neu aus dem Dienst fuellen
+        Msg(g_main, T(L"Wiederherstellung abgeschlossen. Regeln und Einstellungen stammen jetzt aus der Sicherung, die Tunnel wurden ergänzt bzw. ersetzt."),
+            MB_ICONINFORMATION);
+    }
+    if (op == Op::Backup || op == Op::Restore) g_backupFile[0] = 0;
     if (code == 0 && op == Op::Update) {
         RestartGui(g_paths.guiExe);
         return;
     }
+    if (op == Op::Update) UpdateTray(NIM_MODIFY);   // Fehler (meldet wgas.exe selbst): normaler Tooltip
     if (code == 0 && op == Op::Install) {
         // Autostart und Oberflaeche aus dem Programmordner statt aus dem entpackten Download-Ordner.
         if (AutostartEnabled() && !SetAutostart(true)) SettingNotSaved();
@@ -2161,7 +2528,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // Mindestgroesse hoechstens so gross wie die Arbeitsflaeche (z. B. Full HD mit 150 %): die Leiste
         // "Uebernehmen" am unteren Rand muss immer erreichbar bleiben.
         MINMAXINFO* mm = reinterpret_cast<MINMAXINFO*>(lp);
-        int minW = S(940), minH = S(700);
+        int minW = S(940), minH = S(920);   // 920: Abschnitt "Sicherung" auf der Seite Verhalten (vorher 830)
         MONITORINFO mi;
         ZeroMemory(&mi, sizeof mi);
         mi.cbSize = sizeof mi;
@@ -2225,6 +2592,11 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetBkColor(dc, g_info == 1 ? fc::WarnBg : fc::BlueSoft);
             return reinterpret_cast<LRESULT>(g_info == 1 ? g_brWarn : g_brInfo);
         }
+        if (id == IDC_LOCTEXT) {
+            SetTextColor(dc, fc::WarnText);
+            SetBkColor(dc, fc::WarnBg);
+            return reinterpret_cast<LRESULT>(g_brWarn);
+        }
         SetTextColor(dc, id == IDC_F_HINT && g_ruleErr[0] ? fc::Orange : id == IDC_F_HINT ? fc::Text2 : fc::Text);
         SetBkColor(dc, OnCard(id) ? fc::Surface : fc::Bg);
         return reinterpret_cast<LRESULT>(OnCard(id) ? g_brSurface : g_brBg);
@@ -2247,7 +2619,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     case WM_NOTIFY: {
         const NMHDR* nm = reinterpret_cast<const NMHDR*>(lp);
-        if (nm->code == NM_CUSTOMDRAW && (nm->idFrom == IDC_NONET || nm->idFrom == IDC_CAPTIVE))
+        if (nm->code == NM_CUSTOMDRAW && (nm->idFrom == IDC_NONET || nm->idFrom == IDC_CAPTIVE || nm->idFrom == IDC_HEALTH))
             return DrawCheckbox(reinterpret_cast<const NMCUSTOMDRAW*>(lp));
         if (nm->code == LVN_ITEMCHANGED) {
             if (nm->idFrom == IDC_LOG) ShowLogDetail();
@@ -2260,6 +2632,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == TIMER_UPDATE) OnUpdateTimer();
         else if (wp == TIMER_PENDING) OnPendingTimer();
         else if (wp == TIMER_ORPHAN) DeleteOrphanTmp();
+        else if (wp == TIMER_SWITCHNOTE) OnSwitchNoteTimer();
         else if (wp == TIMER_PORTAL) {   // Countdown im Flyout; abgelaufen: Ende beim Dienst abfragen
             if (!PortalLoginActive()) KillTimer(hwnd, TIMER_PORTAL);
             else if (PortalLoginLeft() == 0) Refresh();
@@ -2325,9 +2698,10 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (Pending& p : g_pending) {
             if (p.wait) UnregisterWaitEx(p.wait, INVALID_HANDLE_VALUE);
             if (p.process) {
-                // Laufendes setconfig: kurz auf das Ende warten, dann die temporaere config.ini loeschen
-                // (die Quelle wird gleich nach dem Start gelesen). Update-Ordner nicht anfassen.
-                if (p.op == Op::SetConfig) {
+                // Laufendes setconfig bzw. backup/restore: kurz auf das Ende warten, dann die temporaere
+                // config.ini bzw. den Passwortordner loeschen (die Quelle wird gleich nach dem Start gelesen).
+                // Update-Ordner nicht anfassen.
+                if (p.op == Op::SetConfig || p.op == Op::Backup || p.op == Op::Restore) {
                     WaitForSingleObject(p.process, 2000);
                     CleanupOpTemp(p.op, p.tmp);
                 }
@@ -2419,6 +2793,7 @@ int RunMain(bool startHidden) {
     SetUpdateCancelEvent(g_quitEv);
     if (g_quitEv && g_statusWake) g_statusThread = CreateThread(nullptr, 0, StatusThread, nullptr, 0, nullptr);
     UpdateTray(NIM_ADD);
+    NoteVersionChange();
     // Schliesst ein Installer die Oberflaeche ueber den Restart Manager, startet er sie danach wieder (nur Tray).
     RegisterApplicationRestart(L"--tray", RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT);
     Refresh();
@@ -2548,6 +2923,16 @@ const TunInfo* FindTun(const wchar_t* name) {
 bool CommandBusy() { return g_cmdBusy; }
 bool StatusKnown() { return g_haveStatus; }
 
+bool LocationHintActive() { return g_locHint; }
+
+const wchar_t* LocationHintText() {
+    return T(L"WLAN-Name nicht lesbar – vermutlich ist der Standortzugriff in Windows aus. WLAN-Regeln greifen dann nicht.");
+}
+
+void OpenLocationSettings() {
+    ShellExecuteW(g_main, L"open", L"ms-settings:privacy-location", nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 bool PortalLoginActive() { return g_m.connected && g_portalDeadline != 0; }
 
 int PortalLoginLeft() {
@@ -2632,6 +3017,7 @@ bool OnCard(int id) {
     if (id == IDC_DEFLBL || id == IDC_DEFAULT || id == IDC_F_HINT || id == IDC_LOGTEXT) return true;
     for (int k : kDetailIds) if (k == id) return true;
     for (int k : kOptIds) if (k == id) return true;
+    for (int k : kBackupIds) if (k == id) return true;
     return false;
 }
 
@@ -2733,11 +3119,13 @@ void TrayMenu(HWND owner, const POINT* at) {
     AppendMenuW(theme, MF_STRING | (tm == 1 ? MF_CHECKED : 0), ID_TRAY_THEME_LIGHT, T(L"Hell"));
     AppendMenuW(theme, MF_STRING | (tm == 2 ? MF_CHECKED : 0), ID_TRAY_THEME_DARK, T(L"Dunkel"));
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(theme), T(L"Design"));
+    AppendMenuW(menu, MF_STRING | (GetUserDword(L"NotifySwitch", 1) ? MF_CHECKED : 0), ID_TRAY_NOTIFY_SWITCH,
+                T(L"Benachrichtigung bei Tunnelwechsel"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     if (g_upd.available) {
         wchar_t item[96];
         FormatBuf(item, _countof(item), T(L"Update auf %ls installieren …"), g_upd.tag);
-        AppendMenuW(menu, MF_STRING | (g_updDownloading ? MF_GRAYED : 0), ID_TRAY_UPDATE_INSTALL, item);
+        AppendMenuW(menu, MF_STRING | (g_updDownloading || UpdateRunning() ? MF_GRAYED : 0), ID_TRAY_UPDATE_INSTALL, item);
     }
     AppendMenuW(menu, MF_STRING | (g_updChecking ? MF_GRAYED : 0), ID_TRAY_UPDATE_CHECK, T(L"Nach Updates suchen"));
     AppendMenuW(menu, MF_STRING | (AutoUpdateEnabled() ? MF_CHECKED : 0), ID_TRAY_UPDATE_AUTO, T(L"Automatisch nach Updates suchen"));
@@ -2786,6 +3174,7 @@ void OnTrayCommand(UINT id) {
     case ID_TRAY_LANG_EN:        ChangeLanguage(L"en"); break;
     case ID_TRAY_UPDATE_CHECK:   StartUpdateCheck(true); break;
     case ID_TRAY_UPDATE_AUTO:    if (!SetUserDword(L"AutoUpdateCheck", AutoUpdateEnabled() ? 0 : 1)) SettingNotSaved(); break;
+    case ID_TRAY_NOTIFY_SWITCH:  if (!SetUserDword(L"NotifySwitch", GetUserDword(L"NotifySwitch", 1) ? 0 : 1)) SettingNotSaved(); break;
     case ID_TRAY_UPDATE_INSTALL: ShowUpdateDialog(); break;
     case ID_TRAY_ABOUT:          ShowAbout(); break;
     case ID_TRAY_WG_DOWNLOAD:    OpenWireGuardDownload(); break;

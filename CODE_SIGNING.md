@@ -15,6 +15,7 @@ Every release contains `SHA256SUMS.txt` (SHA-256 of each ZIP and MSI) and `SHA25
 - Every release is built from this repository by the GitHub Actions workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) on GitHub-hosted runners. Nothing built locally is published.
 - The signature is created in the `release` job for version tags (`v*`) only, by [`packaging/sign_sums.py`](packaging/sign_sums.py). The script checks that the signing key matches the published public key and the key built into the app, and verifies the signature before it is uploaded.
 - Each release is first created as a draft and published by hand.
+- CI tests the real update path end to end on x64 and ARM64 runners ([`packaging/msi/Test-Msi.ps1`](packaging/msi/Test-Msi.ps1)): it builds separate test programs with a throwaway key generated for that run (`build.cmd` with `WGAS_TEST_KEY_DIR`, output in `build\test-<arch>`), signs a test package with it and runs `wgas update`. Those test programs and packages are kept apart from the release files (workflow artifact `test-packages`, never in `dist/`), and the throwaway private key is deleted after use. The real key is not involved.
 - WireGuard for Windows is not bundled.
 
 ## Key rotation

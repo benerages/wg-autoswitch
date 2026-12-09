@@ -341,11 +341,12 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
         return ok;
     };
 
-    static const wchar_t* const kGeneralKeys[] = { L"default_tunnel", L"debounce_ms", L"no_network", L"captive_portal" };
+    static const wchar_t* const kGeneralKeys[] = { L"default_tunnel", L"debounce_ms", L"no_network", L"captive_portal",
+                                                   L"health_check", L"fallback_tunnel", L"leak_protection" };
     static const wchar_t* const kRuleKeys[] = { L"type", L"ssid", L"bssid", L"gateway_mac", L"dns_suffix", L"tunnel" };
 
     if (!LoadSection(fullPath, L"general", secBuf, err, errCap) ||
-        !CheckKeys(L"general", secBuf, kGeneralKeys, 4, err, errCap))
+        !CheckKeys(L"general", secBuf, kGeneralKeys, static_cast<int>(_countof(kGeneralKeys)), err, errCap))
         return done(false);
     wchar_t v[kDnsLen];
     int r = ReadKey(secBuf, L"default_tunnel", v, kNameLen);
@@ -370,6 +371,27 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
         if (r > 0 && StrIEq(v, L"ignore")) c.captiveWait = false;
         else if (r > 0 && StrIEq(v, L"wait")) c.captiveWait = true;
         else { FormatBuf(err, errCap, T(L"[general] captive_portal: wait oder ignore.")); return done(false); }
+    }
+    if ((r = ReadKey(secBuf, L"health_check", v, 8)) != 0) {
+        if (r > 0 && StrIEq(v, L"on")) c.healthCheck = true;
+        else if (r > 0 && StrIEq(v, L"off")) c.healthCheck = false;
+        else { FormatBuf(err, errCap, T(L"[general] health_check: on oder off.")); return done(false); }
+    }
+    // Ersatztunnel (B1): leer oder "none" = keiner. Ob er installiert ist, prueft wgas check (wie bei Regeln).
+    if ((r = ReadKey(secBuf, L"fallback_tunnel", v, kNameLen)) != 0 && !(r > 0 && (!v[0] || StrIEq(v, L"none")))) {
+        if (r < 0 || !IsValidTunnelName(v)) {
+            FormatBuf(err, errCap, T(L"[general] fallback_tunnel: ungueltiger Tunnelname (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen) oder none."));
+            return done(false);
+        }
+        c.fallbackTunnel = AddTunnel(c, v);
+        if (c.fallbackTunnel < 0) { FormatBuf(err, errCap, T(L"Mehr als %d Tunnel."), kMaxTunnels); return done(false); }
+    }
+    // Schutz vor Datenlecks (B2)
+    if ((r = ReadKey(secBuf, L"leak_protection", v, 16)) != 0) {
+        if (r > 0 && StrIEq(v, L"switching")) c.leakMode = LeakMode::Switching;
+        else if (r > 0 && StrIEq(v, L"strict")) c.leakMode = LeakMode::Strict;
+        else if (r > 0 && StrIEq(v, L"off")) c.leakMode = LeakMode::Off;
+        else { FormatBuf(err, errCap, T(L"[general] leak_protection: switching, strict oder off.")); return done(false); }
     }
 
     const DWORD n = GetPrivateProfileSectionNamesW(names, kNamesBufChars, fullPath);
@@ -487,6 +509,15 @@ bool WriteConfigText(const Config& c, wchar_t* out, size_t cap) {
             L"; WG-AutoSwitch configuration (written by WG-AutoSwitch)\r\n; Features of the current network: wgas check   Apply: wgas reload\r\n\r\n[general]\r\ndefault_tunnel = %ls\r\ndebounce_ms = %u\r\nno_network = %ls\r\ncaptive_portal = %ls\r\n",
             c.tunnels[c.defaultTunnel], c.debounceMs, c.noNetworkOn ? L"on" : L"off",
             c.captiveWait ? L"wait" : L"ignore");
+    // Neue Schluessel nur abweichend von der Voreinstellung schreiben (aeltere Versionen lehnen sie ab).
+    if (!c.healthCheck) Appendf(out, cap, L"health_check = off\r\n");
+    if (c.fallbackTunnel != kNoTunnel) {
+        if (c.fallbackTunnel < 0 || c.fallbackTunnel >= c.tunnelCount) return false;
+        Appendf(out, cap, L"fallback_tunnel = %ls\r\n", c.tunnels[c.fallbackTunnel]);
+    }
+    if (c.leakMode == LeakMode::Off) Appendf(out, cap, L"leak_protection = off\r\n");
+    else if (c.leakMode == LeakMode::Strict) Appendf(out, cap, L"leak_protection = strict\r\n");
+    else if (c.leakMode != LeakMode::Switching) return false;
     for (int i = 0; i < c.ruleCount; ++i) {
         const Rule& r = c.rules[i];
         if (!IsValidRuleName(r.name)) return false;
@@ -1188,6 +1219,14 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
     m.portal = m.captiveExpired = false;
     m.portalLoginLeft = m.portalEndReason = 0;   // aeltere Dienste senden PLOGIN/PLEND nicht
     m.portalEndSeq = 0;
+    m.healthSeq = 0;   // aeltere Dienste senden HEALTH/OPT2 nicht
+    m.healthEvent = 0;
+    m.healthTunnel[0] = 0;
+    m.fallbackActive = false;
+    m.fallbackFrom[0] = 0;
+    m.guardKnown = m.guardActive = false;   // aeltere Dienste senden GUARD nicht
+    m.guardSeq = 0;
+    m.guardEvent = 0;
     m.snapOk = m.tunListOk = true;   // aeltere Dienste senden SNAP/TUNOK nicht
     m.conn = 0;
     ResetConfig(m.cfg);
@@ -1217,6 +1256,24 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
             m.cfg.captiveWait = _wtoi(NextField(p)) == 1;
             const wchar_t* def = NextField(p);
             if (IsValidTunnelName(def)) m.cfg.defaultTunnel = AddTunnel(m.cfg, def);
+        } else if (StrEq(tag, L"OPT2")) {
+            m.cfg.healthCheck = _wtoi(NextField(p)) == 1;
+            const wchar_t* fb = NextField(p);
+            if (IsValidTunnelName(fb)) m.cfg.fallbackTunnel = AddTunnel(m.cfg, fb);
+        } else if (StrEq(tag, L"HEALTH")) {
+            m.healthSeq = static_cast<unsigned>(wcstoul(NextField(p), nullptr, 10));
+            m.healthEvent = _wtoi(NextField(p));
+            StrCopy(m.healthTunnel, _countof(m.healthTunnel), NextField(p));
+        } else if (StrEq(tag, L"GUARD")) {
+            m.guardKnown = true;
+            m.guardActive = _wtoi(NextField(p)) == 1;
+            const int mode = _wtoi(NextField(p));
+            if (mode >= 0 && mode <= 2) m.cfg.leakMode = static_cast<LeakMode>(mode);
+            m.guardSeq = static_cast<unsigned>(wcstoul(NextField(p), nullptr, 10));
+            m.guardEvent = _wtoi(NextField(p));
+        } else if (StrEq(tag, L"FALLBACK")) {
+            m.fallbackActive = _wtoi(NextField(p)) == 1;
+            StrCopy(m.fallbackFrom, _countof(m.fallbackFrom), NextField(p));
         } else if (StrEq(tag, L"TARGET")) {
             StrCopy(m.target, _countof(m.target), NextField(p));
             m.captive = _wtoi(NextField(p)) == 1;
@@ -1457,6 +1514,268 @@ bool ParseSha256Sums(const char* text, const wchar_t* fileName, wchar_t* hexOut,
         line = *end ? end + 1 : end;
     }
     return false;
+}
+
+// =====================================================================================
+// Sicherung (.wgasbackup, siehe common.h)
+// =====================================================================================
+
+namespace {
+constexpr DWORD kBackupMaxPlain = kBackupMaxFileBytes - kBackupHeaderBytes - kBackupTagBytes;
+constexpr DWORD kBackupAadBytes = 8 + 4;   // Magic + Iterationen
+constexpr DWORD kBackupKeyBytes = 32;
+constexpr NTSTATUS kStatusAuthTagMismatch = static_cast<NTSTATUS>(0xC000A002UL);
+
+void PutU16(BYTE* p, unsigned v) {
+    p[0] = static_cast<BYTE>(v & 0xFFu);
+    p[1] = static_cast<BYTE>((v >> 8) & 0xFFu);
+}
+void PutU32(BYTE* p, DWORD v) {
+    for (int i = 0; i < 4; ++i) p[i] = static_cast<BYTE>((v >> (8 * i)) & 0xFFu);
+}
+unsigned GetU16(const BYTE* p) { return static_cast<unsigned>(p[0]) | (static_cast<unsigned>(p[1]) << 8); }
+DWORD GetU32(const BYTE* p) {
+    return static_cast<DWORD>(p[0]) | (static_cast<DWORD>(p[1]) << 8) | (static_cast<DWORD>(p[2]) << 16) |
+           (static_cast<DWORD>(p[3]) << 24);
+}
+
+// Vergroessert b auf mindestens need Byte. Neuer Puffer statt HeapReAlloc: der alte (Klartext) wird vor der
+// Freigabe genullt.
+bool BackupReserve(BackupBuf& b, DWORD need) {
+    if (need <= b.cap) return true;
+    DWORD cap = b.cap ? b.cap : 4096;
+    while (cap < need) cap = cap > kBackupMaxPlain / 2 ? kBackupMaxPlain : cap * 2;
+    HANDLE heap = GetProcessHeap();
+    BYTE* p = static_cast<BYTE*>(HeapAlloc(heap, 0, cap));
+    if (!p) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    if (b.p) {
+        memcpy(p, b.p, b.len);
+        SecureZeroMemory(b.p, b.cap);
+        HeapFree(heap, 0, b.p);
+    }
+    b.p = p;
+    b.cap = cap;
+    return true;
+}
+
+// Zufall ueber einen eigenen RNG-Anbieter (MinGW kennt die BCrypt-Pseudo-Handles nicht).
+bool RandomBytes(BYTE* buf, DWORD n) {
+    BCRYPT_ALG_HANDLE rng = nullptr;
+    const bool ok = BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&rng, BCRYPT_RNG_ALGORITHM, nullptr, 0)) &&
+                    BCRYPT_SUCCESS(BCryptGenRandom(rng, buf, n, 0));
+    if (rng) BCryptCloseAlgorithmProvider(rng, 0);
+    return ok;
+}
+
+bool DeriveBackupKey(const BYTE* pw, DWORD pwLen, const BYTE* salt, DWORD iterations, BYTE* key) {
+    BCRYPT_ALG_HANDLE hmac = nullptr;
+    const bool ok =
+        BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&hmac, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG)) &&
+        BCRYPT_SUCCESS(BCryptDeriveKeyPBKDF2(hmac, const_cast<PUCHAR>(pw), pwLen, const_cast<PUCHAR>(salt), kBackupSaltBytes,
+                                             iterations, key, kBackupKeyBytes, 0));
+    if (hmac) BCryptCloseAlgorithmProvider(hmac, 0);
+    return ok;
+}
+
+// AES-256-GCM ueber BCrypt. encrypt: in -> out, Tag nach tag; sonst out = Klartext, wenn tag passt.
+NTSTATUS AesGcm(bool encrypt, const BYTE* key, const BYTE* nonce, const BYTE* aad, const BYTE* in, DWORD len, BYTE* out,
+                BYTE* tag) {
+    BCRYPT_ALG_HANDLE aes = nullptr;
+    BCRYPT_KEY_HANDLE k = nullptr;
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&aes, BCRYPT_AES_ALGORITHM, nullptr, 0);
+    if (BCRYPT_SUCCESS(st))
+        st = BCryptSetProperty(aes, BCRYPT_CHAINING_MODE, reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
+                               static_cast<ULONG>(sizeof(BCRYPT_CHAIN_MODE_GCM)), 0);
+    if (BCRYPT_SUCCESS(st))
+        st = BCryptGenerateSymmetricKey(aes, &k, nullptr, 0, const_cast<PUCHAR>(key), kBackupKeyBytes, 0);
+    if (BCRYPT_SUCCESS(st)) {
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+        ZeroMemory(&info, sizeof info);
+        info.cbSize = sizeof info;
+        info.dwInfoVersion = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION;
+        info.pbNonce = const_cast<PUCHAR>(nonce);
+        info.cbNonce = kBackupNonceBytes;
+        info.pbAuthData = const_cast<PUCHAR>(aad);
+        info.cbAuthData = kBackupAadBytes;
+        info.pbTag = tag;
+        info.cbTag = kBackupTagBytes;
+        ULONG done = 0;
+        st = encrypt ? BCryptEncrypt(k, const_cast<PUCHAR>(in), len, &info, nullptr, 0, out, len, &done, 0)
+                     : BCryptDecrypt(k, const_cast<PUCHAR>(in), len, &info, nullptr, 0, out, len, &done, 0);
+        if (BCRYPT_SUCCESS(st) && done != len) st = static_cast<NTSTATUS>(0xC0000001UL);   // STATUS_UNSUCCESSFUL
+    }
+    if (k) BCryptDestroyKey(k);
+    if (aes) BCryptCloseAlgorithmProvider(aes, 0);
+    return st;
+}
+} // namespace
+
+bool BackupAddEntry(BackupBuf& b, BYTE type, const wchar_t* name, const BYTE* data, DWORD dataLen) {
+    const int nameLen = name ? StrLen(name) : 0;
+    const DWORD maxData = type == kBackupConfig ? kBackupMaxConfigBytes : kBackupMaxTunnelBytes;
+    if ((type != kBackupConfig && type != kBackupTunnel) || nameLen <= 0 || nameLen > kBackupNameMax || !data ||
+        dataLen == 0 || dataLen > maxData || (type == kBackupTunnel && !IsValidTunnelName(name)) ||
+        (b.len && GetU32(b.p) >= static_cast<DWORD>(kBackupMaxEntries))) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    const ULONGLONG base = b.len ? b.len : 4;
+    const ULONGLONG entry = 1ull + 2ull + 2ull * static_cast<ULONGLONG>(nameLen) + 4ull + dataLen;
+    if (base + entry > kBackupMaxPlain) { SetLastError(ERROR_FILE_TOO_LARGE); return false; }
+    const DWORD need = static_cast<DWORD>(base + entry);
+    if (!BackupReserve(b, need)) return false;
+    if (!b.len) {
+        PutU32(b.p, 0);
+        b.len = 4;
+    }
+    BYTE* p = b.p + b.len;
+    *p++ = type;
+    PutU16(p, static_cast<unsigned>(nameLen));
+    p += 2;
+    for (int i = 0; i < nameLen; ++i, p += 2) PutU16(p, static_cast<unsigned>(name[i]));
+    PutU32(p, dataLen);
+    p += 4;
+    memcpy(p, data, dataLen);
+    b.len = need;
+    PutU32(b.p, GetU32(b.p) + 1);
+    return true;
+}
+
+void BackupBufFree(BackupBuf& b) {
+    if (b.p) {
+        SecureZeroMemory(b.p, b.cap);
+        HeapFree(GetProcessHeap(), 0, b.p);
+    }
+    b.p = nullptr;
+    b.len = b.cap = 0;
+}
+
+bool BackupParse(const BYTE* plain, DWORD len, BackupEntry* out, int cap, int& count) {
+    count = 0;
+    if (!plain || !out || cap <= 0 || len < 4) { SetLastError(ERROR_INVALID_DATA); return false; }
+    const DWORD n = GetU32(plain);
+    if (n == 0 || n > static_cast<DWORD>(kBackupMaxEntries) || n > static_cast<DWORD>(cap)) {
+        SetLastError(ERROR_INVALID_DATA);
+        return false;
+    }
+    DWORD pos = 4;   // Invariante: pos <= len; jede Laenge wird gegen den Rest (len - pos) geprueft
+    int configs = 0;
+    bool ok = true;
+    for (DWORD i = 0; i < n && ok; ++i) {
+        BackupEntry& e = out[i];
+        ZeroMemory(&e, sizeof e);
+        if (len - pos < 3) { ok = false; break; }
+        e.type = plain[pos];
+        const unsigned nameLen = GetU16(plain + pos + 1);
+        pos += 3;
+        if (nameLen == 0 || nameLen > static_cast<unsigned>(kBackupNameMax) || (len - pos) / 2 < nameLen) { ok = false; break; }
+        for (unsigned k = 0; k < nameLen; ++k) e.name[k] = static_cast<wchar_t>(GetU16(plain + pos + 2 * k));
+        e.name[nameLen] = 0;
+        pos += 2 * nameLen;
+        if (len - pos < 4) { ok = false; break; }
+        e.len = GetU32(plain + pos);
+        pos += 4;
+        if (e.len > len - pos) { ok = false; break; }
+        e.data = plain + pos;
+        pos += e.len;
+        if (static_cast<unsigned>(StrLen(e.name)) != nameLen || e.len == 0) { ok = false; break; }   // kein NUL im Namen
+        if (e.type == kBackupConfig) {
+            ok = ++configs == 1 && e.len <= kBackupMaxConfigBytes;
+        } else if (e.type == kBackupTunnel) {
+            ok = IsValidTunnelName(e.name) && e.len <= kBackupMaxTunnelBytes;
+            for (DWORD j = 0; j < i && ok; ++j)
+                if (out[j].type == kBackupTunnel && StrIEq(out[j].name, e.name)) ok = false;
+        } else {
+            ok = false;
+        }
+    }
+    if (!ok || pos != len || configs != 1) {
+        ZeroMemory(out, sizeof(BackupEntry) * static_cast<SizeT>(cap));
+        SetLastError(ERROR_INVALID_DATA);
+        return false;
+    }
+    count = static_cast<int>(n);
+    return true;
+}
+
+bool BackupEncrypt(const BYTE* plain, DWORD plainLen, const BYTE* pw, DWORD pwLen, DWORD iterations, BYTE*& out,
+                   DWORD& outLen) {
+    out = nullptr;
+    outLen = 0;
+    if (!plain || plainLen < 4 || plainLen > kBackupMaxPlain || !pw || pwLen == 0 ||
+        iterations < kBackupMinIterations || iterations > kBackupMaxIterations) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    const DWORD total = kBackupHeaderBytes + plainLen + kBackupTagBytes;
+    BYTE* buf = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(), 0, total));
+    if (!buf) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    memcpy(buf, kBackupMagic, 8);
+    PutU32(buf + 8, iterations);
+    BYTE* salt = buf + kBackupAadBytes;
+    BYTE* nonce = salt + kBackupSaltBytes;
+    BYTE key[kBackupKeyBytes];
+    const bool ok = RandomBytes(salt, kBackupSaltBytes + kBackupNonceBytes) &&
+                    DeriveBackupKey(pw, pwLen, salt, iterations, key) &&
+                    BCRYPT_SUCCESS(AesGcm(true, key, nonce, buf, plain, plainLen, buf + kBackupHeaderBytes,
+                                          buf + kBackupHeaderBytes + plainLen));
+    SecureZeroMemory(key, sizeof key);
+    if (!ok) {
+        BackupFreeBytes(buf, total);
+        SetLastError(ERROR_ENCRYPTION_FAILED);
+        return false;
+    }
+    out = buf;
+    outLen = total;
+    return true;
+}
+
+bool BackupDecrypt(const BYTE* file, DWORD fileLen, const BYTE* pw, DWORD pwLen, BYTE*& plain, DWORD& plainLen) {
+    plain = nullptr;
+    plainLen = 0;
+    if (!file || fileLen < kBackupHeaderBytes + 4 + kBackupTagBytes || fileLen > kBackupMaxFileBytes ||
+        memcmp(file, kBackupMagic, 8) != 0) {
+        SetLastError(ERROR_BAD_FORMAT);
+        return false;
+    }
+    const DWORD iterations = GetU32(file + 8);
+    if (iterations < kBackupMinIterations || iterations > kBackupMaxIterations) {
+        SetLastError(ERROR_BAD_FORMAT);
+        return false;
+    }
+    if (!pw || pwLen == 0) { SetLastError(ERROR_INVALID_PASSWORD); return false; }
+    const DWORD n = fileLen - kBackupHeaderBytes - kBackupTagBytes;
+    BYTE* buf = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(), 0, n));
+    if (!buf) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    const BYTE* salt = file + kBackupAadBytes;
+    const BYTE* nonce = salt + kBackupSaltBytes;
+    BYTE key[kBackupKeyBytes];
+    BYTE tag[kBackupTagBytes];
+    memcpy(tag, file + kBackupHeaderBytes + n, kBackupTagBytes);
+    DWORD err = NO_ERROR;
+    if (!DeriveBackupKey(pw, pwLen, salt, iterations, key)) {
+        err = ERROR_DECRYPTION_FAILED;
+    } else {
+        const NTSTATUS st = AesGcm(false, key, nonce, file, file + kBackupHeaderBytes, n, buf, tag);
+        if (st == kStatusAuthTagMismatch) err = ERROR_INVALID_PASSWORD;
+        else if (!BCRYPT_SUCCESS(st)) err = ERROR_DECRYPTION_FAILED;
+    }
+    SecureZeroMemory(key, sizeof key);
+    if (err != NO_ERROR) {
+        BackupFreeBytes(buf, n);
+        SetLastError(err);
+        return false;
+    }
+    plain = buf;
+    plainLen = n;
+    return true;
+}
+
+void BackupFreeBytes(BYTE*& p, DWORD len) {
+    if (!p) return;
+    SecureZeroMemory(p, len);
+    HeapFree(GetProcessHeap(), 0, p);
+    p = nullptr;
 }
 
 // =====================================================================================

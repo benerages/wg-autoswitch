@@ -1,7 +1,10 @@
 # Build, Test und Release fuer WG-AutoSwitch (Windows ARM64 + x64).
 #
 #  * Jeder Push / Pull Request: Unit-Tests, Build ARM64 + x64, ZIP- und MSI-Pakete als Workflow-Artefakt,
-#    Installationstest des x64-MSI auf dem Runner (Installieren, Dienst laeuft, Deinstallieren).
+#    Installationstests der MSI-Pakete (packaging/msi/Test-Msi.ps1) auf einem x64- und einem ARM64-Runner:
+#    Installieren, Reparieren, Deinstallieren, ZIP-Uebernahme, Upgrades und ein echtes "wgas update".
+#    Dafuer baut der Workflow zusaetzlich Testpakete (Artefakt "test-packages", nie im Release): Upgrade-
+#    Pakete mit Version+1 und Programme mit einem Wegwerf-Release-Schluessel samt damit signierten Pruefsummen.
 #  * Tag "v*" (z. B. v1.7.0): zusaetzlich Signatur von SHA256SUMS.txt (SHA256SUMS.txt.sig) und ein
 #    Release-ENTWURF mit ZIPs, MSIs, Pruefsummen und Signatur.
 #
@@ -84,7 +87,7 @@ jobs:
           $msiVersion = '${{ steps.version.outputs.version }}'
           $version = $msiVersion
           if ($env:GITHUB_REF_TYPE -ne 'tag') { $version = "$version-dev-$($env:GITHUB_SHA.Substring(0,7))" }
-          New-Item -ItemType Directory -Force dist, test-msi | Out-Null
+          New-Item -ItemType Directory -Force dist | Out-Null
           foreach ($arch in 'arm64', 'x64') {
             $bin = "build/$arch"
             $dir = "dist/wg-autoswitch-$version-$arch"
@@ -99,90 +102,91 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "wix build $arch fehlgeschlagen ($LASTEXITCODE)" }
           }
           Remove-Item dist/*.wixpdb -ErrorAction SilentlyContinue
-          # Nur fuer den Upgrade-Test: dasselbe x64-Paket mit hoeherer Versionsnummer (kein Release-Asset).
-          $v = [version]$msiVersion
-          wix build packaging/msi/WgAutoSwitch.wxs -arch x64 -d "Version=$($v.Major).$($v.Minor).$($v.Build + 1)" `
-            -d "BinDir=$((Resolve-Path build/x64).Path)" -d "RepoDir=$((Get-Location).Path)" `
-            -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext -o test-msi/upgrade-x64.msi
-          if ($LASTEXITCODE -ne 0) { throw "wix build upgrade fehlgeschlagen ($LASTEXITCODE)" }
           Get-FileHash dist/*.zip, dist/*.msi -Algorithm SHA256 |
             ForEach-Object { '{0}  {1}' -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } |
             Set-Content -Encoding ascii dist/SHA256SUMS.txt
           Get-Content dist/SHA256SUMS.txt
           Get-ChildItem dist | Format-Table Name, Length
 
-      # Ende-zu-Ende auf dem (x64-)Runner: Neuinstallation, Deinstallation, Uebernahme einer ZIP-Installation,
-      # Upgrade bei laufender Oberflaeche (von Hand und wie "wgas update" aus der Oberflaeche).
-      - name: Test MSI install (x64)
+      # Nur fuer die Tests, nie in dist/ bzw. im Artefakt "packages" (dist/ und SHA256SUMS.txt sind hier schon
+      # fertig, bevor es den Wegwerfschluessel gibt):
+      #  * test-msi/upgrade-<arch>.msi: die Release-Programme als Paket mit Version+1 (Upgrade-Tests);
+      #  * test-msi/inapp-<arch>/: Programme mit einem Wegwerf-Release-Schluessel (build.cmd mit
+      #    WGAS_TEST_KEY_DIR -> build/test-<arch>), base.msi in Version V und update/ mit dem Paket V+1,
+      #    SHA256SUMS.txt und der Signatur mit dem Wegwerfschluessel - fuer ein echtes "wgas update".
+      # Der private Wegwerfschluessel liegt nur in RUNNER_TEMP und wird am Ende geloescht.
+      - name: Build test packages
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $msi = (Get-ChildItem dist/*-windows-x64.msi).FullName
-          $prog = "$env:ProgramFiles\WgAutoSwitch"
-          $upd = (Resolve-Path test-msi/upgrade-x64.msi).Path
-          function Invoke-Msi([string] $op, [string] $log, [string] $pkg = $msi, [string] $props = '') {
-            $p = Start-Process msiexec.exe -ArgumentList "$op `"$pkg`" /qn /norestart $props /l*v `"$PWD\$log`"" -PassThru
-            $null = $p.Handle
-            if (-not $p.WaitForExit(300000)) {
-              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-              throw "msiexec $($op) haengt seit 5 Minuten (siehe $log)"
-            }
-            if ($p.ExitCode -ne 0) { throw "msiexec $($op) - Exitcode $($p.ExitCode) (siehe $log)" }
+          $msiVersion = '${{ steps.version.outputs.version }}'
+          $v = [version]$msiVersion
+          $next = "$($v.Major).$($v.Minor).$($v.Build + 1)"
+          $repo = (Get-Location).Path
+          $keyDir = Join-Path $env:RUNNER_TEMP 'wgas-testkey'
+          $key = Join-Path $keyDir 'key.pem'
+          $pub = Join-Path $keyDir 'pub.pem'
+          $hdr = Join-Path $keyDir 'release_key_test.h'
+          New-Item -ItemType Directory -Force $keyDir, test-msi | Out-Null
+          (Get-Command openssl).Source
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out $key
+          if ($LASTEXITCODE -ne 0) { throw "openssl genpkey fehlgeschlagen ($LASTEXITCODE)" }
+          openssl pkey -in $key -pubout -out $pub
+          if ($LASTEXITCODE -ne 0) { throw "openssl pkey fehlgeschlagen ($LASTEXITCODE)" }
+          python packaging/sign_sums.py --emit-header $key $hdr
+          if ($LASTEXITCODE -ne 0) { throw "Test-Header fehlgeschlagen ($LASTEXITCODE)" }
+          $env:WGAS_TEST_KEY_DIR = $keyDir
+          foreach ($arch in 'arm64', 'x64') {
+            cmd /d /c build.cmd $arch
+            if ($LASTEXITCODE -ne 0) { throw "Testbuild $arch fehlgeschlagen ($LASTEXITCODE)" }
           }
-          function Start-Gui {
-            $g = Start-Process "$prog\wgas-gui.exe" -ArgumentList '--tray' -PassThru
-            Start-Sleep -Seconds 3
-            if ($g.HasExited) { throw 'Oberflaeche nicht gestartet' }
-            return $g
+          Remove-Item Env:WGAS_TEST_KEY_DIR
+          function Build-Msi([string] $arch, [string] $ver, [string] $bin, [string] $out) {
+            wix build packaging/msi/WgAutoSwitch.wxs -arch $arch -d "Version=$ver" -d "BinDir=$((Resolve-Path $bin).Path)" `
+              -d "RepoDir=$repo" -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext -o $out
+            if ($LASTEXITCODE -ne 0) { throw "wix build $out fehlgeschlagen ($LASTEXITCODE)" }
           }
-          function Stop-Gui { Get-Process wgas-gui -ErrorAction SilentlyContinue | Stop-Process -Force }
-          function Assert-Installed {
-            $svc = Get-Service WgAutoSwitch
-            if ($svc.Status -ne 'Running') { throw "Dienst laeuft nicht: $($svc.Status)" }
-            foreach ($f in 'wgas.exe', 'wgas-gui.exe') { if (-not (Test-Path "$prog\$f")) { throw "$f fehlt" } }
-            $lnk = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\WG-AutoSwitch.lnk"
-            if (-not (Test-Path $lnk)) { throw 'Startmenue-Verknuepfung fehlt' }
-            & "$prog\wgas.exe" --silent version
-            if ($LASTEXITCODE -ne 0) { throw 'wgas version fehlgeschlagen' }
+          foreach ($arch in 'arm64', 'x64') {
+            Build-Msi $arch $next "build/$arch" "test-msi/upgrade-$arch.msi"
+            $dir = "test-msi/inapp-$arch"
+            New-Item -ItemType Directory -Force "$dir/update" | Out-Null
+            Build-Msi $arch $msiVersion "build/test-$arch" "$dir/base.msi"
+            $pkg = "wg-autoswitch-$next-windows-$arch.msi"
+            Build-Msi $arch $next "build/test-$arch" "$dir/update/$pkg"
+            $h = (Get-FileHash "$dir/update/$pkg" -Algorithm SHA256).Hash.ToLower()
+            "$h  $pkg" | Set-Content -Encoding ascii "$dir/update/SHA256SUMS.txt"
+            python packaging/sign_sums.py $key "$dir/update/SHA256SUMS.txt" --pub $pub --key-header $hdr
+            if ($LASTEXITCODE -ne 0) { throw "Signatur der Testpruefsummen $arch fehlgeschlagen ($LASTEXITCODE)" }
           }
-          function Assert-Removed {
-            if (Get-Service WgAutoSwitch -ErrorAction SilentlyContinue) { throw 'Dienst ist noch registriert' }
-            if (Test-Path "$prog\wgas.exe") { throw 'wgas.exe ist noch vorhanden' }
-            if (-not (Test-Path "$env:ProgramData\WgAutoSwitch\config.ini")) { throw 'config.ini wurde geloescht' }
-          }
-          'Neuinstallation'; Invoke-Msi '/i' 'msi-install.log'; Assert-Installed
-          'Reparatur';       Invoke-Msi '/fa' 'msi-repair.log'; Assert-Installed
-          'Deinstallation';  Invoke-Msi '/x' 'msi-uninstall.log'; Assert-Removed
-          'ZIP-Installation uebernehmen'
-          & build/x64/wgas.exe --silent install
-          if ($LASTEXITCODE -ne 0) { throw "wgas install: Exitcode $LASTEXITCODE" }
-          Invoke-Msi '/i' 'msi-takeover.log'; Assert-Installed
-          Invoke-Msi '/x' 'msi-uninstall2.log'; Assert-Removed
-          'Upgrade von Hand bei laufender Oberflaeche'
-          Invoke-Msi '/i' 'msi-install3.log'; Assert-Installed
-          $null = Start-Gui
-          Invoke-Msi '/i' 'msi-upgrade.log' $upd; Assert-Installed
-          Stop-Gui
-          Invoke-Msi '/x' 'msi-uninstall3.log' $upd; Assert-Removed
-          'Update aus der Oberflaeche (wie wgas update: Dienst aus, Programme in *.old umbenannt)'
-          Invoke-Msi '/i' 'msi-install4.log'; Assert-Installed
-          $gui = Start-Gui
-          Stop-Service WgAutoSwitch
-          Rename-Item "$prog\wgas.exe" 'wgas.exe.old'
-          Rename-Item "$prog\wgas-gui.exe" 'wgas-gui.exe.old'
-          Invoke-Msi '/i' 'msi-inapp.log' $upd 'MSIRESTARTMANAGERCONTROL=Disable WGAS_INAPP_UPDATE=1'
-          Assert-Installed
-          if ($gui.HasExited) { throw 'Das Update hat die laufende Oberflaeche beendet' }
-          Stop-Gui
-          Invoke-Msi '/x' 'msi-uninstall4.log' $upd; Assert-Removed
-          'OK'
+          Remove-Item -Force $key
+          Get-ChildItem test-msi -Recurse -Filter *.wixpdb | Remove-Item
+          Get-ChildItem test-msi -Recurse -File | Format-Table FullName, Length
+          # dist/ darf nur die Release-Dateien enthalten (keine Testpakete).
+          $extra = @(Get-ChildItem dist -Recurse | Where-Object {
+            $_.Name -notmatch '^(wg-autoswitch-.+-windows-(arm64|x64)\.(zip|msi)|SHA256SUMS\.txt)$' })
+          if ($extra.Count) { throw "Unerwartete Dateien in dist/: $($extra.Name -join ', ')" }
+
+      - name: Upload test packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: test-packages
+          path: test-msi/
+          if-no-files-found: error
+          retention-days: 7
+
+      # Ende-zu-Ende auf dem (x64-)Runner: Neuinstallation, Deinstallation, Uebernahme einer ZIP-Installation,
+      # Upgrade bei laufender Oberflaeche (von Hand und wie "wgas update" aus der Oberflaeche) und ein echtes
+      # "wgas update" mit dem signierten Testpaket. ARM64: Job test-arm64.
+      - name: Test MSI install (x64)
+        shell: pwsh
+        run: ./packaging/msi/Test-Msi.ps1 -Arch x64 -DistDir dist -UpgradeMsi test-msi/upgrade-x64.msi -TestPkgDir test-msi/inapp-x64 -LogDir msi-logs
 
       - name: Upload MSI logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: msi-logs
-          path: '*.log'
+          path: msi-logs/
           if-no-files-found: ignore
 
       # Nur Hilfsdateien fuer die winget-Einreichung: ein Fehler hier haelt das Release nicht auf.
@@ -208,9 +212,38 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # Dieselben Installationstests mit den ARM64-Paketen auf einem ARM64-Runner (Pakete aus dem Job build).
+  test-arm64:
+    needs: build
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: packages
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: test-packages
+          path: test-msi
+
+      - name: Test MSI install (ARM64)
+        shell: pwsh
+        run: ./packaging/msi/Test-Msi.ps1 -Arch arm64 -DistDir dist -UpgradeMsi test-msi/upgrade-arm64.msi -TestPkgDir test-msi/inapp-arm64 -LogDir msi-logs
+
+      - name: Upload MSI logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: msi-logs-arm64
+          path: msi-logs/
+          if-no-files-found: ignore
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, test-arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: write

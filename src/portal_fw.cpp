@@ -1,5 +1,6 @@
-// portal_fw.cpp - Portal-Anmeldemodus (nur wgas.exe): WFP-Filter, Browser-Pfad, Internet-Probe.
-// Filterregeln nach dem Vorbild von wireguard-windows (tunnel/firewall/rules.go, blocker.go).
+// portal_fw.cpp - Portal-Anmeldemodus und Schutz vor Datenlecks (nur wgas.exe): WFP-Filter,
+// Browser-Pfad, Internet-Probe. Filterregeln nach dem Vorbild von wireguard-windows
+// (tunnel/firewall/rules.go, blocker.go).
 #include "portal_fw.h"
 #include <fwpmu.h>
 #include <winhttp.h>
@@ -23,11 +24,18 @@ constexpr GUID kCondLocalPort  = { 0x0c1ba1af, 0x5765, 0x453f, { 0xaf, 0x22, 0xa
 constexpr GUID kCondRemotePort = { 0xc35a604d, 0xd22b, 0x4e1a, { 0x91, 0xb4, 0x68, 0xf6, 0x74, 0xee, 0x67, 0x4b } };
 constexpr GUID kCondAppId      = { 0xd78e1e87, 0x8644, 0x4ea5, { 0x94, 0x37, 0xd8, 0x09, 0xec, 0xef, 0xc9, 0x71 } };
 constexpr GUID kCondFlags      = { 0x632ce23b, 0x5167, 0x435c, { 0x86, 0xd7, 0xe9, 0x03, 0x68, 0x4a, 0xa8, 0x0c } };
+constexpr GUID kCondLocalIf    = { 0x4cd62a49, 0x59c3, 0x4969, { 0xb7, 0xf3, 0xbd, 0xa5, 0xd3, 0x28, 0x90, 0xa4 } };   // IP_LOCAL_INTERFACE
 // An den ALE-Schichten stehen ICMP-Typ/-Code in den Port-Feldern (FWPM_CONDITION_ICMP_TYPE/_CODE sind dieselben GUIDs).
 constexpr GUID kCondIcmpType   = kCondLocalPort;
 constexpr GUID kCondIcmpCode   = kCondRemotePort;
 // Eigene Unterschicht (ohne Provider); lebt nur so lange wie die dynamische Sitzung.
 constexpr GUID kSubLayer = { 0x6f1c2b7e, 0x3d4a, 0x4b8e, { 0x9a, 0x51, 0x2c, 0x77, 0xe0, 0x13, 0x5d, 0xa4 } };
+// Schutz vor Datenlecks: zwei Unterschichten im Wechsel. Ein Neuaufbau legt zuerst den neuen Satz in einer
+// neuen dynamischen Sitzung an und schliesst erst dann die alte - ohne Luecke und ohne Loeschrechte.
+constexpr GUID kGuardSubLayer[2] = {
+    { 0x2b7d4e91, 0x8c3f, 0x4a62, { 0xb1, 0x5e, 0x7d, 0x90, 0x34, 0xc8, 0xa2, 0x01 } },
+    { 0x2b7d4e91, 0x8c3f, 0x4a62, { 0xb1, 0x5e, 0x7d, 0x90, 0x34, 0xc8, 0xa2, 0x02 } },
+};
 
 constexpr UINT32 kSessionDynamic = 0x00000001;   // FWPM_SESSION_FLAG_DYNAMIC
 constexpr UINT32 kAuthnWinNt     = 10;           // RPC_C_AUTHN_WINNT
@@ -40,7 +48,9 @@ constexpr DWORD kLayerRights      = 0x00000002 | 0x00000040;   // ADD_LINK | OPE
 constexpr UINT8 kWeightLoopback = 15, kWeightApp = 14, kWeightProbe = 13, kWeightInfra = 12, kWeightBlock = 0;
 constexpr int   kMaxDns = 8;
 
-HANDLE g_engine;   // != nullptr: Filter aktiv
+HANDLE g_engine;        // != nullptr: Filter der Portal-Anmeldung aktiv
+HANDLE g_guardEngine;   // != nullptr: Schutz vor Datenlecks aktiv (eigene dynamische Sitzung)
+int    g_guardSlot;     // Unterschicht des aktiven Schutz-Satzes (kGuardSubLayer[0/1])
 
 FWPM_FILTER_CONDITION0 Cond(const GUID& key) {
     FWPM_FILTER_CONDITION0 c;
@@ -67,6 +77,12 @@ FWPM_FILTER_CONDITION0 CondU32(const GUID& key, UINT32 v) {
     c.conditionValue.uint32 = v;
     return c;
 }
+FWPM_FILTER_CONDITION0 CondU64(const GUID& key, UINT64* v) {
+    FWPM_FILTER_CONDITION0 c = Cond(key);
+    c.conditionValue.type = FWP_UINT64;
+    c.conditionValue.uint64 = v;
+    return c;
+}
 FWPM_FILTER_CONDITION0 CondBlob(const GUID& key, FWP_BYTE_BLOB* v) {
     FWPM_FILTER_CONDITION0 c = Cond(key);
     c.conditionValue.type = FWP_BYTE_BLOB_TYPE;
@@ -88,15 +104,17 @@ FWPM_FILTER_CONDITION0 CondV6Mask(const GUID& key, FWP_V6_ADDR_AND_MASK* v) {
 
 // Fuegt Filter hinzu, bis der erste Fehler auftritt (dann bricht die Transaktion ab).
 struct FilterAdder {
-    HANDLE engine;
-    DWORD  err;
+    HANDLE         engine;
+    DWORD          err;
+    const GUID*    subLayer;
+    const wchar_t* name;
     void Add(const GUID& layer, FWPM_FILTER_CONDITION0* conds, UINT32 n, UINT8 weight, FWP_ACTION_TYPE action) {
         if (err != NO_ERROR) return;
         FWPM_FILTER0 f;
         ZeroMemory(&f, sizeof f);
-        f.displayData.name = const_cast<wchar_t*>(L"WG-AutoSwitch portal sign-in");
+        f.displayData.name = const_cast<wchar_t*>(name);
         f.layerKey = layer;
-        f.subLayerKey = kSubLayer;
+        f.subLayerKey = *subLayer;
         f.weight.type = FWP_UINT8;
         f.weight.uint8 = weight;
         f.numFilterConditions = n;
@@ -159,13 +177,17 @@ void CollectDnsServers(DnsServers& d) {
     HeapFree(heap, 0, buf);
 }
 
+void AddLoopback(FilterAdder& fa) {
+    FWPM_FILTER_CONDITION0 c = CondU32(kCondFlags, FWP_CONDITION_FLAG_IS_LOOPBACK);
+    c.matchType = FWP_MATCH_FLAGS_ALL_SET;
+    fa.AddAll4(&c, 1, kWeightLoopback, FWP_ACTION_PERMIT);
+}
+
+void AddInfra(FilterAdder& fa, DnsServers& dns);
+
 void AddRules(FilterAdder& fa, FWP_BYTE_BLOB* edgeId, FWP_BYTE_BLOB* wgId, FWP_BYTE_BLOB* selfId, DnsServers& dns) {
     // 1. Loopback
-    {
-        FWPM_FILTER_CONDITION0 c = CondU32(kCondFlags, FWP_CONDITION_FLAG_IS_LOOPBACK);
-        c.matchType = FWP_MATCH_FLAGS_ALL_SET;
-        fa.AddAll4(&c, 1, kWeightLoopback, FWP_ACTION_PERMIT);
-    }
+    AddLoopback(fa);
     // 2./3. Browser der Portal-Anmeldung und wireguard.exe: alle Protokolle und Ports
     {
         FWPM_FILTER_CONDITION0 c = CondBlob(kCondAppId, edgeId);
@@ -182,6 +204,14 @@ void AddRules(FilterAdder& fa, FWP_BYTE_BLOB* edgeId, FWP_BYTE_BLOB* wgId, FWP_B
         fa.Add(kLayerConnectV4, c, 3, kWeightProbe, FWP_ACTION_PERMIT);
         fa.Add(kLayerConnectV6, c, 3, kWeightProbe, FWP_ACTION_PERMIT);
     }
+    // 5.-7. DHCP, DNS, IPv6-Nachbarerkennung
+    AddInfra(fa, dns);
+    // 8. Alles andere sperren
+    fa.AddAll4(nullptr, 0, kWeightBlock, FWP_ACTION_BLOCK);
+}
+
+// Infrastruktur fuer Portal und Schutz vor Datenlecks: DHCP, DNS zu den DNS-Servern des Netzes, IPv6-ND.
+void AddInfra(FilterAdder& fa, DnsServers& dns) {
     // 5. DHCP: v4 UDP 68 -> 67, v6 UDP 546 -> 547 (Anfrage ausgehend, Antwort eingehend)
     {
         FWPM_FILTER_CONDITION0 c4[3] = { CondU8(kCondProtocol, kProtoUdp), CondU16(kCondLocalPort, 68),
@@ -233,8 +263,6 @@ void AddRules(FilterAdder& fa, FWP_BYTE_BLOB* edgeId, FWP_BYTE_BLOB* wgId, FWP_B
             fa.Add(kLayerAcceptV6, c, 3, kWeightInfra, FWP_ACTION_PERMIT);
         }
     }
-    // 8. Alles andere sperren
-    fa.AddAll4(nullptr, 0, kWeightBlock, FWP_ACTION_BLOCK);
 }
 
 // Fuegt dem DACL einen Eintrag fuer sid hinzu (grant) oder entfernt alle Eintraege fuer sid.
@@ -312,6 +340,12 @@ bool ResolvePortalBrowser(const wchar_t* requested, wchar_t* out, size_t cap) {
 
 DWORD PortalFwStart(const wchar_t* browserPath, const wchar_t* wgExe) {
     if (g_engine) return NO_ERROR;
+    // Nie beide Filtersaetze zugleich (die Sperre wuerde den Browser blockieren). Der Dienst hebt den Schutz
+    // vorher selbst auf; dies ist nur die letzte Sicherung.
+    if (g_guardEngine) {
+        FwpmEngineClose0(g_guardEngine);
+        g_guardEngine = nullptr;
+    }
     wchar_t self[MAX_PATH];
     const DWORD sn = GetModuleFileNameW(nullptr, self, MAX_PATH);
     if (sn == 0 || sn >= MAX_PATH) return ERROR_FILENAME_EXCED_RANGE;
@@ -344,7 +378,7 @@ DWORD PortalFwStart(const wchar_t* browserPath, const wchar_t* wgExe) {
         sl.displayData.name = const_cast<wchar_t*>(L"WG-AutoSwitch portal sign-in");
         sl.weight = 0xFFFF;
         e = FwpmSubLayerAdd0(engine, &sl, nullptr);
-        FilterAdder fa = { engine, e };
+        FilterAdder fa = { engine, e, &kSubLayer, L"WG-AutoSwitch portal sign-in" };
         if (e == NO_ERROR) AddRules(fa, edgeId, wgId, selfId, dns);
         e = fa.err;
         if (e == NO_ERROR) e = FwpmTransactionCommit0(engine);
@@ -369,6 +403,124 @@ void PortalFwStop() {
 }
 
 bool PortalFwActive() { return g_engine != nullptr; }
+
+// ------------------------------------------------------------ Schutz vor Datenlecks (B2)
+namespace {
+
+// Eingaben des aktiven Satzes: gleiche Eingaben -> kein Neuaufbau.
+struct GuardSig {
+    DnsServers dns;
+    UINT64     luid;   // 0 = kein Tunnel-Adapter freigegeben
+};
+GuardSig g_guardSig;
+
+void AddGuardRules(FilterAdder& fa, FWP_BYTE_BLOB* wgId, FWP_BYTE_BLOB* selfId, UINT64* luid, DnsServers& dns) {
+    // 1. Loopback (15)
+    AddLoopback(fa);
+    // 2. wireguard.exe, alle Protokolle und Richtungen (14): Handshake und Daten zum Endpunkt
+    {
+        FWPM_FILTER_CONDITION0 c = CondBlob(kCondAppId, wgId);
+        fa.AddAll4(&c, 1, kWeightApp, FWP_ACTION_PERMIT);
+    }
+    // 3. Alles ueber den laufenden Tunnel-Adapter (14)
+    if (luid) {
+        FWPM_FILTER_CONDITION0 c = CondU64(kCondLocalIf, luid);
+        fa.AddAll4(&c, 1, kWeightApp, FWP_ACTION_PERMIT);
+    }
+    // 4. wgas.exe selbst, nur ausgehend (13)
+    {
+        FWPM_FILTER_CONDITION0 c = CondBlob(kCondAppId, selfId);
+        fa.Add(kLayerConnectV4, &c, 1, kWeightProbe, FWP_ACTION_PERMIT);
+        fa.Add(kLayerConnectV6, &c, 1, kWeightProbe, FWP_ACTION_PERMIT);
+    }
+    // 5.-7. DHCP, DNS zu den DNS-Servern des Netzes, IPv6-Nachbarerkennung (12)
+    AddInfra(fa, dns);
+    // 8. Alles andere sperren (0)
+    fa.AddAll4(nullptr, 0, kWeightBlock, FWP_ACTION_BLOCK);
+}
+
+void GuardClose(HANDLE& engine) {
+    if (engine) {
+        FwpmEngineClose0(engine);   // dynamische Sitzung: alle ihre Filter sind weg
+        engine = nullptr;
+    }
+}
+
+} // namespace
+
+DWORD GuardFwApply(const wchar_t* wgExe, UINT64 tunnelLuid) {
+    if (g_engine) {   // Portal-Anmeldung hat Vorrang: nie beide Filtersaetze zugleich
+        GuardClose(g_guardEngine);
+        return ERROR_BUSY;
+    }
+    GuardSig sig;
+    ZeroMemory(&sig, sizeof sig);
+    CollectDnsServers(sig.dns);
+    sig.luid = tunnelLuid;
+    if (g_guardEngine && memcmp(&sig, &g_guardSig, sizeof sig) == 0) return NO_ERROR;   // unveraendert
+
+    // Ohne Freigabe fuer wireguard.exe kaeme kein Tunnel zustande: dann lieber keine Sperre.
+    if (!wgExe || !wgExe[0] || !FileExists(wgExe)) {
+        GuardClose(g_guardEngine);
+        return ERROR_FILE_NOT_FOUND;
+    }
+    wchar_t self[MAX_PATH];
+    const DWORD sn = GetModuleFileNameW(nullptr, self, MAX_PATH);
+    if (sn == 0 || sn >= MAX_PATH) {
+        GuardClose(g_guardEngine);
+        return ERROR_FILENAME_EXCED_RANGE;
+    }
+    FWP_BYTE_BLOB* wgId = nullptr;
+    FWP_BYTE_BLOB* selfId = nullptr;
+    DWORD e = FwpmGetAppIdFromFileName0(wgExe, &wgId);
+    if (e == NO_ERROR) e = FwpmGetAppIdFromFileName0(self, &selfId);
+
+    const int slot = g_guardEngine ? 1 - g_guardSlot : 0;
+    HANDLE engine = nullptr;
+    if (e == NO_ERROR) {
+        FWPM_SESSION0 session;
+        ZeroMemory(&session, sizeof session);
+        session.displayData.name = const_cast<wchar_t*>(L"WG-AutoSwitch leak protection");
+        session.flags = kSessionDynamic;          // Prozessende/Handle zu -> alle Objekte weg
+        session.txnWaitTimeoutInMSec = 10000;
+        e = FwpmEngineOpen0(nullptr, kAuthnWinNt, nullptr, &session, &engine);
+        if (e != NO_ERROR) engine = nullptr;
+    }
+    if (e == NO_ERROR) e = FwpmTransactionBegin0(engine, 0);
+    if (e == NO_ERROR) {
+        FWPM_SUBLAYER0 sl;
+        ZeroMemory(&sl, sizeof sl);
+        sl.subLayerKey = kGuardSubLayer[slot];
+        sl.displayData.name = const_cast<wchar_t*>(L"WG-AutoSwitch leak protection");
+        sl.weight = 0xFFFF;
+        e = FwpmSubLayerAdd0(engine, &sl, nullptr);
+        FilterAdder fa = { engine, e, &kGuardSubLayer[slot], L"WG-AutoSwitch leak protection" };
+        UINT64 luid = tunnelLuid;
+        if (e == NO_ERROR) AddGuardRules(fa, wgId, selfId, luid ? &luid : nullptr, sig.dns);
+        e = fa.err;
+        if (e == NO_ERROR) e = FwpmTransactionCommit0(engine);
+        if (e != NO_ERROR) FwpmTransactionAbort0(engine);
+    }
+    if (wgId) FwpmFreeMemory0(reinterpret_cast<void**>(&wgId));
+    if (selfId) FwpmFreeMemory0(reinterpret_cast<void**>(&selfId));
+    if (e != NO_ERROR) {
+        // Fehler: kein Satz bleibt aktiv, auch der alte nicht (er passt nicht mehr zum Zustand und koennte
+        // den Tunnel selbst sperren). Der Aufrufer protokolliert und schaltet ohne Schutz weiter.
+        GuardClose(engine);
+        GuardClose(g_guardEngine);
+        return e;
+    }
+    // Erst der neue Satz, dann den alten schliessen: keine Luecke.
+    GuardClose(g_guardEngine);
+    g_guardEngine = engine;
+    g_guardSlot = slot;
+    g_guardSig = sig;
+    return NO_ERROR;
+}
+
+void GuardFwStop() { GuardClose(g_guardEngine); }
+
+bool GuardFwActive() { return g_guardEngine != nullptr; }
 
 bool PortalProbeInternet() {
     HINTERNET s = WinHttpOpen(L"WG-AutoSwitch", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
