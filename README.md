@@ -1,6 +1,23 @@
-# WG-AutoSwitch
+<h1 align="center">WG-AutoSwitch</h1>
 
-[![Downloads](https://img.shields.io/github/downloads/benerages/wg-autoswitch/total?label=downloads)](https://github.com/benerages/wg-autoswitch/releases) [![Latest release](https://img.shields.io/github/v/release/benerages/wg-autoswitch?label=release)](https://github.com/benerages/wg-autoswitch/releases/latest)
+<p align="center">
+  <strong>Automatic WireGuard tunnel switching for Windows 11.</strong><br />
+  Tunnel off in trusted networks, on everywhere else, with no clicks.
+</p>
+
+<p align="center">
+  <a href="https://github.com/benerages/wg-autoswitch/releases/latest">
+    <img src="https://img.shields.io/github/v/release/benerages/wg-autoswitch?style=for-the-badge&label=Download&labelColor=221f1d&color=4a90d9" alt="Download the latest release" />
+  </a>
+  <a href="https://github.com/benerages/wg-autoswitch/releases">
+    <img src="https://img.shields.io/github/downloads/benerages/wg-autoswitch/total?style=for-the-badge&label=Downloads&labelColor=221f1d&color=5ec8a4&logo=github&logoColor=ffffff" alt="Total downloads" />
+  </a>
+  <a href="https://buymeacoffee.com/benerages">
+    <img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdc00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=141212" alt="Buy Me a Coffee" />
+  </a>
+</p>
+
+---
 
 A small native companion for **WireGuard for Windows** that turns your tunnel on and off automatically depending on the network you are connected to. Built for Windows 11 on ARM64 (Snapdragon, Surface), and runs just as well on x64. Inspired by [WG Tunnel](https://github.com/wgtunnel/desktop).
 
