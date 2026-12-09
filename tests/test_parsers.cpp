@@ -133,6 +133,67 @@ static void TestConfigCaptiveDefault() {
     CHECK(!LoadIniText(L"captive-bad", L"[general]\r\ndefault_tunnel = wg-home\r\ncaptive_portal = sometimes\r\n", c));
 }
 
+// B1: health_check (Voreinstellung on) und fallback_tunnel (optional, gueltiger Tunnelname).
+static void TestConfigHealth() {
+    Config c;
+    CHECK(LoadIniText(L"health-none", L"[general]\r\ndefault_tunnel = wg-home\r\n", c));
+    CHECK(c.healthCheck == true);
+    CHECK(c.fallbackTunnel == kNoTunnel);
+    CHECK(c.tunnelCount == 1);
+
+    CHECK(LoadIniText(L"health-off", L"[general]\r\ndefault_tunnel = wg-home\r\nhealth_check = off\r\n", c));
+    CHECK(c.healthCheck == false);
+    CHECK(LoadIniText(L"health-on", L"[general]\r\ndefault_tunnel = wg-home\r\nhealth_check = ON\r\n", c));
+    CHECK(c.healthCheck == true);
+    CHECK(!LoadIniText(L"health-bad", L"[general]\r\ndefault_tunnel = wg-home\r\nhealth_check = yes\r\n", c));
+    CHECK(!LoadIniText(L"health-empty", L"[general]\r\ndefault_tunnel = wg-home\r\nhealth_check =\r\n", c));
+    CHECK(!LoadIniText(L"health-dup", L"[general]\r\ndefault_tunnel = wg-home\r\nhealth_check = on\r\nhealth_check = off\r\n", c));
+
+    CHECK(LoadIniText(L"fb-ok", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = wg-backup\r\n", c));
+    CHECK(c.fallbackTunnel >= 0 && c.fallbackTunnel < c.tunnelCount && StrEq(c.tunnels[c.fallbackTunnel], L"wg-backup"));
+    CHECK(c.fallbackTunnel != c.defaultTunnel);
+    // gleich dem Standardtunnel: erlaubt (wirkt nur, wenn ein anderer Tunnel ausfaellt)
+    CHECK(LoadIniText(L"fb-def", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = WG-HOME\r\n", c));
+    CHECK(c.fallbackTunnel == c.defaultTunnel && c.tunnelCount == 1);
+    // derselbe Tunnel wie in einer Regel: ein Eintrag in der Tunnelliste
+    CHECK(LoadIniText(L"fb-rule",
+                      L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = wg-office\r\n\r\n"
+                      L"[network.office]\r\ndns_suffix = corp.example\r\ntunnel = wg-office\r\n", c));
+    CHECK(c.tunnelCount == 2 && c.rules[0].tunnel == c.fallbackTunnel);
+    CHECK(LoadIniText(L"fb-none", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = none\r\n", c));
+    CHECK(c.fallbackTunnel == kNoTunnel && c.tunnelCount == 1);
+    CHECK(LoadIniText(L"fb-empty", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel =\r\n", c));
+    CHECK(c.fallbackTunnel == kNoTunnel);
+    // ungueltige Namen
+    CHECK(!LoadIniText(L"fb-bad", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = wg home!\r\n", c));
+    CHECK(!LoadIniText(L"fb-dos", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = CON\r\n", c));
+    CHECK(!LoadIniText(L"fb-dot", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = wg.\r\n", c));
+    CHECK(!LoadIniText(L"fb-long", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = abcdefghijklmnopqrstuvwxyz0123456\r\n", c));
+    CHECK(!LoadIniText(L"fb-dup", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback_tunnel = a\r\nfallback_tunnel = b\r\n", c));
+    // unbekannte Schluessel bleiben abgelehnt
+    CHECK(!LoadIniText(L"fb-unknown", L"[general]\r\ndefault_tunnel = wg-home\r\nfallback = wg-backup\r\n", c));
+
+    // Rundweg ueber WriteConfigText; Voreinstellungen werden nicht geschrieben
+    Config w;
+    ResetConfig(w);
+    w.defaultTunnel = AddTunnel(w, L"wg-home");
+    wchar_t text[4096];
+    CHECK(WriteConfigText(w, text, _countof(text)));
+    CHECK(!ContainsI(text, L"health_check") && !ContainsI(text, L"fallback_tunnel"));
+    w.healthCheck = false;
+    w.fallbackTunnel = AddTunnel(w, L"wg-backup");
+    CHECK(WriteConfigText(w, text, _countof(text)));
+    wchar_t path[MAX_PATH], err[256];
+    MakeTempIni(path, _countof(path), L"health-rt");
+    CHECK(WriteUtf16File(path, text, false));
+    CHECK(LoadConfig(path, c, err, _countof(err)));
+    DeleteFileW(path);
+    CHECK(c.healthCheck == false);
+    CHECK(c.fallbackTunnel >= 0 && StrEq(c.tunnels[c.fallbackTunnel], L"wg-backup"));
+    w.fallbackTunnel = 7;   // ungueltiger Index
+    CHECK(!WriteConfigText(w, text, _countof(text)));
+}
+
 static void TestParseStatus() {
     wchar_t buf[2048];
     StrCopy(buf, _countof(buf),
@@ -200,6 +261,41 @@ static void TestParseStatusCaptiveTags() {
     CHECK(!m.captiveExpired);
     CHECK(!m.captive);
     CHECK(m.snapOk);
+}
+
+// B1: OPT2 <health> <ersatztunnel> und HEALTH <seq> <ereignis> <tunnel>.
+static void TestParseStatusHealth() {
+    wchar_t buf[512];
+    StatusModel m;
+    ZeroBytes(&m, sizeof m);
+
+    // Aelterer Dienst ohne die Zeilen: Voreinstellungen, kein Ereignis
+    StrCopy(buf, _countof(buf), L"V\t2\nOPT\t2500\t0\t0\twg-home\n");
+    ParseStatus(buf, m);
+    CHECK(m.cfg.healthCheck && m.cfg.fallbackTunnel == kNoTunnel);
+    CHECK(m.healthSeq == 0 && m.healthEvent == 0 && m.healthTunnel[0] == 0);
+
+    StrCopy(buf, _countof(buf), L"V\t2\nOPT\t2500\t0\t0\twg-home\nOPT2\t0\twg-backup\nHEALTH\t3\t2\twg-backup\n");
+    ParseStatus(buf, m);
+    CHECK(!m.cfg.healthCheck);
+    CHECK(m.cfg.fallbackTunnel >= 0 && StrEq(m.cfg.tunnels[m.cfg.fallbackTunnel], L"wg-backup"));
+    CHECK(m.cfg.defaultTunnel >= 0 && StrEq(m.cfg.tunnels[m.cfg.defaultTunnel], L"wg-home"));
+    CHECK(m.healthSeq == 3 && m.healthEvent == 2 && StrEq(m.healthTunnel, L"wg-backup"));
+
+    // Ohne Ersatztunnel (leeres Feld); wiederverwendetes Modell wird zurueckgesetzt
+    StrCopy(buf, _countof(buf), L"V\t2\nOPT2\t1\t\nHEALTH\t0\t0\t\n");
+    ParseStatus(buf, m);
+    CHECK(m.cfg.healthCheck && m.cfg.fallbackTunnel == kNoTunnel);
+    CHECK(m.healthSeq == 0 && m.healthEvent == 0 && m.healthTunnel[0] == 0);
+    CHECK(!m.fallbackActive && m.fallbackFrom[0] == 0);
+    StrCopy(buf, _countof(buf), L"V\t2\nHEALTH\t9\t4\twg-home\nFALLBACK\t1\twg-home\n");
+    ParseStatus(buf, m);
+    CHECK(m.healthSeq == 9 && m.healthEvent == 4 && StrEq(m.healthTunnel, L"wg-home"));
+    CHECK(m.fallbackActive && StrEq(m.fallbackFrom, L"wg-home"));
+    StrCopy(buf, _countof(buf), L"V\t2\nCONN\t4\n");
+    ParseStatus(buf, m);
+    CHECK(m.healthSeq == 0 && m.healthEvent == 0 && m.healthTunnel[0] == 0);
+    CHECK(!m.fallbackActive && m.fallbackFrom[0] == 0);
 }
 
 // Portal-Anmeldemodus: PLOGIN <Restsekunden> und PLEND <seq> <grund>.
@@ -613,9 +709,11 @@ int main() {
     TestConfigRoundTrip();
     TestConfigErrors();
     TestConfigCaptiveDefault();
+    TestConfigHealth();
     TestParseStatus();
     TestParseStatusCaptiveTags();
     TestParseStatusPortalLogin();
+    TestParseStatusHealth();
     TestReleaseJsonValid();
     TestReleaseJsonForeignZipSameArch();
     TestReleaseJsonOnlyForeign();

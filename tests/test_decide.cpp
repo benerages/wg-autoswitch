@@ -307,6 +307,119 @@ int main() {
         CHECK(!ParseVersion(L"", a));
     }
 
+    // Toter Tunnel (B1): Voreinstellungen
+    {
+        Config c;
+        ResetConfig(c);
+        CHECK(c.healthCheck);
+        CHECK(c.fallbackTunnel == kNoTunnel);
+    }
+
+    // Toter Tunnel: ruhender Tunnel (tx unveraendert) ist nie tot, auch nach langer Zeit
+    {
+        TunnelHealth h;
+        HealthReset(h, 1000);
+        CHECK(HealthUpdate(h, 1000, 0, 0) == HealthVerdict::Wait);   // Basismessung
+        bool dead = false;
+        for (unsigned long long t = 11000; t <= 3600000; t += 10000)
+            if (HealthUpdate(h, t, 5000, 7000 + (t > 500000 ? 100 : 0)) == HealthVerdict::Dead) dead = true;
+        CHECK(!dead);   // tx waechst insgesamt nur um 100 Byte (< 512)
+    }
+
+    // Toter Tunnel: nur tx waechst -> tot nach >= 30 s ohne rx (nicht vorher)
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        CHECK(HealthUpdate(h, 0, 100, 100) == HealthVerdict::Wait);
+        CHECK(HealthUpdate(h, 10000, 100, 400) == HealthVerdict::Wait);    // Anlaufzeit (15 s)
+        CHECK(HealthUpdate(h, 20000, 100, 800) == HealthVerdict::Quiet);   // erst 20 s ohne rx
+        CHECK(HealthUpdate(h, 29999, 100, 900) == HealthVerdict::Quiet);   // knapp unter 30 s
+        CHECK(HealthUpdate(h, 30000, 100, 1000) == HealthVerdict::Dead);
+    }
+
+    // Toter Tunnel: Schwelle 512 Byte tx seit der letzten rx-Zunahme
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 1000);
+        for (unsigned long long t = 10000; t <= 30000; t += 10000) HealthUpdate(h, t, 0, 1200);
+        CHECK(HealthUpdate(h, 40000, 0, 1511) == HealthVerdict::Quiet);   // 511 Byte
+        CHECK(HealthUpdate(h, 50000, 0, 1512) == HealthVerdict::Dead);    // 512 Byte
+    }
+
+    // Toter Tunnel: Anlaufzeit 15 s - vorher nie tot, auch wenn alles andere passt
+    {
+        TunnelHealth h;
+        HealthReset(h, 100000);
+        HealthUpdate(h, 100000, 0, 0);
+        h.rxSinceMs = 60000;   // kuenstlich alte rx-Zeit: nur die Anlaufzeit darf schuetzen
+        CHECK(HealthUpdate(h, 114999, 0, 100000) == HealthVerdict::Wait);
+        CHECK(HealthUpdate(h, 115000, 0, 100100) == HealthVerdict::Dead);
+    }
+
+    // Toter Tunnel: rx kommt wieder -> lebendig, Zeitfenster beginnt neu
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 0);
+        CHECK(HealthUpdate(h, 20000, 0, 600) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 30000, 50, 700) == HealthVerdict::Alive);
+        CHECK(HealthUpdate(h, 40000, 50, 2000) == HealthVerdict::Quiet);   // erst 10 s seit rx
+        CHECK(HealthUpdate(h, 59999, 50, 3000) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 60000, 50, 3000) == HealthVerdict::Dead);   // 30 s seit rx, 2300 Byte tx
+        // Lebenszeichen auch in der Anlaufzeit (Antwort gleich nach dem Neustart)
+        HealthReset(h, 100000);
+        HealthUpdate(h, 100000, 0, 0);
+        CHECK(HealthUpdate(h, 105000, 10, 10) == HealthVerdict::Alive);
+    }
+
+    // Toter Tunnel: Zaehler kleiner (Adapter neu angelegt) -> neue Basis statt falscher Differenz
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 900000, 900000);
+        CHECK(HealthUpdate(h, 20000, 900000, 901000) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 30000, 0, 200) == HealthVerdict::Wait);     // Reset erkannt
+        CHECK(HealthUpdate(h, 50000, 0, 1000) == HealthVerdict::Quiet);   // 20 s seit neuer Basis
+        CHECK(HealthUpdate(h, 60000, 0, 1000) == HealthVerdict::Dead);    // 30 s, 800 Byte
+        // nur tx zurueckgesetzt, rx nicht: ebenfalls neue Basis
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 10, 5000);
+        CHECK(HealthUpdate(h, 40000, 10, 100) == HealthVerdict::Wait);
+    }
+
+    // Toter Tunnel: Messluecke (Standby) -> neue Basis und neue Anlaufzeit
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 100, 100);
+        CHECK(HealthUpdate(h, 20000, 100, 300) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 3620000, 100, 5000) == HealthVerdict::Wait);   // 1 h spaeter: Luecke
+        CHECK(HealthUpdate(h, 3630000, 100, 6000) == HealthVerdict::Wait);   // Anlaufzeit neu
+        CHECK(HealthUpdate(h, 3640000, 100, 7000) == HealthVerdict::Quiet);  // 20 s seit neuer Basis
+        CHECK(HealthUpdate(h, 3650000, 100, 8000) == HealthVerdict::Dead);   // 30 s, 3000 Byte
+        // normale Taktabweichung (Toleranz, verzoegerter Takt) ist keine Luecke
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 0);
+        CHECK(HealthUpdate(h, 25000, 0, 600) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 55000, 0, 700) == HealthVerdict::Dead);       // Abstand 30 s = kHealthGapMs
+    }
+
+    // Toter Tunnel: Vorgehen nach dem n-ten Ausfall in Folge
+    {
+        CHECK(HealthOnDead(1, true) == HealthAction::Restart);
+        CHECK(HealthOnDead(2, true) == HealthAction::Restart);
+        CHECK(HealthOnDead(3, true) == HealthAction::Fallback);
+        CHECK(HealthOnDead(1, false) == HealthAction::Restart);
+        CHECK(HealthOnDead(2, false) == HealthAction::Restart);
+        CHECK(HealthOnDead(3, false) == HealthAction::Backoff);
+        CHECK(HealthOnDead(9, false) == HealthAction::Backoff);
+        CHECK(HealthBackoffMs(3) == 60000ull);
+        CHECK(HealthBackoffMs(4) == 300000ull);
+        CHECK(HealthBackoffMs(5) == 900000ull);
+        CHECK(HealthBackoffMs(50) == 900000ull);
+    }
+
     std::printf("%d Pruefungen, %d Fehler\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -341,11 +341,12 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
         return ok;
     };
 
-    static const wchar_t* const kGeneralKeys[] = { L"default_tunnel", L"debounce_ms", L"no_network", L"captive_portal" };
+    static const wchar_t* const kGeneralKeys[] = { L"default_tunnel", L"debounce_ms", L"no_network", L"captive_portal",
+                                                   L"health_check", L"fallback_tunnel" };
     static const wchar_t* const kRuleKeys[] = { L"type", L"ssid", L"bssid", L"gateway_mac", L"dns_suffix", L"tunnel" };
 
     if (!LoadSection(fullPath, L"general", secBuf, err, errCap) ||
-        !CheckKeys(L"general", secBuf, kGeneralKeys, 4, err, errCap))
+        !CheckKeys(L"general", secBuf, kGeneralKeys, static_cast<int>(_countof(kGeneralKeys)), err, errCap))
         return done(false);
     wchar_t v[kDnsLen];
     int r = ReadKey(secBuf, L"default_tunnel", v, kNameLen);
@@ -370,6 +371,20 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
         if (r > 0 && StrIEq(v, L"ignore")) c.captiveWait = false;
         else if (r > 0 && StrIEq(v, L"wait")) c.captiveWait = true;
         else { FormatBuf(err, errCap, T(L"[general] captive_portal: wait oder ignore.")); return done(false); }
+    }
+    if ((r = ReadKey(secBuf, L"health_check", v, 8)) != 0) {
+        if (r > 0 && StrIEq(v, L"on")) c.healthCheck = true;
+        else if (r > 0 && StrIEq(v, L"off")) c.healthCheck = false;
+        else { FormatBuf(err, errCap, T(L"[general] health_check: on oder off.")); return done(false); }
+    }
+    // Ersatztunnel (B1): leer oder "none" = keiner. Ob er installiert ist, prueft wgas check (wie bei Regeln).
+    if ((r = ReadKey(secBuf, L"fallback_tunnel", v, kNameLen)) != 0 && !(r > 0 && (!v[0] || StrIEq(v, L"none")))) {
+        if (r < 0 || !IsValidTunnelName(v)) {
+            FormatBuf(err, errCap, T(L"[general] fallback_tunnel: ungueltiger Tunnelname (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen) oder none."));
+            return done(false);
+        }
+        c.fallbackTunnel = AddTunnel(c, v);
+        if (c.fallbackTunnel < 0) { FormatBuf(err, errCap, T(L"Mehr als %d Tunnel."), kMaxTunnels); return done(false); }
     }
 
     const DWORD n = GetPrivateProfileSectionNamesW(names, kNamesBufChars, fullPath);
@@ -487,6 +502,12 @@ bool WriteConfigText(const Config& c, wchar_t* out, size_t cap) {
             L"; WG-AutoSwitch configuration (written by WG-AutoSwitch)\r\n; Features of the current network: wgas check   Apply: wgas reload\r\n\r\n[general]\r\ndefault_tunnel = %ls\r\ndebounce_ms = %u\r\nno_network = %ls\r\ncaptive_portal = %ls\r\n",
             c.tunnels[c.defaultTunnel], c.debounceMs, c.noNetworkOn ? L"on" : L"off",
             c.captiveWait ? L"wait" : L"ignore");
+    // Neue Schluessel nur abweichend von der Voreinstellung schreiben (aeltere Versionen lehnen sie ab).
+    if (!c.healthCheck) Appendf(out, cap, L"health_check = off\r\n");
+    if (c.fallbackTunnel != kNoTunnel) {
+        if (c.fallbackTunnel < 0 || c.fallbackTunnel >= c.tunnelCount) return false;
+        Appendf(out, cap, L"fallback_tunnel = %ls\r\n", c.tunnels[c.fallbackTunnel]);
+    }
     for (int i = 0; i < c.ruleCount; ++i) {
         const Rule& r = c.rules[i];
         if (!IsValidRuleName(r.name)) return false;
@@ -1188,6 +1209,11 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
     m.portal = m.captiveExpired = false;
     m.portalLoginLeft = m.portalEndReason = 0;   // aeltere Dienste senden PLOGIN/PLEND nicht
     m.portalEndSeq = 0;
+    m.healthSeq = 0;   // aeltere Dienste senden HEALTH/OPT2 nicht
+    m.healthEvent = 0;
+    m.healthTunnel[0] = 0;
+    m.fallbackActive = false;
+    m.fallbackFrom[0] = 0;
     m.snapOk = m.tunListOk = true;   // aeltere Dienste senden SNAP/TUNOK nicht
     m.conn = 0;
     ResetConfig(m.cfg);
@@ -1217,6 +1243,17 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
             m.cfg.captiveWait = _wtoi(NextField(p)) == 1;
             const wchar_t* def = NextField(p);
             if (IsValidTunnelName(def)) m.cfg.defaultTunnel = AddTunnel(m.cfg, def);
+        } else if (StrEq(tag, L"OPT2")) {
+            m.cfg.healthCheck = _wtoi(NextField(p)) == 1;
+            const wchar_t* fb = NextField(p);
+            if (IsValidTunnelName(fb)) m.cfg.fallbackTunnel = AddTunnel(m.cfg, fb);
+        } else if (StrEq(tag, L"HEALTH")) {
+            m.healthSeq = static_cast<unsigned>(wcstoul(NextField(p), nullptr, 10));
+            m.healthEvent = _wtoi(NextField(p));
+            StrCopy(m.healthTunnel, _countof(m.healthTunnel), NextField(p));
+        } else if (StrEq(tag, L"FALLBACK")) {
+            m.fallbackActive = _wtoi(NextField(p)) == 1;
+            StrCopy(m.fallbackFrom, _countof(m.fallbackFrom), NextField(p));
         } else if (StrEq(tag, L"TARGET")) {
             StrCopy(m.target, _countof(m.target), NextField(p));
             m.captive = _wtoi(NextField(p)) == 1;

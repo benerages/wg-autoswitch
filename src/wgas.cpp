@@ -56,6 +56,7 @@ KnownTunnels g_known;
 SERVICE_STATUS_HANDLE g_ssh;
 SERVICE_STATUS        g_ss;
 HANDLE g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmCaptive, g_tmPortal, g_tmPipe, g_evPipe;
+HANDLE g_tmHealth;         // Tunnel-Ueberwachung (B1): nur gestellt, solange ein vom Dienst gestarteter Tunnel laeuft
 HANDLE g_stateEv[2];       // Ping-Pong-Signale "Global\WgAutoSwitchState[1]" fuer wgas-gui.exe
 ULONGLONG g_stateSeq;      // monotoner Zaehler; ev[seq & 1] ist gesetzt, ev[(seq+1) & 1] frei
 
@@ -186,6 +187,19 @@ struct SvcState {
     unsigned  portalEndSeq;              // PLEND: zaehlt jedes Ende
     int       portalEndReason;
     wchar_t   browserPath[MAX_PATH];
+    // Tunnel-Ueberwachung (B1): toten Tunnel erkennen, neu starten, ggf. Ersatztunnel
+    wchar_t   healthTunnel[kNameLen];    // ueberwachter Tunnel; "" = keine Ueberwachung (Zeitgeber aus)
+    TunnelHealth health;                 // Messwerte (decide.h)
+    int       healthFails;               // Ausfaelle in Folge ohne Lebenszeichen
+    bool      healthManual;              // manuell verbunden: Neustarts ja, Ersatztunnel nein
+    bool      healthRestartDue;          // Backoff laeuft: naechster Takt startet den Tunnel neu
+    unsigned long long healthFp;         // Netz, in dem die Ausfaelle gezaehlt werden
+    unsigned  healthSeq;                 // HEALTH: zaehlt jedes Ereignis
+    int       healthEvent;               // HealthEvent (common.h)
+    wchar_t   healthEventTunnel[kNameLen];
+    bool      fallbackActive;            // Ersatztunnel statt des Tunnels aus den Regeln
+    unsigned long long fallbackFp;       // gilt bis sich dieses Netz aendert (wie manualFp)
+    wchar_t   fallbackFrom[kNameLen];    // ausgefallener Tunnel (Protokoll, WHY)
 };
 enum PortalReason : int { kPortalEndInternet = 1, kPortalEndTimeout = 2, kPortalEndCancel = 3, kPortalEndNetwork = 4 };
 SvcState g_st;
@@ -306,6 +320,73 @@ DWORD ApplyTunnel(SvcState& st, const wchar_t* want, const wchar_t* why) {
     return err;
 }
 
+// ------------------------------------------------------------ Tunnel-Ueberwachung (B1)
+// Energie: Der Zeitgeber g_tmHealth laeuft nur, solange ein vom Dienst gestarteter Tunnel laeuft und der
+// Dienst zustaendig ist (keine Pause, keine Portal-Anmeldung, health_check = on). Je Takt ein GetIfEntry2.
+
+void HealthRaise(SvcState& st, int ev, const wchar_t* tunnel) {
+    ++st.healthSeq;
+    st.healthEvent = ev;
+    StrCopy(st.healthEventTunnel, kNameLen, tunnel);
+}
+
+void HealthStop(SvcState& st) {
+    CancelWaitableTimer(g_tmHealth);
+    st.healthTunnel[0] = 0;
+    st.healthFails = 0;
+    st.healthRestartDue = false;
+}
+
+// Neue Messbasis nach (Neu-)Start: Anlaufzeit beginnt, Zaehler gleich lesen (Daten der ersten Sekunden zaehlen).
+void HealthBaseline(SvcState& st) {
+    HealthReset(st.health, GetTickCount64());
+    ULONG64 rx = 0, tx = 0;
+    if (TunnelTraffic(st.healthTunnel, rx, tx)) HealthUpdate(st.health, GetTickCount64(), rx, tx);
+}
+
+void HealthArm(SvcState& st, ULONGLONG ms) {
+    if (!ArmTimer(g_tmHealth, static_cast<LONGLONG>(ms))) HealthStop(st);   // ohne Zeitgeber keine Ueberwachung
+}
+
+// Nach jedem Schaltvorgang: tunnel = laufender Soll-Tunnel ("" = keiner). Bleibt es derselbe Tunnel im selben
+// Netz, laeuft die Ueberwachung mit ihren Zaehlern weiter (Netz-Ereignisse setzen sie nicht zurueck).
+void HealthFollow(SvcState& st, const wchar_t* tunnel, bool manual) {
+    if (!tunnel || !tunnel[0] || !g_cfg.healthCheck || st.pausedUntil || st.portalActive) {
+        HealthStop(st);
+        return;
+    }
+    if (st.healthTunnel[0] && StrIEq(st.healthTunnel, tunnel) && st.healthFp == st.lastFp && st.healthManual == manual)
+        return;
+    StrCopy(st.healthTunnel, kNameLen, tunnel);
+    st.healthManual = manual;
+    st.healthFp = st.lastFp;
+    st.healthFails = 0;
+    st.healthRestartDue = false;
+    HealthBaseline(st);
+    HealthArm(st, kHealthTickMs);
+}
+
+// Ersatztunnel aufheben (Netzwechsel, manuelle Aktion, Pause, Portal-Anmeldung, neue Konfiguration).
+void FallbackClear(SvcState& st) {
+    if (!st.fallbackActive) return;
+    st.fallbackActive = false;
+    Log(EVENTLOG_INFORMATION_TYPE, T(L"Ersatztunnel aufgehoben (statt \"%ls\"): Automatik entscheidet wieder."), st.fallbackFrom);
+    st.fallbackFrom[0] = 0;
+}
+
+// Stoppt und startet einen Tunnel neu. Wie ApplyTunnel: Netz-Ereignisse des Tunnel-Adapters ignorieren.
+DWORD RestartTunnel(const wchar_t* name) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return GetLastError();
+    g_applyingTunnel.Store(1);
+    DWORD e = StopTunnel(scm, name);
+    if (e == NO_ERROR) e = StartTunnel(scm, name);
+    RefreshWireGuardLuids();
+    g_applyingTunnel.Store(0);
+    CloseServiceHandle(scm);
+    return e;
+}
+
 void Describe(const Config& c, const Snapshot& s, Connectivity conn, wchar_t* out, size_t cap) {
     out[0] = 0;
     if (!s.ok) Appendf(out, cap, T(L"Netzwerkzustand nicht lesbar. "));
@@ -372,11 +453,19 @@ void Evaluate(SvcState& st, bool fromRetry) {
         Log(EVENTLOG_INFORMATION_TYPE, T(L"Netzwechsel: manuelle Wahl aufgehoben, Automatik entscheidet wieder."));
     }
     const bool useManual = st.manual && stateKnown && !st.portalActive;
+    // B1: Ersatztunnel gilt wie die manuelle Wahl bis zum naechsten echten Netzwechsel. Er ersetzt nur einen
+    // Tunnel; "kein Tunnel" (vertrautes Netz, kein Netz, Captive-Wartezeit) bleibt "kein Tunnel".
+    if (st.fallbackActive && stateKnown && fp != st.fallbackFp) FallbackClear(st);
+    if (st.fallbackActive && g_cfg.fallbackTunnel < 0) FallbackClear(st);
+    const bool useFallback = st.fallbackActive && !useManual && !st.portalActive && d.tunnel >= 0;
     // Portal-Anmeldung uebersteuert Regeln und manuelle Wahl: Tunnel aus (eigener Zustand, st.manual bleibt).
     const wchar_t* target = st.portalActive ? L""
                           : useManual ? st.manualTunnel
+                          : useFallback ? g_cfg.tunnels[g_cfg.fallbackTunnel]
                           : (d.tunnel >= 0 ? g_cfg.tunnels[d.tunnel] : L"");
     StrCopy(st.lastTarget, kNameLen, target);
+    if (useFallback)
+        Appendf(st.lastWhy, _countof(st.lastWhy), T(L" Ersatztunnel, weil \"%ls\" nicht antwortet."), st.fallbackFrom);
 
     const bool hold = !useManual && !st.portalActive && d.captiveHold;
     const ULONGLONG remaining = CaptiveRemaining(st.captive, hold, now, captiveTo);
@@ -401,6 +490,8 @@ void Evaluate(SvcState& st, bool fromRetry) {
                                               : useManual ? T(L"(manuell)") : st.lastWhy);
     // Ende-Reihenfolge: erst Zieltunnel gestartet (wireguard.exe ist freigegeben), dann Filter weg.
     if (st.portalEndPending) PortalFinish(st);
+    if (err == NO_ERROR) HealthFollow(st, target, useManual);
+    else HealthStop(st);   // Startfehler: Wiederholungen unten (g_tmRetry), danach erneut HealthFollow
     PulseState();
     if (err == NO_ERROR) { st.retryStage = 0; return; }
     if (st.retryStage < 3) {
@@ -436,6 +527,7 @@ void LoadState(SvcState& st) {
 // false: Zeitgeber nicht gesetzt -> Pause nicht aktiv (GetLastError()).
 bool SetPause(SvcState& st, unsigned minutes) {
     if (minutes == 0) {
+        FallbackClear(st);   // Fortsetzen ist eine Benutzeraktion
         CancelWaitableTimer(g_tmPause);
         if (st.pausedUntil) Log(EVENTLOG_INFORMATION_TYPE, T(L"Pause aufgehoben."));
         st.pausedUntil = 0;
@@ -454,6 +546,8 @@ bool SetPause(SvcState& st, unsigned minutes) {
     CancelWaitableTimer(g_tmDebounce);
     CancelWaitableTimer(g_tmRetry);
     CancelWaitableTimer(g_tmCaptive);
+    HealthStop(st);      // waehrend der Pause ist der Dienst nicht zustaendig
+    FallbackClear(st);
     wchar_t t[32];
     FormatLocalTime(st.pausedUntil, t, _countof(t));
     Log(EVENTLOG_INFORMATION_TYPE, T(L"Automatik pausiert bis %ls."), t);
@@ -504,6 +598,7 @@ void PortalStart(SvcState& st, const wchar_t* requested, wchar_t* rsp, size_t ca
         return;
     }
     if (st.pausedUntil) SetPause(st, 0);   // Pause wuerde Neubewertungen und damit das Ende blockieren
+    FallbackClear(st);
     st.portalActive = true;
     st.portalEndPending = 0;
     st.portalFp = fp;
@@ -532,6 +627,107 @@ int PortalSecondsLeft(const SvcState& st) {
     const ULONGLONG now = GetTickCount64();
     const ULONGLONG left = st.portalUntil > now ? (st.portalUntil - now + 999) / 1000 : 0;
     return left > 0 ? static_cast<int>(left) : 1;   // aktiv = mindestens 1
+}
+
+// Takt der Tunnel-Ueberwachung (g_tmHealth). Ablauf je Tunnel: tot -> Neustart, tot -> Neustart,
+// tot -> Ersatztunnel (nur Automatik, nur einmal) oder Neustarts mit Wartezeit 1 min, 5 min, dann alle 15 min.
+void HealthTick(SvcState& st) {
+    if (!st.healthTunnel[0] || st.pausedUntil || st.portalActive || !g_cfg.healthCheck) { HealthStop(st); return; }
+    wchar_t name[kNameLen];
+    StrCopy(name, kNameLen, st.healthTunnel);
+
+    if (st.healthRestartDue) {   // Wartezeit des Backoffs vorbei
+        st.healthRestartDue = false;
+        const DWORD e = RestartTunnel(name);
+        if (e != NO_ERROR) {
+            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" liess sich nicht neu starten (Fehler %lu)."), name, e);
+            HealthStop(st);        // Evaluate startet die Ueberwachung nach erfolgreichem Start neu
+            Evaluate(st, false);   // Startfehler: uebliche Wiederholungen (30 s, 2 min, 10 min)
+            return;
+        }
+        Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" nach Wartezeit erneut neu gestartet (Ausfall %d in Folge)."), name,
+            st.healthFails);
+        HealthBaseline(st);
+        HealthArm(st, kHealthTickMs);
+        return;
+    }
+
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    const TState ts = scm ? QueryTunnel(scm, name) : TState::Error;
+    const bool fbInstalled = scm && g_cfg.fallbackTunnel >= 0 &&
+                             QueryTunnel(scm, g_cfg.tunnels[g_cfg.fallbackTunnel]) != TState::Missing;
+    if (scm) CloseServiceHandle(scm);
+    if (ts == TState::Stopped || ts == TState::Missing) {
+        // Von aussen beendet (WireGuard-Oberflaeche, Absturz): nicht eigenmaechtig wieder starten.
+        Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" laeuft nicht mehr (ausserhalb von WG-AutoSwitch beendet?). Ueberwachung ruht bis zum naechsten Schaltvorgang."),
+            name);
+        HealthStop(st);
+        PulseState();
+        return;
+    }
+    ULONG64 rx = 0, tx = 0;
+    if (ts != TState::Running || !TunnelTraffic(name, rx, tx)) {   // gerade im Wechsel oder nicht lesbar
+        HealthArm(st, kHealthTickMs);
+        return;
+    }
+    const HealthVerdict v = HealthUpdate(st.health, GetTickCount64(), rx, tx);
+    if (v == HealthVerdict::Alive && st.healthFails > 0) {
+        st.healthFails = 0;
+        Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" antwortet wieder."), name);
+        HealthRaise(st, kHealthRecovered, name);
+        PulseState();
+    }
+    if (v != HealthVerdict::Dead) { HealthArm(st, kHealthTickMs); return; }
+
+    ++st.healthFails;
+    const wchar_t* fb = g_cfg.fallbackTunnel >= 0 ? g_cfg.tunnels[g_cfg.fallbackTunnel] : L"";
+    const bool canFallback = !st.healthManual && !st.fallbackActive && fb[0] && !StrIEq(fb, name) && fbInstalled;
+    switch (HealthOnDead(st.healthFails, canFallback)) {
+    case HealthAction::Restart: {
+        Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" antwortet nicht (seit 30 s nichts empfangen, obwohl gesendet wurde): Neustart %d von 2."),
+            name, st.healthFails);
+        const DWORD e = RestartTunnel(name);
+        if (e != NO_ERROR) {
+            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" liess sich nicht neu starten (Fehler %lu)."), name, e);
+            HealthStop(st);
+            Evaluate(st, false);   // Startfehler: uebliche Wiederholungen; signalisiert selbst
+            return;
+        }
+        HealthRaise(st, kHealthRestarted, name);
+        HealthBaseline(st);
+        HealthArm(st, kHealthTickMs);
+        PulseState();
+        return;
+    }
+    case HealthAction::Fallback:
+        Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" antwortet auch nach 2 Neustarts nicht: Ersatztunnel \"%ls\" wird verwendet (bis zum naechsten Netzwechsel)."),
+            name, fb);
+        st.fallbackActive = true;
+        st.fallbackFp = st.lastFp;
+        StrCopy(st.fallbackFrom, kNameLen, name);
+        HealthRaise(st, kHealthFallback, fb);
+        HealthStop(st);
+        Evaluate(st, false);   // schaltet um; HealthFollow ueberwacht dann den Ersatztunnel
+        return;
+    case HealthAction::Backoff:
+    default: {
+        const ULONGLONG wait = HealthBackoffMs(st.healthFails);
+        if (st.healthFails == kHealthRestarts + 1) {   // einmal melden, danach nur noch protokollieren
+            Log(EVENTLOG_ERROR_TYPE, T(L"Tunnel \"%ls\" antwortet auch nach 2 Neustarts nicht. Weitere Neustarts nach 1 min, 5 min, dann alle 15 min. %ls"),
+                name, st.lastWhy);
+            if (fb[0] && !fbInstalled && !st.healthManual && !st.fallbackActive)
+                Log(EVENTLOG_WARNING_TYPE, T(L"Ersatztunnel \"%ls\" ist nicht installiert (wgas import <datei>.conf)."), fb);
+            HealthRaise(st, kHealthStillDead, name);
+            PulseState();
+        } else {
+            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" antwortet weiterhin nicht. Naechster Neustart in %u min."), name,
+                static_cast<unsigned>(wait / 60000ull));
+        }
+        st.healthRestartDue = true;
+        HealthArm(st, wait);
+        return;
+    }
+    }
 }
 
 // =====================================================================================
@@ -614,6 +810,9 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     Appendf(out, cap, L"CFG\t%d\t%ls\n", st.cfgValid ? 1 : 0, f1);
     Appendf(out, cap, L"OPT\t%u\t%d\t%d\t%ls\n", g_cfg.debounceMs, g_cfg.noNetworkOn ? 1 : 0, g_cfg.captiveWait ? 1 : 0,
             g_cfg.defaultTunnel >= 0 ? g_cfg.tunnels[g_cfg.defaultTunnel] : L"");
+    // OPT2 (B1): eigene Zeile, damit aeltere Oberflaechen OPT unveraendert lesen
+    Appendf(out, cap, L"OPT2\t%d\t%ls\n", g_cfg.healthCheck ? 1 : 0,
+            g_cfg.fallbackTunnel >= 0 ? g_cfg.tunnels[g_cfg.fallbackTunnel] : L"");
     Appendf(out, cap, L"TARGET\t%ls\t%d\t%d\t%d\nCONN\t%d\n", st.lastTarget, st.lastDecision.captiveHold ? 1 : 0,
             st.lastDecision.failSafe ? 1 : 0, st.lastDecision.conflict ? 1 : 0, static_cast<int>(st.lastConn));
     // SNAP: Netzabfrage gelungen (L37). PORTAL: Windows meldet Captive Portal. CAPTIVETO: Wartezeit abgelaufen (H3).
@@ -623,6 +822,10 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     Appendf(out, cap, L"WHY\t%ls\n", f1);
     // Portal-Anmeldung: Restsekunden (0 = aus); Ende-Zaehler und letzter Grund
     Appendf(out, cap, L"PLOGIN\t%d\nPLEND\t%u\t%d\n", PortalSecondsLeft(st), st.portalEndSeq, st.portalEndReason);
+    // Tunnel-Ueberwachung: Ereigniszaehler, letztes Ereignis (HealthEvent) und betroffener Tunnel
+    Appendf(out, cap, L"HEALTH\t%u\t%d\t%ls\n", st.healthSeq, st.healthEvent, st.healthEventTunnel);
+    // Ersatztunnel aktiv (Soll-Tunnel in TARGET) und der ausgefallene Tunnel
+    Appendf(out, cap, L"FALLBACK\t%d\t%ls\n", st.fallbackActive ? 1 : 0, st.fallbackActive ? st.fallbackFrom : L"");
 
     for (int i = 0; i < g_snap.n; ++i) {
         const IfInfo& f = g_snap.ifs[i];
@@ -698,6 +901,7 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
                 return;
             }
         }
+        FallbackClear(st);
         st.manual = true;
         st.manualFp = st.lastFp;
         StrCopy(st.manualTunnel, kNameLen, connect ? arg : L"");
@@ -706,12 +910,15 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
         else         Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell getrennt (gilt bis zum naechsten Netzwechsel)."));
         CancelWaitableTimer(g_tmCaptive);
         const DWORD e = ApplyTunnel(st, st.manualTunnel, T(L"(manuell)"));
+        if (e == NO_ERROR) HealthFollow(st, st.manualTunnel, true);
+        else HealthStop(st);
         if (e == NO_ERROR) FormatBuf(rsp, cap, L"OK");
         else SwitchErrorText(e, rsp, cap);
         PulseState();
         return;
     }
     if (StrEq(cmd, L"auto")) {
+        FallbackClear(st);
         st.manual = false;
         if (!st.pausedUntil) Evaluate(st, false);
         else PulseState();
@@ -849,7 +1056,7 @@ DWORD WINAPI CtrlHandler(DWORD ctrl, DWORD type, LPVOID, LPVOID) {
 
 void CloseServiceHandles() {
     HANDLE* all[] = { &g_evStop, &g_evNet, &g_evReload, &g_evPipe, &g_tmDebounce, &g_tmRetry, &g_tmPause,
-                      &g_tmCaptive, &g_tmPortal, &g_tmPipe, &g_stateEv[0], &g_stateEv[1] };
+                      &g_tmCaptive, &g_tmPortal, &g_tmHealth, &g_tmPipe, &g_stateEv[0], &g_stateEv[1] };
     for (HANDLE* h : all) {
         if (*h) { CloseHandle(*h); *h = nullptr; }
     }
@@ -914,6 +1121,7 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
     g_tmPause    = need(CreateWaitableTimerW(nullptr, FALSE, nullptr));
     g_tmCaptive  = need(CreateWaitableTimerW(nullptr, FALSE, nullptr));
     g_tmPortal   = need(CreateWaitableTimerW(nullptr, FALSE, nullptr));
+    g_tmHealth   = need(CreateWaitableTimerW(nullptr, FALSE, nullptr));
     g_tmPipe     = need(CreateWaitableTimerW(nullptr, FALSE, nullptr));
     if (startErr == NO_ERROR) {
         // Zustandssignal fuer die Oberflaeche. Auch das Dienstkonto selbst bekommt Zugriff
@@ -975,9 +1183,10 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
         g_cfg.ruleCount, TunnelLabel(g_cfg, g_cfg.defaultTunnel));
     Evaluate(st, false);
 
-    HANDLE hs[10] = { g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmCaptive, g_tmPortal,
-                      g_evPipe, g_tmPipe };
-    const DWORD count = g_pipe.h != INVALID_HANDLE_VALUE ? 10 : 8;
+    // Pipe-Handles zuletzt: ohne Pipe werden sie nicht mitgewartet.
+    HANDLE hs[11] = { g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmCaptive, g_tmPortal,
+                      g_tmHealth, g_evPipe, g_tmPipe };
+    const DWORD count = g_pipe.h != INVALID_HANDLE_VALUE ? 11 : 9;
     DWORD exitCode = NO_ERROR;
     bool run = true;
     while (run) {
@@ -991,6 +1200,7 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
         case WAIT_OBJECT_0 + 2:                                                       // SCM-Reload
             LoadState(st);
             st.manual = false;   // neue Regeln/Konfiguration direkt anwenden
+            FallbackClear(st);
             CancelWaitableTimer(g_tmDebounce);
             if (!st.pausedUntil) Evaluate(st, false);
             else PulseState();
@@ -1005,8 +1215,9 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
             break;
         case WAIT_OBJECT_0 + 6: if (!st.pausedUntil) Evaluate(st, false); break;     // Captive-Wartezeit vorbei
         case WAIT_OBJECT_0 + 7: PortalTick(st); break;                                // Portal-Anmeldung: Probe/Zeitlimit
-        case WAIT_OBJECT_0 + 8: PipeOnEvent(st); break;                               // Pipe
-        case WAIT_OBJECT_0 + 9: PipeReset(); break;                                   // Pipe-Zeitlimit
+        case WAIT_OBJECT_0 + 8: HealthTick(st); break;                                // Tunnel-Ueberwachung (B1)
+        case WAIT_OBJECT_0 + 9: PipeOnEvent(st); break;                               // Pipe
+        case WAIT_OBJECT_0 + 10: PipeReset(); break;                                  // Pipe-Zeitlimit
         default:   // WAIT_FAILED: mit echtem Fehlercode enden, damit der SCM neu startet (M24)
             exitCode = GetLastError();
             if (exitCode == NO_ERROR) exitCode = ERROR_INVALID_HANDLE;
@@ -1187,6 +1398,10 @@ constexpr wchar_t kExampleConfig[] =
     L"captive_portal = ignore       ; ignore = Tunnel bleibt auch bei Captive Portal an (empfohlen);\r\n"
     L"                              ;   zum Anmelden: Tray > \"Im Portal anmelden\" (max. 5 Min. nur der Browser im Netz)\r\n"
     L"                              ; wait = bei Hotel-/Zug-Anmeldeseite Tunnel aus, hoechstens 5 Minuten lang\r\n"
+    L";health_check = on            ; on = toten Tunnel erkennen (30 s nichts empfangen, obwohl gesendet wird)\r\n"
+    L"                              ;   und neu starten; off = keine Ueberwachung\r\n"
+    L";fallback_tunnel = wg-backup  ; optional: Ersatztunnel, wenn der Tunnel nach 2 Neustarts weiter ausfaellt\r\n"
+    L"                              ;   (gilt bis zum naechsten Netzwechsel)\r\n"
     L"\r\n"
     L"; Regeln: Die erste passende Regel gewinnt; alle angegebenen Merkmale muessen passen.\r\n"
     L"; tunnel = none (kein Tunnel) verlangt gateway_mac UND dns_suffix, ssid oder bssid.\r\n"
@@ -2621,6 +2836,14 @@ int CmdStatus() {
             sm.captive ? T(L" (wartet auf Captive-Portal-Anmeldung)") : sm.failsafe ? T(L" (Fail-safe)")
             : sm.conflict ? T(L" (Regelkonflikt -> Standard)")
             : sm.captiveExpired ? T(L" (Captive-Portal-Wartezeit abgelaufen)") : L"");
+        if (sm.fallbackActive)
+            Out(T(L"Ersatztunnel    : aktiv, weil \"%ls\" nicht antwortet (bis zum naechsten Netzwechsel)\n"), sm.fallbackFrom);
+        if (!sm.cfg.healthCheck)
+            Out(T(L"Ueberwachung    : aus\n"));
+        else if (sm.cfg.fallbackTunnel >= 0 && sm.cfg.fallbackTunnel < sm.cfg.tunnelCount)
+            Out(T(L"Ueberwachung    : an, Ersatztunnel \"%ls\"\n"), sm.cfg.tunnels[sm.cfg.fallbackTunnel]);
+        else
+            Out(T(L"Ueberwachung    : an\n"));
         if (sm.portal && !sm.captive && !sm.captiveExpired && sm.portalLoginLeft == 0)
             Out(T(L"Hinweis: Captive Portal erkannt. Zum Anmelden: wgas portal (oeffnet den Standardbrowser oder Edge, der Tunnel ist dabei kurz aus).\n"));
         return 0;

@@ -56,6 +56,8 @@ struct Config {
     int      defaultTunnel;              // fuer unbekannte Netze und Fail-safe
     bool     noNetworkOn;                // no_network = on -> Tunnel auch ohne Netz an
     bool     captiveWait;                // captive_portal = wait
+    bool     healthCheck;                // health_check = on -> toten Tunnel erkennen und neu starten
+    int      fallbackTunnel;             // fallback_tunnel: Index oder kNoTunnel
     int      tunnelCount;
     wchar_t  tunnels[kMaxTunnels][kNameLen];
     int      ruleCount;
@@ -84,6 +86,8 @@ inline void ResetConfig(Config& c) {
     c.defaultTunnel = kNoTunnel;
     c.noNetworkOn   = false;
     c.captiveWait   = false;
+    c.healthCheck   = true;
+    c.fallbackTunnel = kNoTunnel;
 }
 
 inline int StrLen(const wchar_t* s) { int n = 0; while (s[n]) ++n; return n; }
@@ -412,6 +416,87 @@ inline unsigned long long CaptiveRemaining(CaptiveEpisode& e, bool hold, unsigne
     if (!e.sinceMs) e.sinceMs = nowMs ? nowMs : 1;
     const unsigned long long elapsed = nowMs >= e.sinceMs ? nowMs - e.sinceMs : 0;
     return elapsed >= timeoutMs ? 1 : timeoutMs - elapsed;
+}
+
+// ------------------------------------------------------------ Toter Tunnel (B1)
+//
+// Der Dienst liest alle kHealthTickMs die Zaehler des Tunnel-Adapters (Bytes empfangen/gesendet).
+// "Tot" heisst: seit mindestens kHealthDeadMs kommt nichts mehr an (rx unveraendert), obwohl in dieser
+// Zeit mindestens kHealthTxBytes gesendet wurden. Ein ruhender Tunnel (tx unveraendert) ist nie tot.
+// Die ersten kHealthGraceMs nach dem (Neu-)Start fuehren nie zu "tot" (Handshake).
+// Ablauf: HealthReset beim (Neu-)Start, gleich danach eine Basismessung (HealthUpdate liefert Wait),
+// dann je Takt HealthUpdate.
+
+constexpr unsigned long long kHealthTickMs   = 10000;
+constexpr unsigned long long kHealthGraceMs  = 15000;
+constexpr unsigned long long kHealthDeadMs   = 30000;
+constexpr unsigned long long kHealthTxBytes  = 512;
+constexpr unsigned long long kHealthGapMs    = 3 * kHealthTickMs;   // laengere Messluecke (Standby) -> neue Basis
+constexpr int                kHealthRestarts = 2;     // Neustarts, bevor Ersatztunnel/Backoff greift
+
+enum class HealthVerdict : unsigned char {
+    Wait,    // Anlaufzeit oder erste Messung: noch kein Urteil
+    Quiet,   // nichts empfangen, aber (noch) nicht tot
+    Alive,   // seit der letzten Messung Daten empfangen
+    Dead,
+};
+
+struct TunnelHealth {
+    unsigned long long startMs;     // (Neu-)Start des Tunnels bzw. Beginn der Ueberwachung
+    unsigned long long rxSinceMs;   // Zeitpunkt der letzten rx-Zunahme (bzw. der Basismessung)
+    unsigned long long lastMs;      // Zeitpunkt der letzten Messung
+    unsigned long long lastRx, lastTx;
+    unsigned long long txAtRx;      // tx zum Zeitpunkt rxSinceMs
+    bool               have;        // Basismessung vorhanden
+};
+
+inline void HealthReset(TunnelHealth& h, unsigned long long nowMs) {
+    ZeroBytes(&h, sizeof h);
+    h.startMs = nowMs;
+}
+
+inline HealthVerdict HealthUpdate(TunnelHealth& h, unsigned long long nowMs, unsigned long long rx,
+                                  unsigned long long tx) {
+    // Erste Messung oder Zaehler kleiner geworden (Adapter neu angelegt): neue Basis, kein Urteil.
+    // Grosse Messluecke (Standby: GetTickCount64 laeuft weiter, Netz kommt erst wieder): neue Basis
+    // samt neuer Anlaufzeit, sonst wuerde die Schlafenszeit als "nichts empfangen" gezaehlt.
+    const bool gap = h.have && (nowMs < h.lastMs || nowMs - h.lastMs > kHealthGapMs);
+    if (gap) h.startMs = nowMs;
+    h.lastMs = nowMs;
+    if (!h.have || gap || rx < h.lastRx || tx < h.lastTx) {
+        h.have = true;
+        h.rxSinceMs = nowMs;
+        h.lastRx = rx;
+        h.lastTx = tx;
+        h.txAtRx = tx;
+        return HealthVerdict::Wait;
+    }
+    const bool rxGrew = rx > h.lastRx;
+    h.lastRx = rx;
+    h.lastTx = tx;
+    if (rxGrew) {
+        h.rxSinceMs = nowMs;
+        h.txAtRx = tx;
+    }
+    if (rxGrew) return HealthVerdict::Alive;   // Lebenszeichen zaehlt auch in der Anlaufzeit
+    if (nowMs - h.startMs < kHealthGraceMs) return HealthVerdict::Wait;
+    if (nowMs - h.rxSinceMs >= kHealthDeadMs && tx - h.txAtRx >= kHealthTxBytes) return HealthVerdict::Dead;
+    return HealthVerdict::Quiet;
+}
+
+// Was tun nach dem fails-ten Ausfall in Folge (1, 2, ...)? Die ersten kHealthRestarts Ausfaelle: Neustart.
+// Danach einmal auf den Ersatztunnel (wenn moeglich), sonst Neustart mit Wartezeit (HealthBackoffMs).
+enum class HealthAction : unsigned char { Restart, Fallback, Backoff };
+
+inline HealthAction HealthOnDead(int fails, bool canFallback) {
+    if (fails <= kHealthRestarts) return HealthAction::Restart;
+    return canFallback ? HealthAction::Fallback : HealthAction::Backoff;
+}
+
+// Wartezeit vor dem naechsten Neustart im Backoff: 1 min, 5 min, danach alle 15 min.
+inline unsigned long long HealthBackoffMs(int fails) {
+    const int stage = fails - kHealthRestarts;   // 1, 2, 3, ...
+    return stage <= 1 ? 60000ull : stage == 2 ? 300000ull : 900000ull;
 }
 
 } // namespace wgas

@@ -134,6 +134,7 @@ Updating WireGuard needs no action.
 - **Sign in to portal** (hotel and train Wi-Fi): from the tray flyout, the tray menu or `wgas portal`. For at most 5 minutes the tunnel is off and a Windows Filtering Platform rule set lets only the browser onto the network: your default browser if it is a known browser installed for all users, otherwise Microsoft Edge. It opens the login page in a private window. The mode ends by itself as soon as the internet is reachable, after 5 minutes or when the network changes, or with *End portal sign-in* / `wgas portal stop`; then the tunnel comes back on and the filters are removed (they are also removed automatically if the service stops). See [Captive portals](#captive-portals).
 - Options: keep tunnel on without network, wait for captive portal login (off by default; holds the tunnel off for all programs for at most 5 minutes), wait time after a network change (debounce, default 2.5 s, so roaming or docking does not toggle the tunnel)
 - Manual switching holds until the next real network change. Roaming between access points of the same Wi-Fi does not count as a change.
+- **Dead tunnel detection** (on by default, *Behaviour* › *Monitor tunnel and restart it if it fails*): while the service has a tunnel running, it reads the tunnel adapter's traffic counters every 10 seconds. If nothing has been received for 30 seconds although at least 512 bytes were sent in that time, the tunnel is considered dead and restarted (the first 15 seconds after a start are ignored; an idle tunnel that sends nothing is never dead). If it is still dead after two restarts, the service switches to the optional **fallback tunnel** (`fallback_tunnel`) until the next network change, manual action, pause or portal sign-in; without a fallback, or when the fallback itself fails, it keeps restarting after 1 min, 5 min and then every 15 min. Every step is logged; the tray app shows a notification (restarted, switched to fallback, still dead, responding again). A tunnel you connected by hand is restarted but never replaced by the fallback.
 - Pause for 15 minutes, 1 hour or 8 hours
 
 **Updates**
@@ -161,6 +162,7 @@ Intentionally not included: AmneziaWG and proxy mode, which would need a separat
 | State unclear, configuration invalid or file permissions unsafe | fail-safe: default tunnel on |
 | Captive portal (hotel, train) | tunnel stays on and the tray app suggests *Sign in to portal* (only the browser gets network access, at most 5 minutes). Optional *Wait for captive portal*: tunnel off for all programs until Windows reports internet access, for at most 5 minutes |
 | Tunnel fails to start | one event log entry, retries after 30 s, 2 min and 10 min |
+| Tunnel running but dead (nothing received for 30 s while data is sent) | restart, up to two times; then the fallback tunnel until the next network change, or without one further restarts after 1 min, 5 min, then every 15 min |
 
 A **trusted network** (no tunnel) needs the gateway MAC **plus** a DNS suffix, SSID or BSSID. A Wi-Fi name alone can be spoofed by anyone.
 
@@ -215,7 +217,7 @@ Updates are protected differently: for every release, the build signs `SHA256SUM
 
 ## Energy
 
-The service sleeps in a single wait call without a timeout. It is only woken by Windows notifications (interface, address and connectivity changes, resume from standby), by requests from the GUI, or by one-shot timers armed after such an event. While idle there is no polling and there are no timers. The process runs with EcoQoS and background priority. With the window hidden, the GUI waits only for the service's state signal; the 2-second refresh of the traffic counters runs only while the window is visible.
+The service sleeps in a single wait call without a timeout. It is only woken by Windows notifications (interface, address and connectivity changes, resume from standby), by requests from the GUI, or by one-shot timers armed after such an event. While idle there is no polling and there are no timers. The one exception is dead tunnel detection: only while a tunnel the service started is running (not while paused, during portal sign-in, or with no tunnel), a one-shot timer reads the adapter's two traffic counters every 10 seconds (500 ms tolerance so Windows can batch wake-ups); with `health_check = off` there is no such timer at all. The process runs with EcoQoS and background priority. With the window hidden, the GUI waits only for the service's state signal; the 2-second refresh of the traffic counters runs only while the window is visible.
 
 ## Known limitations
 

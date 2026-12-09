@@ -49,8 +49,10 @@ bool       g_lastPortal, g_lastCaptiveTo; // letzter bekannter Stand (Hinweise n
 ULONGLONG  g_portalDeadline;             // Ende der Portal-Anmeldung (GetTickCount64), 0 = nicht aktiv
 bool       g_portalEndKnown;             // portalEndSeq schon einmal gesehen (erster Stand nach dem Start: kein Hinweis)
 unsigned   g_lastPortalEnd;              // zuletzt gesehenes portalEndSeq
+bool       g_healthKnown;                // healthSeq schon einmal gesehen (erster Stand nach dem Start: kein Hinweis)
+unsigned   g_lastHealthSeq;              // zuletzt gesehenes healthSeq (Tunnel-Ueberwachung)
 bool       g_iconic;                     // Hauptfenster minimiert
-int        g_balloon;                    // letzter Tray-Hinweis: 0 keiner, 1 Update, 2 Captive Portal
+int        g_balloon;                    // letzter Tray-Hinweis: 0 keiner, 1 Update, 2 Captive Portal/Tunnel-Ueberwachung
 
 // Hintergrund-Threads: Handles bleiben bis zum Ende bzw. bis zur Meldung erhalten (sauberes Beenden).
 HANDLE     g_quitEv;                     // manuell zurueckgesetzt: Programmende / Abbruch fuer alle Threads
@@ -106,7 +108,8 @@ bool    g_filling;
 wchar_t g_ruleErr[320];
 int     g_info;          // Hinweisbalken auf der Seite Tunnel: 0 keiner, 1 Problem, 2 Hinweis
 RECT    g_rcTile, g_rcHead, g_rcDefCard, g_rcListCard, g_rcDetail, g_rcOptCard, g_rcNetCard, g_rcBar, g_rcLogCard;
-RECT    g_rcIntro, g_rcInfo, g_rcTunCard, g_rcOptRows[3], g_rcNetHead;
+constexpr int kOptRows = 5;   // Verhalten: ohne Netz, Captive Portal, Wartezeit, Ueberwachung, Ersatztunnel
+RECT    g_rcIntro, g_rcInfo, g_rcTunCard, g_rcOptRows[kOptRows], g_rcNetHead;
 
 const int kTunnelIds[] = { IDC_IMPORT, IDC_CLIP, IDC_TUNLIST };
 const int kTunActIds[] = { IDC_CONNECT, IDC_EDIT, IDC_REMOVE };
@@ -114,7 +117,7 @@ const int kInfoIds[]   = { IDC_STATUS, IDC_INSTALL, IDC_AUTO };
 const int kRuleIds[]   = { IDC_DEFLBL, IDC_DEFAULT, IDC_RULES, IDC_RNEW, IDC_TRUST, IDC_RUP, IDC_RDOWN };
 const int kDetailIds[] = { IDC_RDEL, IDC_L_NAME, IDC_F_NAME, IDC_L_TYPE, IDC_F_TYPE, IDC_L_SSID, IDC_F_SSID,
                            IDC_L_BSSID, IDC_F_BSSID, IDC_L_MAC, IDC_F_MAC, IDC_L_DNS, IDC_F_DNS, IDC_L_TUNNEL, IDC_F_TUNNEL };
-const int kOptIds[]    = { IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE };
+const int kOptIds[]    = { IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_HEALTH, IDC_FALLBACK };
 const int kLogIds[]    = { IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN };
 
 const IfKind kKinds[4] = { IfKind::Ethernet, IfKind::Wifi, IfKind::Mobile, IfKind::Other };
@@ -429,7 +432,8 @@ void UpdateTray(DWORD action) {
     SendMessageW(g_main, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(TrayIcon(icon)));
 }
 
-// Tray-Hinweis (Sprechblase). kind: 1 Update (Klick zeigt den Update-Dialog), 2 Captive Portal (Klick oeffnet das Flyout).
+// Tray-Hinweis (Sprechblase). kind: 1 Update (Klick zeigt den Update-Dialog), 2 Captive Portal oder
+// Tunnel-Ueberwachung (Klick oeffnet das Flyout).
 void ShowBalloon(int kind, const wchar_t* title, const wchar_t* text) {
     g_balloon = kind;
     g_nid.uFlags = NIF_INFO;
@@ -792,7 +796,8 @@ void SetThemeChoice(DWORD choice) {
     ApplyTheme();
 }
 
-void FillTunnelChoices(HWND combo, const Config& cfg, bool withNone, const wchar_t* selected) {
+// withNone: erster Eintrag "kein Tunnel" (Text noneText, sonst "Kein Tunnel (vertrautes Netz)").
+void FillTunnelChoices(HWND combo, const Config& cfg, bool withNone, const wchar_t* selected, const wchar_t* noneText = nullptr) {
     KnownTunnels names;
     names.n = 0;
     for (int i = 0; i < g_m.nTun; ++i)
@@ -800,6 +805,7 @@ void FillTunnelChoices(HWND combo, const Config& cfg, bool withNone, const wchar
     for (int i = 0; i < cfg.tunnelCount; ++i)
         if (FindKnown(names, cfg.tunnels[i]) < 0 && names.n < kMaxKnown) StrCopy(names.names[names.n++], kNameLen, cfg.tunnels[i]);
     const int first = withNone ? 1 : 0;
+    const wchar_t* none = noneText ? noneText : T(L"Kein Tunnel (vertrautes Netz)");
     bool same = static_cast<int>(SendMessageW(combo, CB_GETCOUNT, 0, 0)) == names.n + first;
     wchar_t item[kNameLen + 64];
     for (int i = 0; i < names.n && same; ++i) {
@@ -809,7 +815,7 @@ void FillTunnelChoices(HWND combo, const Config& cfg, bool withNone, const wchar
     }
     if (!same) {
         SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-        if (withNone) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(T(L"Kein Tunnel (vertrautes Netz)")));
+        if (withNone) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(none));
         for (int i = 0; i < names.n; ++i) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(names.names[i]));
     }
     int sel = withNone ? 0 : -1;
@@ -969,6 +975,8 @@ void TunnelUsage(const TunInfo& t, wchar_t* out, size_t cap) {
     for (int r = 0; r < c.ruleCount; ++r)
         if (c.rules[r].tunnel >= 0 && StrIEq(c.tunnels[c.rules[r].tunnel], t.name))
             Appendf(out, cap, T(L"%lsRegel %ls"), out[0] ? L", " : L"", c.rules[r].name);
+    if (c.fallbackTunnel >= 0 && c.fallbackTunnel < c.tunnelCount && StrIEq(c.tunnels[c.fallbackTunnel], t.name))
+        Appendf(out, cap, L"%ls%ls", out[0] ? L", " : L"", T(L"Ersatztunnel"));
     if (!out[0]) StrCopy(out, cap, T(L"Von keiner Regel verwendet"));
 }
 
@@ -1027,6 +1035,10 @@ void FillOptions() {
     FillTunnelChoices(Item(IDC_DEFAULT), g_edit, false, def);
     SendMessageW(Item(IDC_NONET), BM_SETCHECK, g_edit.noNetworkOn ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(Item(IDC_CAPTIVE), BM_SETCHECK, g_edit.captiveWait ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(Item(IDC_HEALTH), BM_SETCHECK, g_edit.healthCheck ? BST_CHECKED : BST_UNCHECKED, 0);
+    const bool hasFb = g_edit.fallbackTunnel >= 0 && g_edit.fallbackTunnel < g_edit.tunnelCount;
+    FillTunnelChoices(Item(IDC_FALLBACK), g_edit, true, hasFb ? g_edit.tunnels[g_edit.fallbackTunnel] : nullptr,
+                      T(L"Kein Ersatztunnel"));
     wchar_t v[16];
     FormatSeconds(g_edit.debounceMs, v, _countof(v));
     g_filling = true;
@@ -1147,8 +1159,10 @@ void UpdateButtons() {
     EnableWindow(Item(IDC_RNEW), !locked && !full);
     EnableWindow(Item(IDC_TRUST), !locked && !full && conn && g_m.nIf > 0 && TrustCandidate(nullptr) >= 0);
     static const int kEditIds[] = { IDC_DEFAULT, IDC_RDEL, IDC_F_NAME, IDC_F_TYPE, IDC_F_SSID, IDC_F_BSSID, IDC_F_MAC,
-                                    IDC_F_DNS, IDC_F_TUNNEL, IDC_NONET, IDC_CAPTIVE, IDC_DEBOUNCE };
+                                    IDC_F_DNS, IDC_F_TUNNEL, IDC_NONET, IDC_CAPTIVE, IDC_DEBOUNCE, IDC_HEALTH };
     for (int id : kEditIds) EnableWindow(Item(id), !locked);
+    // Ersatztunnel nur mit Ueberwachung (ohne sie erkennt der Dienst keinen Ausfall)
+    EnableWindow(Item(IDC_FALLBACK), !locked && SendMessageW(Item(IDC_HEALTH), BM_GETCHECK, 0, 0) == BST_CHECKED);
     // Leiste unten: offene Aenderungen oder Sperrhinweis. Uebernehmen nur ohne Sperre, Verwerfen nicht waehrend setconfig.
     const bool bar = (g_page == 1 || g_page == 2) && (g_dirty || locked);
     ShowWindow(Item(IDC_APPLY), bar && g_dirty && !locked ? SW_SHOW : SW_HIDE);
@@ -1213,11 +1227,14 @@ void UpdateUi() {
 
 // Texte der Seite "Verhalten" bzw. "Regeln", die umbrechen (Layout und Zeichnen muessen dieselben verwenden).
 const wchar_t* OptTitle(int i) {
-    return i == 0 ? T(L"Ohne Netz Tunnel an") : i == 1 ? T(L"Captive Portal abwarten (max. 5 Min.)") : nullptr;
+    return i == 0 ? T(L"Ohne Netz Tunnel an") : i == 1 ? T(L"Captive Portal abwarten (max. 5 Min.)")
+         : i == 3 ? T(L"Tunnel überwachen und bei Ausfall neu starten") : i == 4 ? T(L"Ersatztunnel") : nullptr;
 }
 const wchar_t* OptDesc(int i) {
     return i == 0 ? T(L"Normalerweise aus: ohne Netz bleibt der Tunnel aus und spart Strom.")
          : i == 1 ? T(L"Im Hotel oder Zug bleibt der Tunnel bis zur Anmeldung im Browser aus – höchstens 5 Minuten, danach ist er wieder an.")
+         : i == 3 ? T(L"Kommt 30 Sekunden lang nichts an, obwohl gesendet wird, startet der Dienst den Tunnel neu.")
+         : i == 4 ? T(L"Wird verwendet, wenn der Tunnel nach zwei Neustarts weiter nicht antwortet – bis zum nächsten Netzwechsel.")
                   : T(L"Verhindert Hin- und Herschalten beim Wechsel zwischen Access Points oder beim Andocken.");
 }
 const wchar_t* NetIntro() {
@@ -1305,19 +1322,21 @@ void Layout() {
     {
         int oy = y0;
         const int descW = OptDescWidth(w);
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < kOptRows; ++i) {
             const int dh = descW > 0 ? TextHeight(g_fontSmall, descW, OptDesc(i)) : 0;
             const int rh = S(34) + dh + S(12);
             g_rcOptRows[i] = { x, oy, x + w, oy + (rh > S(68) ? rh : S(68)) };
             oy = g_rcOptRows[i].bottom;
         }
     }
-    g_rcOptCard = { x, y0, x + w, g_rcOptRows[2].bottom };
+    g_rcOptCard = { x, y0, x + w, g_rcOptRows[kOptRows - 1].bottom };
     const int cbx = x + w - S(18) - S(24);
     Move(IDC_NONET, cbx, g_rcOptRows[0].top + S(22), S(24), S(24));
     Move(IDC_CAPTIVE, cbx, g_rcOptRows[1].top + S(22), S(24), S(24));
     Move(IDC_DEBLBL, x + S(18), g_rcOptRows[2].top + S(12), w - S(260), S(20));
     Move(IDC_DEBOUNCE, x + w - S(18) - S(80) - S(8) - S(70), g_rcOptRows[2].top + S(18), S(70), S(30));
+    Move(IDC_HEALTH, cbx, g_rcOptRows[3].top + S(22), S(24), S(24));
+    Move(IDC_FALLBACK, x + w - S(18) - S(170), g_rcOptRows[4].top + S(18), S(170), S(240));
     {
         const int ih = TextHeight(g_font, w, NetIntro());
         g_rcNetHead = { x, g_rcOptCard.bottom + S(18), x + w, g_rcOptCard.bottom + S(18) + S(32) + (ih > S(22) ? ih : S(22)) };
@@ -1389,7 +1408,7 @@ void PaintNetCards(HDC dc) {
         keys[rows] = T(L"DNS-Suffix"); vals[rows] = f.dnsSuffix[0] ? f.dnsSuffix : L"–"; mono[rows++] = false;
         if (k == 0) { keys[rows] = T(L"Konnektivität"); vals[rows] = ConnName(static_cast<Connectivity>(g_m.conn)); mono[rows++] = false; }
         int y = c.top + S(46);
-        for (int i = 0; i < rows; ++i, y += S(24)) {
+        for (int i = 0; i < rows && y + S(22) <= c.bottom - S(4); ++i, y += S(24)) {   // kleine Fenster: nur ganze Zeilen
             RECT kr = { c.left + S(16), y, c.left + S(16) + S(120), y + S(22) };
             DrawTextIn(dc, g_fontSmall, fc::Text2, kr, keys[i], DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             RECT vr = { kr.right, y, c.right - S(16), y + S(22) };
@@ -1457,11 +1476,12 @@ void PaintMain(HDC dc, const RECT& client) {
     } else if (g_page == 2) {
         FillRound(dc, g_rcOptCard, S(8), fc::Surface, fc::Border);
         const int dw = OptDescWidth(g_rcOptCard.right - g_rcOptCard.left);
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < kOptRows; ++i) {
             const RECT& row = g_rcOptRows[i];
             if (i > 0) { const RECT line = { row.left + 1, row.top, row.right - 1, row.top + 1 }; FillRectColor(dc, line, fc::Divider); }
             if (const wchar_t* title = OptTitle(i)) {
-                r = { row.left + S(18), row.top + S(12), row.right - S(80), row.top + S(34) };
+                const int titleRight = i == 4 ? row.right - S(18) - S(170) - S(12) : row.right - S(80);   // 4: Auswahlliste rechts
+                r = { row.left + S(18), row.top + S(12), titleRight, row.top + S(34) };
                 DrawTextIn(dc, g_font, fc::Text, r, title, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
             r = { row.left + S(18), row.top + S(34), row.left + S(18) + dw, row.bottom - S(4) };
@@ -1670,6 +1690,8 @@ void CreateMainControls() {
     Ctl(g_main, L"STATIC", T(L"Wartezeit nach Netzwechsel"), SS_LEFT, IDC_DEBLBL);
     Ctl(g_main, WC_EDITW, L"", ES_AUTOHSCROLL | ES_RIGHT | WS_TABSTOP, IDC_DEBOUNCE, WS_EX_CLIENTEDGE);
     SendMessageW(Item(IDC_DEBOUNCE), EM_SETLIMITTEXT, 6, 0);
+    Ctl(g_main, WC_BUTTONW, T(L"Tunnel überwachen und bei Ausfall neu starten"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_HEALTH);
+    Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_FALLBACK);
 
     Ctl(g_main, WC_BUTTONW, T(L"In der Ereignisanzeige öffnen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_LOG_OPEN);
     const DWORD lvStyle = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP;
@@ -1820,6 +1842,16 @@ void ApplyConfig() {
     g_edit.debounceMs = ms;
     g_edit.noNetworkOn = SendMessageW(Item(IDC_NONET), BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_edit.captiveWait = SendMessageW(Item(IDC_CAPTIVE), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    g_edit.healthCheck = SendMessageW(Item(IDC_HEALTH), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    wchar_t fb[kNameLen] = L"";   // Ersatztunnel; Eintrag 0 = keiner
+    const LRESULT fbSel = SendMessageW(Item(IDC_FALLBACK), CB_GETCURSEL, 0, 0);
+    if (fbSel > 0) {
+        if (SendMessageW(Item(IDC_FALLBACK), CB_GETLBTEXTLEN, static_cast<WPARAM>(fbSel), 0) >= kNameLen) {
+            Msg(g_main, T(L"Zu viele Tunnel."), MB_ICONWARNING);
+            return;
+        }
+        SendMessageW(Item(IDC_FALLBACK), CB_GETLBTEXT, static_cast<WPARAM>(fbSel), reinterpret_cast<LPARAM>(fb));
+    }
     const LRESULT sel = SendMessageW(Item(IDC_DEFAULT), CB_GETCURSEL, 0, 0);
     if (sel < 0) { ShowPage(1); Msg(g_main, T(L"Bitte einen Standardtunnel wählen (zuerst einen Tunnel importieren)."), MB_ICONWARNING); return; }
     wchar_t def[kNameLen];
@@ -1839,6 +1871,8 @@ void ApplyConfig() {
         }
     }
     if (compacted.defaultTunnel < 0) { Msg(g_main, T(L"Zu viele Tunnel."), MB_ICONWARNING); return; }
+    compacted.fallbackTunnel = fb[0] ? AddTunnel(compacted, fb) : kNoTunnel;
+    if (fb[0] && compacted.fallbackTunnel < 0) { Msg(g_main, T(L"Zu viele Tunnel."), MB_ICONWARNING); return; }
     g_edit = compacted;
 
     static wchar_t text[48 * 1024];
@@ -2018,8 +2052,11 @@ void OnMainCommand(WPARAM wp, LPARAM lp) {
     case IDC_DEBOUNCE:
         if (code == EN_CHANGE && !g_filling) { g_dirty = true; UpdateButtons(); }
         return;
-    case IDC_NONET: case IDC_CAPTIVE:
+    case IDC_NONET: case IDC_CAPTIVE: case IDC_HEALTH:
         if (code == BN_CLICKED) { g_dirty = true; UpdateButtons(); }
+        return;
+    case IDC_FALLBACK:
+        if (code == CBN_SELCHANGE) { g_dirty = true; UpdateButtons(); }
         return;
     default:
         break;
@@ -2089,6 +2126,20 @@ void OnStatusResult(StatusResult* r) {
         }
         g_portalEndKnown = true;
         g_lastPortalEnd = g_m.portalEndSeq;   // auch kleiner (Dienst neu gestartet): nur merken
+        // Tunnel-Ueberwachung (B1): ein Hinweis je neuem Ereignis, nicht fuer den Stand beim Start der Oberflaeche.
+        if (g_healthKnown && g_m.healthSeq > g_lastHealthSeq && g_m.healthTunnel[0]) {
+            wchar_t text[256];
+            const wchar_t* fmt = g_m.healthEvent == kHealthRestarted ? T(L"Tunnel %ls hat nicht geantwortet und wurde neu gestartet.")
+                               : g_m.healthEvent == kHealthFallback ? T(L"Der Tunnel antwortet nicht – Ersatztunnel %ls ist jetzt aktiv.")
+                               : g_m.healthEvent == kHealthStillDead ? T(L"Tunnel %ls antwortet weiterhin nicht. Der Dienst versucht es in Abständen erneut.")
+                               : g_m.healthEvent == kHealthRecovered ? T(L"Tunnel %ls antwortet wieder.") : nullptr;
+            if (fmt) {
+                FormatBuf(text, _countof(text), fmt, g_m.healthTunnel);
+                ShowBalloon(2, kTitle, text);
+            }
+        }
+        g_healthKnown = true;
+        g_lastHealthSeq = g_m.healthSeq;
         g_lastPortal = g_m.portal;
         g_lastCaptiveTo = g_m.captiveExpired;
     }
@@ -2188,7 +2239,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // Mindestgroesse hoechstens so gross wie die Arbeitsflaeche (z. B. Full HD mit 150 %): die Leiste
         // "Uebernehmen" am unteren Rand muss immer erreichbar bleiben.
         MINMAXINFO* mm = reinterpret_cast<MINMAXINFO*>(lp);
-        int minW = S(940), minH = S(700);
+        int minW = S(940), minH = S(760);
         MONITORINFO mi;
         ZeroMemory(&mi, sizeof mi);
         mi.cbSize = sizeof mi;
@@ -2274,7 +2325,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     case WM_NOTIFY: {
         const NMHDR* nm = reinterpret_cast<const NMHDR*>(lp);
-        if (nm->code == NM_CUSTOMDRAW && (nm->idFrom == IDC_NONET || nm->idFrom == IDC_CAPTIVE))
+        if (nm->code == NM_CUSTOMDRAW && (nm->idFrom == IDC_NONET || nm->idFrom == IDC_CAPTIVE || nm->idFrom == IDC_HEALTH))
             return DrawCheckbox(reinterpret_cast<const NMCUSTOMDRAW*>(lp));
         if (nm->code == LVN_ITEMCHANGED) {
             if (nm->idFrom == IDC_LOG) ShowLogDetail();

@@ -428,6 +428,9 @@ void BuildFlyState(FlyState& s) {
                 FormatBuf(s.reason, _countof(s.reason), T(L"Tunnel %ls wird verbunden …"), g_m.target);
             else
                 FormatBuf(s.reason, _countof(s.reason), T(L"Tunnel %ls sollte laufen, ist aber nicht verbunden. Details im Protokoll."), g_m.target);
+        } else if (g_m.fallbackActive && run) {
+            FormatBuf(s.reason, _countof(s.reason), T(L"Ersatztunnel aktiv, weil %ls nicht antwortet. Beim nächsten Netzwechsel entscheidet wieder die Automatik."),
+                      g_m.fallbackFrom);
         } else if (g_m.failsafe) {
             StrCopy(s.reason, _countof(s.reason), T(L"Zustand unklar – Tunnel zur Sicherheit an."));
         } else if (g_m.conflict && run) {

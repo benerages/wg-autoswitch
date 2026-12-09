@@ -200,6 +200,14 @@ wchar_t* HideTunnelKeys(const wchar_t* text, HiddenKeys& k);
 wchar_t* RestoreTunnelKeys(const wchar_t* text, const HiddenKeys& k, bool& unknown);
 
 // ------------------------------------------------------------------ Named Pipe (Client + Statusmodell)
+// Ereignisse der Tunnel-Ueberwachung (Statuszeile HEALTH <seq> <ereignis> <tunnel>).
+enum HealthEvent : int {
+    kHealthRestarted = 1,   // Tunnel antwortete nicht und wurde neu gestartet
+    kHealthFallback  = 2,   // auf den Ersatztunnel umgeschaltet (Tunnel = Ersatztunnel)
+    kHealthStillDead = 3,   // weiterhin tot, kein Ersatztunnel: Neustarts mit Wartezeit
+    kHealthRecovered = 4,   // nach einem Neustart kommen wieder Daten an
+};
+
 struct TunInfo {
     wchar_t name[kNameLen];
     int     state;          // TState
@@ -224,6 +232,11 @@ struct StatusModel {
     int       portalLoginLeft;  // Portal-Anmeldung: Restsekunden, 0 = nicht aktiv (PLOGIN)
     unsigned  portalEndSeq;     // zaehlt jedes Ende der Portal-Anmeldung (PLEND)
     int       portalEndReason;  // 1 Internet erreicht, 2 Zeitlimit, 3 abgebrochen, 4 Netzwechsel; 0 solange seq == 0
+    unsigned  healthSeq;        // zaehlt Ereignisse der Tunnel-Ueberwachung (HEALTH)
+    int       healthEvent;      // HealthEvent; 0 solange healthSeq == 0
+    wchar_t   healthTunnel[kNameLen];   // betroffener Tunnel (bei 2: der Ersatztunnel)
+    bool      fallbackActive;   // Ersatztunnel statt des Regel-Tunnels (FALLBACK)
+    wchar_t   fallbackFrom[kNameLen];   // ausgefallener Tunnel
     int       conn;
     wchar_t   why[768];
     int       nIf;
