@@ -148,13 +148,16 @@ jobs:
           path: '*.log'
           if-no-files-found: ignore
 
+      # Nur Hilfsdateien fuer die winget-Einreichung: ein Fehler hier haelt das Release nicht auf.
       - name: winget manifests
         if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
         shell: pwsh
         run: pwsh packaging/winget/New-WingetManifests.ps1 -Version '${{ steps.version.outputs.version }}' -DistDir dist -OutDir winget
 
       - name: Upload winget manifests
         if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: winget-manifests
