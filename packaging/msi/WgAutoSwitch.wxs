@@ -3,7 +3,7 @@
   WG-AutoSwitch - Windows-Installer-Paket (WiX Toolset 5).
 
   Gebaut vom Release-Workflow (.github/workflows/build.yml), je Architektur:
-    wix build packaging\msi\WgAutoSwitch.wxs -arch arm64|x64 -d Version=1.7.0 -d BinDir=<ordner mit den exe>
+    wix build packaging\msi\WgAutoSwitch.wxs -arch arm64|x64 -d Version=<x.y.z> -d BinDir=<ordner mit den exe>
         -d RepoDir=<repo> -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext -o <paket>.msi
 
   Was das Paket tut:
@@ -17,6 +17,11 @@
 
   WGAS_INAPP_UPDATE=1 setzt nur "wgas update" (Update aus der Oberflaeche): Die laufende Oberflaeche wird
   dann nicht beendet, und "wgas install" laeuft mit /nolock, weil "wgas update" die Admin-Sperre haelt.
+  Die Eigenschaft erreicht nur dieses Paket, nicht die Entfernung der Vorversion bei einem Upgrade
+  (RemoveExistingProducts). Deshalb fasst die Entfernung beim Upgrade die Oberflaeche nie an, und es gibt
+  kein RemoveFile fuer *.old: Waehrend des Updates laeuft die Oberflaeche als wgas-gui.exe.old, und ein
+  solcher Eintrag liess den Restart Manager auf ihr Ende warten. Die *.old-Dateien loescht Windows beim
+  naechsten Neustart (von "wgas update" vorgemerkt).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
@@ -53,8 +58,6 @@
         <File Id="WgasExe" Source="$(var.BinDir)\wgas.exe" KeyPath="yes" />
         <!-- Vor dem Ersetzen bzw. Entfernen der Dateien anhalten; eingerichtet wird der Dienst von "wgas install". -->
         <ServiceControl Id="StopWgasService" Name="WgAutoSwitch" Stop="both" Wait="yes" />
-        <!-- Reste frueherer Updates aus der Oberflaeche (wgas.exe.old, wgas-gui.exe.old) -->
-        <RemoveFile Id="RemoveOldFiles" Name="*.old" On="uninstall" />
       </Component>
       <Component Id="WgasGuiExe" Directory="INSTALLFOLDER">
         <File Id="WgasGuiExe" Source="$(var.BinDir)\wgas-gui.exe" KeyPath="yes" />
@@ -76,9 +79,12 @@
       </Component>
     </Feature>
 
-    <!-- Laufende Oberflaeche vor dem Dateitausch beenden (nicht beim Update aus der Oberflaeche selbst). -->
+    <!-- Laufende Oberflaeche vor dem Dateitausch beenden: nicht beim Update aus der Oberflaeche selbst und
+         nicht bei der Entfernung als Vorversion (dort ist nicht erkennbar, ob es ein solches Update ist).
+         Bei Installationen von Hand oder per winget schliesst sie vorher schon der Restart Manager. -->
     <util:CloseApplication Id="CloseGui" Target="wgas-gui.exe" CloseMessage="yes" RebootPrompt="no"
-                           TerminateProcess="0" Timeout="5" Condition="WGAS_INAPP_UPDATE &lt;&gt; &quot;1&quot;" />
+                           TerminateProcess="0" Timeout="5000"
+                           Condition="WGAS_INAPP_UPDATE &lt;&gt; &quot;1&quot; AND NOT UPGRADINGPRODUCTCODE" />
 
     <!-- Dienst einrichten (als SYSTEM, ohne Fenster; die Ausgabe landet im MSI-Protokoll). -->
     <SetProperty Id="WgasLockArg" Value="/nolock" Before="SetWgasInstall" Sequence="execute"

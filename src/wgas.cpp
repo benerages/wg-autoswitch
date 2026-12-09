@@ -59,7 +59,8 @@ HANDLE g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmCa
 HANDLE g_stateEv[2];       // Ping-Pong-Signale "Global\WgAutoSwitchState[1]" fuer wgas-gui.exe
 ULONGLONG g_stateSeq;      // monotoner Zaehler; ev[seq & 1] ist gesetzt, ev[(seq+1) & 1] frei
 
-// Ausgabe: Konsole, oder im --gui-Modus Sammelpuffer fuer ein Meldungsfenster (--silent: nur Exitcode).
+// Ausgabe: Konsole, oder im --gui-Modus Sammelpuffer fuer ein Meldungsfenster (--silent: Puffer am Ende
+// in der ANSI-Codepage nach stdout, z. B. ins MSI-Protokoll ueber WixQuietExec).
 bool    g_guiMode;
 bool    g_silentMode;
 bool    g_hadError;        // Err/PrintError wurde benutzt -> Exitcode != 0, Meldungsfenster
@@ -915,17 +916,34 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
     g_tmPortal   = need(CreateWaitableTimerW(nullptr, FALSE, nullptr));
     g_tmPipe     = need(CreateWaitableTimerW(nullptr, FALSE, nullptr));
     if (startErr == NO_ERROR) {
+        // Zustandssignal fuer die Oberflaeche. Auch das Dienstkonto selbst bekommt Zugriff
+        // (NT SERVICE\WgAutoSwitch ist weder SY noch BA): Haelt die Oberflaeche die Ereignisse ueber einen
+        // Neustart des Dienstes offen, oeffnet der neue Dienst die bestehenden Objekte. Nur ein Komfort:
+        // Ein Fehler hier (z. B. Objekte einer aelteren Version ohne diesen Eintrag) haelt den Dienst nicht auf.
+        DWORD evErr = ERROR_INVALID_PARAMETER;
         SECURITY_ATTRIBUTES sa;
-        if (CreateSa(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;IU)", sa)) {   // IU: nur SYNCHRONIZE
+        wchar_t svcSid[128], evSddl[320];
+        if (GetServiceSidString(svcSid, _countof(svcSid)) &&
+            FormatExact(evSddl, _countof(evSddl), L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;%ls)(A;;0x00100000;;;IU)", svcSid) &&
+            CreateSa(evSddl, sa)) {   // IU: nur SYNCHRONIZE
             g_stateSeq = 0;
-            g_stateEv[0] = need(CreateEventW(&sa, TRUE, TRUE, kStateEvent));    // seq=0 gesetzt
-            g_stateEv[1] = need(CreateEventW(&sa, TRUE, FALSE, kStateEvent1));  // seq=1 frei
+            g_stateEv[0] = CreateEventW(&sa, TRUE, TRUE, kStateEvent);    // seq=0 gesetzt
+            if (!g_stateEv[0]) evErr = GetLastError();
+            g_stateEv[1] = CreateEventW(&sa, TRUE, FALSE, kStateEvent1);  // seq=1 frei
+            if (!g_stateEv[1]) evErr = GetLastError();
             LocalFree(sa.lpSecurityDescriptor);
             // Bestehende Objekte (Oberflaeche haelt sie noch offen) behalten ihren alten Zustand.
             if (g_stateEv[0]) SetEvent(g_stateEv[0]);
             if (g_stateEv[1]) ResetEvent(g_stateEv[1]);
-        } else {
-            need(nullptr);
+        } else if (GetLastError() != NO_ERROR) {
+            evErr = GetLastError();
+        }
+        if (!g_stateEv[0] || !g_stateEv[1]) {
+            for (HANDLE& h : g_stateEv) {
+                if (h) CloseHandle(h);
+                h = nullptr;
+            }
+            Log(EVENTLOG_WARNING_TYPE, T(L"Zustandssignal fuer die Oberflaeche nicht verfuegbar (Fehler %lu); sie zeigt Aenderungen etwas spaeter an."), evErr);
         }
     }
     if (startErr != NO_ERROR) {
@@ -2824,7 +2842,17 @@ int wmain(int argc, wchar_t** argv) {
         if (failed || g_hadWarning)
             MessageBoxW(nullptr, g_guiOut[0] ? g_guiOut : T(L"Unbekannter Fehler."), L"WG-AutoSwitch",
                         MB_OK | MB_SETFOREGROUND | (failed ? MB_ICONERROR : MB_ICONWARNING));
-    } else if (!g_silentMode && OwnsConsole()) {
+    } else if (g_silentMode) {
+        // Kein Fenster, keine Konsole noetig: gesammelte Ausgabe unveraendert an den Aufrufer.
+        HANDLE so = GetStdHandle(STD_OUTPUT_HANDLE);
+        const int wlen = static_cast<int>(wcslen(g_guiOut));
+        if (so && so != INVALID_HANDLE_VALUE && wlen > 0) {
+            static char utf8[sizeof g_guiOut / sizeof g_guiOut[0] * 3];
+            const int n = WideCharToMultiByte(CP_ACP, 0, g_guiOut, wlen, utf8, static_cast<int>(sizeof utf8), nullptr, nullptr);
+            DWORD written = 0;
+            if (n > 0) WriteFile(so, utf8, static_cast<DWORD>(n), &written, nullptr);
+        }
+    } else if (OwnsConsole()) {
         Out(T(L"\nTaste druecken zum Schliessen ..."));
         _getwch();
     }

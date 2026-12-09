@@ -84,7 +84,7 @@ jobs:
           $msiVersion = '${{ steps.version.outputs.version }}'
           $version = $msiVersion
           if ($env:GITHUB_REF_TYPE -ne 'tag') { $version = "$version-dev-$($env:GITHUB_SHA.Substring(0,7))" }
-          New-Item -ItemType Directory -Force dist | Out-Null
+          New-Item -ItemType Directory -Force dist, test-msi | Out-Null
           foreach ($arch in 'arm64', 'x64') {
             $bin = "build/$arch"
             $dir = "dist/wg-autoswitch-$version-$arch"
@@ -99,23 +99,43 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "wix build $arch fehlgeschlagen ($LASTEXITCODE)" }
           }
           Remove-Item dist/*.wixpdb -ErrorAction SilentlyContinue
+          # Nur fuer den Upgrade-Test: dasselbe x64-Paket mit hoeherer Versionsnummer (kein Release-Asset).
+          $v = [version]$msiVersion
+          wix build packaging/msi/WgAutoSwitch.wxs -arch x64 -d "Version=$($v.Major).$($v.Minor).$($v.Build + 1)" `
+            -d "BinDir=$((Resolve-Path build/x64).Path)" -d "RepoDir=$((Get-Location).Path)" `
+            -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext -o test-msi/upgrade-x64.msi
+          if ($LASTEXITCODE -ne 0) { throw "wix build upgrade fehlgeschlagen ($LASTEXITCODE)" }
           Get-FileHash dist/*.zip, dist/*.msi -Algorithm SHA256 |
             ForEach-Object { '{0}  {1}' -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } |
             Set-Content -Encoding ascii dist/SHA256SUMS.txt
           Get-Content dist/SHA256SUMS.txt
           Get-ChildItem dist | Format-Table Name, Length
 
-      # Ende-zu-Ende auf dem (x64-)Runner: Neuinstallation, Deinstallation, Uebernahme einer ZIP-Installation.
+      # Ende-zu-Ende auf dem (x64-)Runner: Neuinstallation, Deinstallation, Uebernahme einer ZIP-Installation,
+      # Upgrade bei laufender Oberflaeche (von Hand und wie "wgas update" aus der Oberflaeche).
       - name: Test MSI install (x64)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $msi = (Get-ChildItem dist/*-windows-x64.msi).FullName
           $prog = "$env:ProgramFiles\WgAutoSwitch"
-          function Invoke-Msi([string] $op, [string] $log) {
-            $p = Start-Process msiexec.exe -ArgumentList "$op `"$msi`" /qn /norestart /l*v `"$PWD\$log`"" -Wait -PassThru
+          $upd = (Resolve-Path test-msi/upgrade-x64.msi).Path
+          function Invoke-Msi([string] $op, [string] $log, [string] $pkg = $msi, [string] $props = '') {
+            $p = Start-Process msiexec.exe -ArgumentList "$op `"$pkg`" /qn /norestart $props /l*v `"$PWD\$log`"" -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit(300000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              throw "msiexec $($op) haengt seit 5 Minuten (siehe $log)"
+            }
             if ($p.ExitCode -ne 0) { throw "msiexec $($op) - Exitcode $($p.ExitCode) (siehe $log)" }
           }
+          function Start-Gui {
+            $g = Start-Process "$prog\wgas-gui.exe" -ArgumentList '--tray' -PassThru
+            Start-Sleep -Seconds 3
+            if ($g.HasExited) { throw 'Oberflaeche nicht gestartet' }
+            return $g
+          }
+          function Stop-Gui { Get-Process wgas-gui -ErrorAction SilentlyContinue | Stop-Process -Force }
           function Assert-Installed {
             $svc = Get-Service WgAutoSwitch
             if ($svc.Status -ne 'Running') { throw "Dienst laeuft nicht: $($svc.Status)" }
@@ -138,6 +158,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "wgas install: Exitcode $LASTEXITCODE" }
           Invoke-Msi '/i' 'msi-takeover.log'; Assert-Installed
           Invoke-Msi '/x' 'msi-uninstall2.log'; Assert-Removed
+          'Upgrade von Hand bei laufender Oberflaeche'
+          Invoke-Msi '/i' 'msi-install3.log'; Assert-Installed
+          $null = Start-Gui
+          Invoke-Msi '/i' 'msi-upgrade.log' $upd; Assert-Installed
+          Stop-Gui
+          Invoke-Msi '/x' 'msi-uninstall3.log' $upd; Assert-Removed
+          'Update aus der Oberflaeche (wie wgas update: Dienst aus, Programme in *.old umbenannt)'
+          Invoke-Msi '/i' 'msi-install4.log'; Assert-Installed
+          $gui = Start-Gui
+          Stop-Service WgAutoSwitch
+          Rename-Item "$prog\wgas.exe" 'wgas.exe.old'
+          Rename-Item "$prog\wgas-gui.exe" 'wgas-gui.exe.old'
+          Invoke-Msi '/i' 'msi-inapp.log' $upd 'MSIRESTARTMANAGERCONTROL=Disable WGAS_INAPP_UPDATE=1'
+          Assert-Installed
+          if ($gui.HasExited) { throw 'Das Update hat die laufende Oberflaeche beendet' }
+          Stop-Gui
+          Invoke-Msi '/x' 'msi-uninstall4.log' $upd; Assert-Removed
           'OK'
 
       - name: Upload MSI logs
