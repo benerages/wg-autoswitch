@@ -91,7 +91,7 @@ winget install benerages.WgAutoSwitch
 
 Configuration, rules and tunnels in `%ProgramData%\WgAutoSwitch` are kept.
 
-**Coming from 1.6.x or older:** these versions only accept updates signed by the SignPath Foundation, which never happened, so their *Install update …* cannot install 1.7.0. Install 1.7.0 once by hand with the installer (or winget); it takes over the existing installation, including tunnels and rules. Later updates then work from the tray menu.
+**Coming from 1.6.x or older:** these versions only accept updates signed by the SignPath Foundation, which never happened, so their *Install update …* cannot install 1.7.0 or newer. Install the current version once by hand with the installer (or winget); it takes over the existing installation, including tunnels and rules. Later updates then work from the tray menu.
 
 ### Uninstall
 
@@ -120,6 +120,7 @@ Updating WireGuard needs no action.
 - List of all tunnels with status and bytes received/sent
 - Connect/disconnect by button, double-click or tray menu
 - Import from file (e.g. the OPNsense *Peer generator*) or from the clipboard; built-in editor; remove
+- The editor never shows keys: `PrivateKey` and each peer's `PresharedKey` appear as `(hidden)` and are kept when you save. To change a key, replace `(hidden)` with the new one.
 - Private keys are stored only in `%ProgramData%\WgAutoSwitch\tunnels` (SYSTEM and Administrators), encrypted with DPAPI in machine scope as `<name>.conf.dpapi`, the same format WireGuard for Windows uses for its own tunnels. Plaintext `.conf` files from version 1.5.2 and older are converted when you update. After a clipboard import the clipboard is cleared, and after a file import the editor offers to securely delete the source file.
 
 **Automatic switching**

@@ -1459,6 +1459,168 @@ bool ParseSha256Sums(const char* text, const wchar_t* fileName, wchar_t* hexOut,
     return false;
 }
 
+// =====================================================================================
+// Tunnel-Editor: Schluessel verbergen (siehe common.h)
+namespace {
+// Eine Zeile einer WireGuard-Konfiguration: Abschnitt "[...]" oder "Schluessel = Wert" (Wert ohne Kommentar).
+struct ConfLine {
+    enum Kind { Other, Interface, Peer, OtherSection, KeyValue } kind;
+    const wchar_t* key;
+    int keyLen;
+    const wchar_t* val;   // erstes Zeichen des Werts (getrimmt)
+    int valLen;
+};
+
+bool IsBlank(wchar_t c) { return c == L' ' || c == L'\t'; }
+
+bool EqKey(const ConfLine& l, const wchar_t* name) {
+    const int n = StrLen(name);
+    if (l.keyLen != n) return false;
+    for (int i = 0; i < n; ++i)
+        if (AsciiLower(l.key[i]) != AsciiLower(name[i])) return false;
+    return true;
+}
+
+bool EqVal(const ConfLine& l, const wchar_t* v) {
+    const int n = StrLen(v);
+    return l.valLen == n && wcsncmp(l.val, v, static_cast<size_t>(n)) == 0;
+}
+
+ConfLine ParseConfLine(const wchar_t* b, const wchar_t* e) {
+    ConfLine l = { ConfLine::Other, nullptr, 0, nullptr, 0 };
+    while (b < e && IsBlank(*b)) ++b;
+    while (e > b && (IsBlank(e[-1]) || e[-1] == L'\r')) --e;
+    if (b >= e || *b == L'#') return l;
+    if (*b == L'[') {
+        const int n = static_cast<int>(e - b);
+        auto is = [&](const wchar_t* t) {
+            const int tn = StrLen(t);
+            if (n != tn) return false;
+            for (int i = 0; i < n; ++i) if (AsciiLower(b[i]) != AsciiLower(t[i])) return false;
+            return true;
+        };
+        l.kind = is(L"[interface]") ? ConfLine::Interface : is(L"[peer]") ? ConfLine::Peer : ConfLine::OtherSection;
+        return l;
+    }
+    const wchar_t* eq = b;
+    while (eq < e && *eq != L'=') ++eq;
+    if (eq >= e) return l;
+    const wchar_t* ke = eq;
+    while (ke > b && IsBlank(ke[-1])) --ke;
+    const wchar_t* v = eq + 1;
+    while (v < e && IsBlank(*v)) ++v;
+    const wchar_t* ve = v;
+    while (ve < e && *ve != L'#') ++ve;
+    while (ve > v && IsBlank(ve[-1])) --ve;
+    l.kind = ConfLine::KeyValue;
+    l.key = b;
+    l.keyLen = static_cast<int>(ke - b);
+    l.val = v;
+    l.valLen = static_cast<int>(ve - v);
+    return l;
+}
+
+// Ruft fn(zeilenanfang, zeilenende_ohne_lf, peerIndex, ConfLine) fuer jede Zeile auf; peerIndex = -1 ausserhalb
+// von [Peer], -2 in [Interface].
+template <typename Fn> void ForEachConfLine(const wchar_t* text, Fn fn) {
+    int section = -3, peer = -1;
+    for (const wchar_t* p = text; *p;) {
+        const wchar_t* e = p;
+        while (*e && *e != L'\n') ++e;
+        const ConfLine l = ParseConfLine(p, e);
+        if (l.kind == ConfLine::Interface) section = -2;
+        else if (l.kind == ConfLine::Peer) section = ++peer;
+        else if (l.kind == ConfLine::OtherSection) section = -3;
+        fn(p, e, section, l);
+        p = *e ? e + 1 : e;
+    }
+}
+
+void AppendN(wchar_t* out, size_t cap, size_t& o, const wchar_t* src, size_t n) {
+    for (size_t i = 0; i < n && o + 1 < cap; ++i) out[o++] = src[i];
+    out[o] = 0;
+}
+
+} // namespace
+
+// Ersetzt PrivateKey und die PresharedKeys (nur bei Peers mit PublicKey) durch "(hidden)" und merkt sich die
+// Werte. Rueckgabe: neuer Text (HeapAlloc) oder nullptr.
+wchar_t* HideTunnelKeys(const wchar_t* text, HiddenKeys& k) {
+    ZeroBytes(&k, sizeof k);
+    ForEachConfLine(text, [&](const wchar_t*, const wchar_t*, int section, const ConfLine& l) {
+        if (l.kind != ConfLine::KeyValue || l.valLen <= 0 || l.valLen >= kHiddenKeyChars || EqVal(l, kHiddenKey)) return;
+        if (section == -2 && EqKey(l, L"PrivateKey")) {
+            StrCopy(k.priv, static_cast<size_t>(l.valLen) + 1, l.val);
+        } else if (section >= 0 && section < kHiddenMaxPeers) {
+            if (EqKey(l, L"PublicKey")) StrCopy(k.peerPub[section], static_cast<size_t>(l.valLen) + 1, l.val);
+            else if (EqKey(l, L"PresharedKey")) StrCopy(k.peerPsk[section], static_cast<size_t>(l.valLen) + 1, l.val);
+            if (section + 1 > k.nPeers) k.nPeers = section + 1;
+        }
+    });
+    const size_t cap = wcslen(text) + 64 * 8 + 1;
+    wchar_t* out = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, cap * sizeof(wchar_t)));
+    if (!out) return nullptr;
+    size_t o = 0;
+    out[0] = 0;
+    ForEachConfLine(text, [&](const wchar_t* b, const wchar_t* e, int section, const ConfLine& l) {
+        bool hide = false;
+        if (l.kind == ConfLine::KeyValue && l.valLen > 0 && l.valLen < kHiddenKeyChars && !EqVal(l, kHiddenKey)) {
+            if (section == -2 && EqKey(l, L"PrivateKey")) hide = true;
+            else if (section >= 0 && section < kHiddenMaxPeers && EqKey(l, L"PresharedKey") && k.peerPub[section][0]) hide = true;
+        }
+        if (hide) {
+            AppendN(out, cap, o, b, static_cast<size_t>(l.val - b));
+            AppendN(out, cap, o, kHiddenKey, _countof(kHiddenKey) - 1);
+            const wchar_t* rest = l.val + l.valLen;
+            AppendN(out, cap, o, rest, static_cast<size_t>(e - rest));
+        } else {
+            AppendN(out, cap, o, b, static_cast<size_t>(e - b));
+        }
+        if (*e) AppendN(out, cap, o, L"\n", 1);
+    });
+    return out;
+}
+
+// Setzt fuer jedes "(hidden)" den gemerkten Schluessel wieder ein. PresharedKeys werden ueber den PublicKey
+// ihres Peers zugeordnet (Reihenfolge der Peers darf sich aendern). Rueckgabe: neuer Text (HeapAlloc),
+// nullptr bei Speichermangel; unknown = true, wenn ein "(hidden)" keinem gemerkten Schluessel zuzuordnen ist.
+wchar_t* RestoreTunnelKeys(const wchar_t* text, const HiddenKeys& k, bool& unknown) {
+    unknown = false;
+    wchar_t pubs[kHiddenMaxPeers][kHiddenKeyChars] = {};
+    ForEachConfLine(text, [&](const wchar_t*, const wchar_t*, int section, const ConfLine& l) {
+        if (l.kind == ConfLine::KeyValue && section >= 0 && section < kHiddenMaxPeers && EqKey(l, L"PublicKey") &&
+            l.valLen > 0 && l.valLen < kHiddenKeyChars)
+            StrCopy(pubs[section], static_cast<size_t>(l.valLen) + 1, l.val);
+    });
+    const size_t cap = wcslen(text) + static_cast<size_t>(kHiddenMaxPeers + 1) * kHiddenKeyChars + 1;
+    wchar_t* out = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, cap * sizeof(wchar_t)));
+    if (!out) return nullptr;
+    size_t o = 0;
+    out[0] = 0;
+    ForEachConfLine(text, [&](const wchar_t* b, const wchar_t* e, int section, const ConfLine& l) {
+        const wchar_t* real = nullptr;
+        if (l.kind == ConfLine::KeyValue && EqVal(l, kHiddenKey)) {
+            if (section == -2 && EqKey(l, L"PrivateKey")) {
+                real = k.priv[0] ? k.priv : nullptr;
+            } else if (section >= 0 && EqKey(l, L"PresharedKey")) {
+                for (int i = 0; section < kHiddenMaxPeers && pubs[section][0] && i < k.nPeers && !real; ++i)
+                    if (k.peerPsk[i][0] && StrEq(k.peerPub[i], pubs[section])) real = k.peerPsk[i];
+            }
+            if (!real) unknown = true;
+        }
+        if (real) {
+            AppendN(out, cap, o, b, static_cast<size_t>(l.val - b));
+            AppendN(out, cap, o, real, wcslen(real));
+            const wchar_t* rest = l.val + l.valLen;
+            AppendN(out, cap, o, rest, static_cast<size_t>(e - rest));
+        } else {
+            AppendN(out, cap, o, b, static_cast<size_t>(e - b));
+        }
+        if (*e) AppendN(out, cap, o, L"\n", 1);
+    });
+    return out;
+}
+
 const wchar_t* NativeArch() {
     USHORT process = 0, native = 0;
     if (IsWow64Process2(GetCurrentProcess(), &process, &native) && native == IMAGE_FILE_MACHINE_ARM64) return L"arm64";

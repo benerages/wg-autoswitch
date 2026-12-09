@@ -14,11 +14,19 @@ struct Form {
 };
 
 struct TunnelForm {
-    bool    isNew;
-    bool    fromClipboard;
-    DWORD   clipSeq;
-    wchar_t sourceFile[MAX_PATH];
+    bool       isNew;
+    bool       fromClipboard;
+    DWORD      clipSeq;
+    wchar_t    sourceFile[MAX_PATH];
+    HiddenKeys keys;
 };
+
+void FreeSecret(wchar_t*& p) {
+    if (!p) return;
+    SecureZeroMemory(p, wcslen(p) * sizeof(wchar_t));
+    HeapFree(GetProcessHeap(), 0, p);
+    p = nullptr;
+}
 
 HWND CreateForm(Form& f, HWND owner, const wchar_t* title, int w, int h) {
     RECT rc = { 0, 0, S(w), S(h) };
@@ -133,12 +141,23 @@ bool TunnelFormOk(Form& f) {
     }
 
     HANDLE heap = GetProcessHeap();
-    wchar_t* text = static_cast<wchar_t*>(HeapAlloc(heap, 0, (static_cast<size_t>(len) + 1) * sizeof(wchar_t)));
-    char* utf8 = static_cast<char*>(HeapAlloc(heap, 0, static_cast<size_t>(len) * 3 + 1));
+    wchar_t* shown = static_cast<wchar_t*>(HeapAlloc(heap, 0, (static_cast<size_t>(len) + 1) * sizeof(wchar_t)));
+    if (!shown) { Msg(h, T(L"Nicht genug Speicher."), MB_ICONERROR); return false; }
+    GetWindowTextW(edit, shown, len + 1);
+    bool unknownKey = false;
+    wchar_t* text = RestoreTunnelKeys(shown, tf.keys, unknownKey);   // "(hidden)" -> gemerkte Schluessel
+    FreeSecret(shown);
+    if (text && unknownKey) {
+        FreeSecret(text);
+        Msg(h, T(L"Ein Schlüssel steht auf (hidden), lässt sich aber keinem gespeicherten Schlüssel zuordnen (zum Beispiel, weil der PublicKey des Peers geändert wurde). Bitte diesen Schlüssel neu eintragen."),
+            MB_ICONWARNING);
+        return false;
+    }
+    const int fullLen = text ? StrLen(text) : 0;
+    char* utf8 = text ? static_cast<char*>(HeapAlloc(heap, 0, static_cast<size_t>(fullLen) * 3 + 1)) : nullptr;
     bool ok = false;
     if (text && utf8) {
-        GetWindowTextW(edit, text, len + 1);
-        const int bytes = WideCharToMultiByte(CP_UTF8, 0, text, len, utf8, len * 3, nullptr, nullptr);
+        const int bytes = WideCharToMultiByte(CP_UTF8, 0, text, fullLen, utf8, fullLen * 3, nullptr, nullptr);
         // Arbeitskopie im geschuetzten Tunnelordner (nur SYSTEM/Admins, keine Reparse-Points), dann importieren.
         wchar_t dir[MAX_PATH], path[MAX_PATH];
         const bool pathsOk = FormatExact(dir, _countof(dir), L"%ls\\edit", g_paths.tunDir) &&
@@ -161,8 +180,8 @@ bool TunnelFormOk(Form& f) {
                 if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
             }
         }
-        SecureZeroMemory(text, (static_cast<size_t>(len) + 1) * sizeof(wchar_t));
-        SecureZeroMemory(utf8, static_cast<size_t>(len) * 3 + 1);
+        SecureZeroMemory(text, (static_cast<size_t>(fullLen) + 1) * sizeof(wchar_t));
+        SecureZeroMemory(utf8, static_cast<size_t>(fullLen) * 3 + 1);
         if (wrote) {
             // wgas import verschluesselt die Konfiguration (DPAPI, .conf.dpapi) und installiert den Tunneldienst.
             wchar_t exe[MAX_PATH], cmd[MAX_PATH * 2 + 64];
@@ -190,6 +209,7 @@ bool TunnelFormOk(Form& f) {
     if (text) HeapFree(heap, 0, text);
     if (utf8) HeapFree(heap, 0, utf8);
     if (!ok) return false;
+    SecureZeroMemory(&tf.keys, sizeof tf.keys);
 
     // Privaten Schluessel nur dann aus der Zwischenablage loeschen, wenn er dort noch unveraendert steht.
     if (tf.fromClipboard && GetClipboardSequenceNumber() == tf.clipSeq && OpenClipboard(h)) {
@@ -408,10 +428,12 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
             SuggestName(arg, name);
         }
     }
-    wchar_t* crlf = text ? ToCrLf(text) : nullptr;
+    wchar_t* full = text ? ToCrLf(text) : nullptr;
+    wchar_t* crlf = full ? HideTunnelKeys(full, tf.keys) : nullptr;   // Schluessel nicht anzeigen
     const bool noMem = text && !crlf;
-    if (text) { SecureZeroMemory(text, wcslen(text) * sizeof(wchar_t)); HeapFree(heap, 0, text); }
-    if (noMem) { Msg(nullptr, T(L"Nicht genug Speicher."), MB_ICONERROR); return 1; }
+    FreeSecret(full);
+    FreeSecret(text);
+    if (noMem) { SecureZeroMemory(&tf.keys, sizeof tf.keys); Msg(nullptr, T(L"Nicht genug Speicher."), MB_ICONERROR); return 1; }
 
     Form f;
     ZeroBytes(&f, sizeof f);
@@ -421,7 +443,8 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
     wchar_t title[96];
     FormatBuf(title, _countof(title), tf.isNew ? T(L"Tunnel importieren – %ls") : T(L"Tunnel bearbeiten – %ls"), kTitle);
     if (!CreateForm(f, nullptr, title, 620, 560)) {
-        if (crlf) { SecureZeroMemory(crlf, wcslen(crlf) * sizeof(wchar_t)); HeapFree(heap, 0, crlf); }
+        FreeSecret(crlf);
+        SecureZeroMemory(&tf.keys, sizeof tf.keys);
         return 1;
     }
     HWND h = f.hwnd;
@@ -434,17 +457,18 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
                     ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
                     IDC_F_TEXT, WS_EX_CLIENTEDGE);
     SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_mono), TRUE);
-    MoveWindow(edit, S(12), S(46), S(596), S(420), FALSE);
-    if (crlf) { SecureZeroMemory(crlf, wcslen(crlf) * sizeof(wchar_t)); HeapFree(heap, 0, crlf); }
+    MoveWindow(edit, S(12), S(46), S(596), S(396), FALSE);
+    FreeSecret(crlf);
     HWND hint = Ctl(h, L"STATIC",
-                    T(L"Die Konfiguration wird verschlüsselt (DPAPI) im geschützten Ordner gespeichert (nur SYSTEM/Administratoren). Für einen Kill-Switch AllowedIPs = 0.0.0.0/0, ::/0 verwenden."),
+                    T(L"Private Schlüssel werden als (hidden) angezeigt und beim Speichern beibehalten; zum Ändern den neuen Schlüssel eintragen. Die Konfiguration wird verschlüsselt (DPAPI) im geschützten Ordner gespeichert (nur SYSTEM/Administratoren). Für einen Kill-Switch AllowedIPs = 0.0.0.0/0, ::/0 verwenden."),
                     SS_LEFT, IDC_F_HINT);
-    MoveWindow(hint, S(12), S(474), S(596), S(36), FALSE);
+    MoveWindow(hint, S(12), S(450), S(596), S(60), FALSE);
     HWND ok = Ctl(h, WC_BUTTONW, T(L"Speichern"), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
     HWND cancel = Ctl(h, WC_BUTTONW, T(L"Abbrechen"), BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
     MoveWindow(ok, S(418), S(520), S(92), S(28), FALSE);
     MoveWindow(cancel, S(516), S(520), S(92), S(28), FALSE);
     const bool saved = RunForm(f, nullptr, tf.isNew ? IDC_F_NAME : IDC_F_TEXT);
+    SecureZeroMemory(&tf.keys, sizeof tf.keys);
     return saved ? 0 : 1;
 }
 
