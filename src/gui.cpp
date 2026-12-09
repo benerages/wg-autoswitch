@@ -39,6 +39,24 @@ HANDLE     g_stateEv[2];
 HANDLE     g_mutex;
 UpdateInfo g_upd;
 bool       g_updChecking, g_updDownloading, g_cmdBusy;
+bool       g_statusQueued;               // Refresh waehrend einer laufenden Abfrage: danach erneut abfragen (L1)
+ULONGLONG  g_statusSince;                // Start der laufenden Abfrage (GetTickCount64)
+bool       g_applyPending;               // ein "setconfig"-Lauf steht aus: Bearbeiten gesperrt
+bool       g_haveStatus;                 // mindestens eine Statusabfrage ist abgeschlossen
+bool       g_statusInFlight;             // Statusabfrage angefordert, Ergebnis steht noch aus
+int        g_busyCount;                  // aufeinanderfolgende Antworten "Dienst beschaeftigt"
+bool       g_lastPortal, g_lastCaptiveTo; // letzter bekannter Stand (Hinweise nur bei steigender Flanke)
+bool       g_iconic;                     // Hauptfenster minimiert
+int        g_balloon;                    // letzter Tray-Hinweis: 0 keiner, 1 Update, 2 Captive Portal
+
+// Hintergrund-Threads: Handles bleiben bis zum Ende bzw. bis zur Meldung erhalten (sauberes Beenden).
+HANDLE     g_quitEv;                     // manuell zurueckgesetzt: Programmende / Abbruch fuer alle Threads
+HANDLE     g_statusWake;                 // automatisch zurueckgesetzt: neue Statusabfrage anfordern
+HANDLE     g_statusThread, g_checkThread, g_dlThread, g_cmdThread;
+
+// Tunnelnamen der Eintraege im zuletzt aufgebauten Tray-Menue (ID_TRAY_TUNNEL0 + i).
+wchar_t    g_trayTun[kMaxKnown][kNameLen];
+int        g_trayTunN;
 
 // Ergebnisse der Hintergrund-Threads; der Hauptthread liest sie erst nach der Meldung.
 UpdateInfo g_updTmp;
@@ -49,8 +67,15 @@ struct CmdWork {
     wchar_t rsp[512];
 };
 
-// Admin-Aktionen per UAC. Ende wird ueber einen Threadpool-Wait gemeldet.
-enum class Op { None, Generic, SetConfig, Update };
+// Ergebnis einer Statusabfrage aus dem Status-Thread (m.connected/err/installed sind gesetzt).
+struct StatusResult {
+    StatusModel m;
+    wchar_t     rsp[kPipeRspChars];   // Rohantwort (nur im Status-Thread benutzt)
+};
+constexpr int kMaxBusy = 3;          // so oft "beschaeftigt" hintereinander, bevor "nicht erreichbar" gilt
+
+// Admin-Aktionen per UAC. Ende wird ueber einen Threadpool-Wait gemeldet (Ersatz: Abfrage per Timer).
+enum class Op { None, Generic, Install, SetConfig, Update };
 struct Pending {
     HANDLE  process;
     HANDLE  wait;
@@ -58,8 +83,12 @@ struct Pending {
     wchar_t tmp[MAX_PATH];
 };
 Pending g_pending[4];
+// Temporaere config.ini eines setconfig-Laufs, dessen Ende nicht ueberwacht werden kann: wird nach
+// TIMER_ORPHAN (der Prozess liest die Datei gleich nach dem Start) oder beim Beenden geloescht.
+wchar_t g_orphanTmp[MAX_PATH];
 
 constexpr int kNavW    = 240;
+constexpr int kNetCards = 3;     // Karten unter "Aktuelles Netz"; weitere Netze als "+N weitere"
 constexpr int kTunRowH = 60, kTunActH = 48;
 
 bool    g_built;
@@ -77,7 +106,6 @@ const int kRuleIds[]   = { IDC_DEFLBL, IDC_DEFAULT, IDC_RULES, IDC_RNEW, IDC_TRU
 const int kDetailIds[] = { IDC_RDEL, IDC_L_NAME, IDC_F_NAME, IDC_L_TYPE, IDC_F_TYPE, IDC_L_SSID, IDC_F_SSID,
                            IDC_L_BSSID, IDC_F_BSSID, IDC_L_MAC, IDC_F_MAC, IDC_L_DNS, IDC_F_DNS, IDC_L_TUNNEL, IDC_F_TUNNEL };
 const int kOptIds[]    = { IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE };
-const int kBarIds[]    = { IDC_DISCARD, IDC_APPLY };
 const int kLogIds[]    = { IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN };
 
 const IfKind kKinds[4] = { IfKind::Ethernet, IfKind::Wifi, IfKind::Mobile, IfKind::Other };
@@ -110,9 +138,10 @@ bool AutostartEnabled() {
     return RegGetValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, RRF_RT_REG_SZ, nullptr, v, &cb) == ERROR_SUCCESS;
 }
 
-void SetAutostart(bool on) {
+bool SetAutostart(bool on) {
     HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+    bool ok = false;
     if (on) {
         wchar_t exe[MAX_PATH], cmd[MAX_PATH + 32];
         bool haveExe = false;
@@ -124,13 +153,15 @@ void SetAutostart(bool on) {
             haveExe = n > 0 && n < MAX_PATH;
         }
         if (haveExe && FormatExact(cmd, _countof(cmd), L"\"%ls\" --tray", exe)) {
-            RegSetValueExW(k, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd),
-                           static_cast<DWORD>((wcslen(cmd) + 1) * sizeof(wchar_t)));
+            ok = RegSetValueExW(k, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd),
+                                static_cast<DWORD>((wcslen(cmd) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
         }
     } else {
-        RegDeleteValueW(k, kRunValue);
+        const LSTATUS rc = RegDeleteValueW(k, kRunValue);
+        ok = rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND;
     }
     RegCloseKey(k);
+    return ok;
 }
 
 void FirstRunDefaults() {
@@ -146,17 +177,34 @@ void FirstRunDefaults() {
     RegCloseKey(k);
 }
 
+// M21: "wgas setconfig" loescht seine Quelldatei nicht; die Oberflaeche raeumt sie nach dem Ende
+// des Admin-Prozesses (Erfolg, Fehler oder UAC-Abbruch) selbst weg.
 void CleanupOpTemp(Op op, const wchar_t* tmp) {
     if (!tmp || !tmp[0]) return;
     if (op == Op::SetConfig) DeleteFileW(tmp);
     else if (op == Op::Update) CleanupUpdateDir(tmp);
 }
 
+void DeleteOrphanTmp() {
+    if (g_orphanTmp[0]) DeleteFileW(g_orphanTmp);
+    g_orphanTmp[0] = 0;
+    if (g_main) KillTimer(g_main, TIMER_ORPHAN);
+}
+
 VOID CALLBACK OnElevatedDone(PVOID ctx, BOOLEAN) {
     PostMessageW(g_main, WM_APP_ELEVDONE, reinterpret_cast<WPARAM>(ctx), 0);
 }
 
+// Startet exe per UAC. true nur, wenn der Prozess laeuft UND sein Ende gemeldet wird (WM_APP_ELEVDONE):
+// ueber einen Threadpool-Wait oder, falls der nicht angelegt werden kann, ueber TIMER_PENDING.
 bool RunElevated(HWND owner, const wchar_t* exe, const wchar_t* params, int show, Op op, const wchar_t* tmp = nullptr) {
+    Pending* slot = nullptr;
+    for (Pending& p : g_pending) if (!p.process) { slot = &p; break; }
+    if (!slot) {   // vor dem Start pruefen: einen Prozess, dessen Ende niemand meldet, gar nicht erst starten
+        Msg(owner, T(L"Es laufen bereits mehrere Admin-Aktionen. Bitte warte, bis sie fertig sind."), MB_ICONWARNING);
+        CleanupOpTemp(op, tmp);
+        return false;
+    }
     SHELLEXECUTEINFOW sei;
     ZeroMemory(&sei, sizeof sei);
     sei.cbSize = sizeof sei;
@@ -167,49 +215,57 @@ bool RunElevated(HWND owner, const wchar_t* exe, const wchar_t* params, int show
     sei.lpParameters = params;
     sei.nShow = show;
     if (!ShellExecuteExW(&sei)) {
-        if (GetLastError() != ERROR_CANCELLED) Msg(owner, T(L"Die Aktion konnte nicht mit Adminrechten gestartet werden."), MB_ICONERROR);
+        const DWORD e = GetLastError();
+        if (e != ERROR_CANCELLED) {
+            wchar_t why[300], text[400];
+            ErrorText(e, why, _countof(why));
+            FormatBuf(text, _countof(text), T(L"Die Aktion konnte nicht mit Administratorrechten gestartet werden: %ls"), why);
+            Msg(owner, text, MB_ICONERROR);
+        }
         CleanupOpTemp(op, tmp);
         return false;
     }
     if (!sei.hProcess) {
-        CleanupOpTemp(op, tmp);
-        return true;
-    }
-    for (Pending& p : g_pending) {
-        if (p.process) continue;
-        p.process = sei.hProcess;
-        p.op = op;
-        StrCopy(p.tmp, MAX_PATH, tmp ? tmp : L"");
-        if (!RegisterWaitForSingleObject(&p.wait, p.process, OnElevatedDone, &p, INFINITE, WT_EXECUTEONLYONCE)) {
-            CloseHandle(p.process);
-            ZeroBytes(&p, sizeof p);
+        // Ende nicht ueberwachbar. Die temporaere config.ini liest der Prozess gleich nach dem Start:
+        // verzoegert loeschen. Ein Update-Ordner bleibt liegen (die Installation kopiert ihn spaeter).
+        if (op == Op::SetConfig && tmp && tmp[0]) {
+            DeleteOrphanTmp();
+            StrCopy(g_orphanTmp, _countof(g_orphanTmp), tmp);
+            SetTimer(g_main, TIMER_ORPHAN, 60000, nullptr);
         }
-        return true;
+        Msg(owner, T(L"Die Admin-Aktion wurde gestartet, ihr Ende kann aber nicht überwacht werden. Die Anzeige wird erst bei der nächsten Statusabfrage aktualisiert."), MB_ICONWARNING);
+        return false;
     }
-    CloseHandle(sei.hProcess);
+    slot->process = sei.hProcess;
+    slot->op = op;
+    StrCopy(slot->tmp, MAX_PATH, tmp ? tmp : L"");
+    if (!RegisterWaitForSingleObject(&slot->wait, slot->process, OnElevatedDone, slot, INFINITE, WT_EXECUTEONLYONCE)) {
+        slot->wait = nullptr;
+        SetTimer(g_main, TIMER_PENDING, 1000, nullptr);   // Ersatz: Prozessende im Sekundentakt pruefen
+    }
     return true;
 }
 
-void RunWgasElevated(HWND owner, const wchar_t* params, Op op = Op::Generic, const wchar_t* tmp = nullptr) {
+bool RunWgasElevated(HWND owner, const wchar_t* params, Op op = Op::Generic, const wchar_t* tmp = nullptr) {
     wchar_t exe[MAX_PATH], full[1024];
     WgasExe(exe, MAX_PATH);
     if (!FileExists(exe)) {
         CleanupOpTemp(op, tmp);
         Msg(owner, T(L"wgas.exe wurde nicht gefunden (gehört in denselben Ordner wie wgas-gui.exe)."), MB_ICONERROR);
-        return;
+        return false;
     }
     if (!FormatExact(full, _countof(full), L"--gui %ls", params)) {
         CleanupOpTemp(op, tmp);
-        Msg(owner, T(L"Die Aktion konnte nicht mit Adminrechten gestartet werden."), MB_ICONERROR);
-        return;
+        Msg(owner, T(L"Die Aktion konnte nicht mit Administratorrechten gestartet werden."), MB_ICONERROR);
+        return false;
     }
-    RunElevated(owner, exe, full, SW_HIDE, op, tmp);
+    return RunElevated(owner, exe, full, SW_HIDE, op, tmp);
 }
 
 void RunSelfElevated(HWND owner, const wchar_t* params) {
     wchar_t exe[MAX_PATH];
     const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    if (!n || n >= MAX_PATH) { Msg(owner, T(L"Die Aktion konnte nicht mit Adminrechten gestartet werden."), MB_ICONERROR); return; }
+    if (!n || n >= MAX_PATH) { Msg(owner, T(L"Die Aktion konnte nicht mit Administratorrechten gestartet werden."), MB_ICONERROR); return; }
     RunElevated(owner, exe, params, SW_SHOWNORMAL, Op::Generic);
 }
 
@@ -225,11 +281,17 @@ void OpenWireGuardDownload() {
     ShellExecuteW(nullptr, L"open", L"https://www.wireguard.com/install/", nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-void SetUserValue(const wchar_t* name, DWORD type, const void* data, DWORD bytes) {
+bool SetUserValue(const wchar_t* name, DWORD type, const void* data, DWORD bytes) {
     HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kUserKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
-    RegSetValueExW(k, name, 0, type, static_cast<const BYTE*>(data), bytes);
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kUserKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+    const bool ok = RegSetValueExW(k, name, 0, type, static_cast<const BYTE*>(data), bytes) == ERROR_SUCCESS;
     RegCloseKey(k);
+    return ok;
+}
+
+// Meldet eine Einstellung, die nicht gespeichert werden konnte (Registry HKCU\Software\WgAutoSwitch).
+void SettingNotSaved() {
+    Msg(g_main, T(L"Die Einstellung konnte nicht gespeichert werden (Registry nicht beschreibbar)."), MB_ICONWARNING);
 }
 
 bool AutoUpdateEnabled() { return GetUserDword(L"AutoUpdateCheck", 1) != 0; }
@@ -245,18 +307,49 @@ void SelectRule(int i);
 DWORD WINAPI CmdThread(LPVOID param) {
     CmdWork* w = static_cast<CmdWork*>(param);
     const DWORD e = PipeTransact(w->req, w->rsp, _countof(w->rsp));
-    PostMessageW(g_main, WM_APP_CMDDONE, static_cast<WPARAM>(e), reinterpret_cast<LPARAM>(w));
+    // Fenster schon zerstoert oder Warteschlange voll: Arbeitspuffer selbst freigeben.
+    if (!PostMessageW(g_main, WM_APP_CMDDONE, static_cast<WPARAM>(e), reinterpret_cast<LPARAM>(w)))
+        HeapFree(GetProcessHeap(), 0, w);
     return 0;
+}
+
+void CloseThread(HANDLE& h) {
+    if (h) { CloseHandle(h); h = nullptr; }
 }
 
 void OnCommandDone(DWORD e, CmdWork* w) {
     g_cmdBusy = false;
-    if (e != NO_ERROR) {
-        Msg(g_main, T(L"Der Dienst WG-AutoSwitch ist nicht erreichbar."), MB_ICONERROR);
-    } else if (w && StartsWithI(w->rsp, L"ERR\t")) {
-        Msg(g_main, w->rsp + 4, MB_ICONERROR);
+    CloseThread(g_cmdThread);
+    wchar_t text[400];
+    switch (e) {
+    case NO_ERROR:
+        if (w && StartsWithI(w->rsp, L"ERR\t")) Msg(g_main, w->rsp + 4, MB_ICONERROR);
+        break;
+    case ERROR_TIMEOUT:
+        Msg(g_main, T(L"Der Dienst hat nicht rechtzeitig geantwortet. Die Umschaltung läuft womöglich noch – die Anzeige wird aktualisiert, sobald sie fertig ist."), MB_ICONWARNING);
+        break;
+    case ERROR_PIPE_BUSY:
+    case ERROR_SEM_TIMEOUT:
+        Msg(g_main, T(L"Der Dienst ist gerade beschäftigt (er schaltet vermutlich einen Tunnel). Bitte gleich noch einmal versuchen."), MB_ICONWARNING);
+        break;
+    case ERROR_ACCESS_DENIED:
+        Msg(g_main, T(L"Der Dienst hat die Anfrage abgelehnt (Zugriff verweigert)."), MB_ICONERROR);
+        break;
+    case ERROR_SERVICE_NOT_ACTIVE:
+    case ERROR_FILE_NOT_FOUND:
+        Msg(g_main, T(L"Der Dienst WG-AutoSwitch läuft nicht. Starte ihn in der Dienstverwaltung (services.msc) oder installiere ihn neu."), MB_ICONERROR);
+        break;
+    default: {
+        wchar_t why[300];
+        ErrorText(e, why, _countof(why));
+        FormatBuf(text, _countof(text), T(L"Der Dienst WG-AutoSwitch ist nicht erreichbar: %ls"), why);
+        Msg(g_main, text, MB_ICONERROR);
+        break;
+    }
     }
     if (w) HeapFree(GetProcessHeap(), 0, w);
+    UpdateButtons();
+    FlyoutUpdate();
     Refresh();
 }
 
@@ -265,19 +358,27 @@ void UpdateTray(DWORD action) {
     int icon = 0;
     wchar_t tip[128];
     if (!g_m.connected) {
-        icon = 3;
-        FormatBuf(tip, _countof(tip), T(L"%ls – Dienst nicht erreichbar"), kTitle);
+        icon = g_haveStatus ? 3 : 0;
+        if (g_haveStatus) FormatBuf(tip, _countof(tip), T(L"%ls – Dienst nicht erreichbar"), kTitle);
+        else FormatBuf(tip, _countof(tip), L"%ls – %ls", kTitle, T(L"Status wird abgefragt …"));
     } else {
         const bool running = AnyRunning();
-        const bool special = !StrEq(g_m.mode, L"auto") || g_m.captive;
-        icon = running ? 1 : special ? 2 : 0;
-        const wchar_t* modeText = StrEq(g_m.mode, L"paused") ? T(L" (pausiert)")
-                                : StrEq(g_m.mode, L"manual") ? T(L" (manuell)")
-                                : g_m.captive ? T(L" (Captive Portal)") : L"";
-        FormatBuf(tip, _countof(tip), L"%ls – %ls%ls", kTitle, g_m.target[0] ? g_m.target : T(L"kein Tunnel"), modeText);
+        const bool paused = StrEq(g_m.mode, L"paused"), manual = StrEq(g_m.mode, L"manual");
+        const bool special = paused || manual || g_m.captive;
+        // Ein Tunnel ist vorgesehen, laeuft aber nicht: nicht wie ein vertrautes Netz (grau) anzeigen.
+        const bool unprotected = !running && !special && g_m.target[0];
+        icon = running ? 1 : (special || unprotected) ? 2 : 0;
+        if (unprotected) {
+            FormatBuf(tip, _countof(tip), T(L"%ls – nicht verbunden – %ls"), kTitle, g_m.target);
+        } else {
+            const wchar_t* modeText = paused ? T(L" (pausiert)") : manual ? T(L" (manuell)")
+                                    : g_m.captive ? T(L" (Captive Portal)") : L"";
+            FormatBuf(tip, _countof(tip), L"%ls – %ls%ls", kTitle, g_m.target[0] ? g_m.target : T(L"kein Tunnel"), modeText);
+        }
     }
+    if (g_updDownloading) Appendf(tip, _countof(tip), L"\n%ls", T(L"Update wird heruntergeladen …"));
     g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
-    g_nid.hIcon = g_icons[icon];
+    g_nid.hIcon = TrayIcon(icon);
     StrCopy(g_nid.szTip, _countof(g_nid.szTip), tip);
     if (action == NIM_ADD) {
         Shell_NotifyIconW(NIM_ADD, &g_nid);
@@ -286,8 +387,20 @@ void UpdateTray(DWORD action) {
     } else {
         Shell_NotifyIconW(action, &g_nid);
     }
-    SendMessageW(g_main, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(g_icons[icon]));
+    SendMessageW(g_main, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(TrayIcon(icon)));
 }
+
+// Tray-Hinweis (Sprechblase). kind: 1 Update (Klick zeigt den Update-Dialog), 2 Captive Portal (Klick oeffnet das Flyout).
+void ShowBalloon(int kind, const wchar_t* title, const wchar_t* text) {
+    g_balloon = kind;
+    g_nid.uFlags = NIF_INFO;
+    g_nid.dwInfoFlags = NIIF_INFO;
+    StrCopy(g_nid.szInfoTitle, _countof(g_nid.szInfoTitle), title);
+    StrCopy(g_nid.szInfo, _countof(g_nid.szInfo), text);
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+}
+
+bool MainVisible() { return IsWindowVisible(g_main) && !IsIconic(g_main); }
 
 void HideMain() {
     ShowWindow(g_main, SW_HIDE);
@@ -302,7 +415,7 @@ void CheckWireGuardOnStart() {
     if (GetUserDword(L"HideWireGuardNotice", 0)) return;
 
     const wchar_t* head = T(L"WireGuard für Windows ist nicht installiert.");
-    const wchar_t* body = T(L"WG-AutoSwitch schaltet die Tunnel über die offizielle WireGuard-Installation und kann ohne sie nichts tun. Ihre importierten Tunnel bleiben erhalten.");
+    const wchar_t* body = T(L"WG-AutoSwitch schaltet die Tunnel über die offizielle WireGuard-Installation und kann ohne sie nichts tun. Deine importierten Tunnel bleiben erhalten.");
     int button = 0;
     BOOL hide = FALSE;
 
@@ -348,19 +461,21 @@ void SetColumns(HWND lv, const wchar_t* const* titles, const int* widths, int n)
 
 void ShowPrivacyNoticeOnce() {
     if (GetUserDword(L"PrivacyNoticeShown", 0)) return;
-    SetUserDword(L"PrivacyNoticeShown", 1);
+    SetUserDword(L"PrivacyNoticeShown", 1);   // scheitert das, erscheint der Hinweis beim naechsten Start erneut
     wchar_t text[900];
     FormatBuf(text, _countof(text),
-              T(L"WG-AutoSwitch sucht einmal täglich auf GitHub nach einer neuen Version (api.github.com).\n\nÜbertragen werden dabei nur die üblichen Daten einer HTTPS-Anfrage (IP-Adresse, Programmversion) – keine Netz- oder Konfigurationsdaten. Updates werden erst nach Ihrer Bestätigung installiert.\n\nAbschalten: Tray-Menü › Automatisch nach Updates suchen.\nDatenschutz: https://github.com/%ls/blob/master/PRIVACY.md"),
+              T(L"WG-AutoSwitch sucht einmal täglich auf GitHub nach einer neuen Version (api.github.com).\n\nÜbertragen werden dabei nur die üblichen Daten einer HTTPS-Anfrage (IP-Adresse, Programmversion) – keine Netz- oder Konfigurationsdaten. Updates werden erst nach deiner Bestätigung installiert.\n\nAbschalten: Tray-Menü › Automatisch nach Updates suchen.\nDatenschutz: https://github.com/%ls/blob/master/PRIVACY.md"),
               WGAS_REPO_WSTR);
     MessageBoxW(g_main, text, kTitle, MB_OK | MB_ICONINFORMATION);
 }
 
 void ShowAbout() {
-    wchar_t text[600];
+    wchar_t text[1000];
     FormatBuf(text, _countof(text),
               T(L"WG-AutoSwitch %ls\nDienst: %ls\n\nSchaltet WireGuard-Tunnel je nach Netz automatisch.\nhttps://github.com/%ls\n\nLizenz: MIT · geschrieben mit Claude (Anthropic)"),
               WGAS_VERSION_WSTR, g_m.svcVersion[0] ? g_m.svcVersion : L"–", WGAS_REPO_WSTR);
+    Appendf(text, _countof(text), L"\n\n%ls",
+            T(L"WireGuard ist eine eingetragene Marke von Jason A. Donenfeld. WG-AutoSwitch ist nicht mit dem WireGuard-Projekt verbunden."));
     MessageBoxW(g_main, text, kTitle, MB_OK | MB_ICONINFORMATION);
 }
 
@@ -371,9 +486,38 @@ void OpenReleasePage() {
     ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+bool Quitting() { return g_quitEv && WaitForSingleObject(g_quitEv, 0) == WAIT_OBJECT_0; }
+
+// Fragt den Dienst ab (blockiert bis zu ~17 s, daher nie im Fenster-Thread). nullptr bei Speichermangel.
+StatusResult* QueryStatus() {
+    StatusResult* r = static_cast<StatusResult*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(StatusResult)));
+    if (!r) return nullptr;
+    const DWORD e = PipeTransact(L"status", r->rsp, kPipeRspChars);
+    if (e == NO_ERROR) ParseStatus(r->rsp, r->m);
+    else ResetConfig(r->m.cfg);
+    r->m.connected = e == NO_ERROR;
+    r->m.err = e;
+    r->m.installed = r->m.connected || ServiceInstalled();
+    return r;
+}
+
+// Status-Thread: wartet auf g_statusWake (Anforderungen werden zusammengefasst, hoechstens eine Abfrage
+// gleichzeitig) und liefert jedes Ergebnis per WM_APP_STATUS. Endet, sobald g_quitEv gesetzt ist.
+DWORD WINAPI StatusThread(LPVOID) {
+    const HANDLE waits[2] = { g_quitEv, g_statusWake };
+    for (;;) {
+        if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) return 0;
+        StatusResult* r = QueryStatus();
+        if (Quitting() || !PostMessageW(g_main, WM_APP_STATUS, 0, reinterpret_cast<LPARAM>(r))) {
+            if (r) HeapFree(GetProcessHeap(), 0, r);
+            if (Quitting()) return 0;
+        }
+    }
+}
+
 DWORD WINAPI CheckThread(LPVOID manual) {
     const DWORD e = CheckLatest(g_updTmp);
-    PostMessageW(g_main, WM_APP_UPDCHECK, reinterpret_cast<WPARAM>(manual), static_cast<LPARAM>(e));
+    if (!Quitting()) PostMessageW(g_main, WM_APP_UPDCHECK, reinterpret_cast<WPARAM>(manual), static_cast<LPARAM>(e));
     return 0;
 }
 
@@ -382,16 +526,31 @@ DWORD WINAPI DownloadThread(LPVOID param) {
     const DWORD e = DownloadUpdate(*copy, g_updDir, _countof(g_updDir), g_updMsg, _countof(g_updMsg), g_updSigner,
                                    _countof(g_updSigner));
     HeapFree(GetProcessHeap(), 0, copy);
-    PostMessageW(g_main, WM_APP_UPDREADY, 0, static_cast<LPARAM>(e));
+    // Wird das Ergebnis nicht mehr abgeholt (Programmende), den angelegten Update-Ordner selbst loeschen.
+    if (Quitting() || !PostMessageW(g_main, WM_APP_UPDREADY, 0, static_cast<LPARAM>(e))) {
+        if (e == NO_ERROR) CleanupUpdateDir(g_updDir);
+        g_updDir[0] = 0;
+    }
     return 0;
+}
+
+void ShowThreadError(DWORD e) {
+    wchar_t why[300], text[400];
+    ErrorText(e, why, _countof(why));
+    FormatBuf(text, _countof(text), T(L"Die Aktion konnte nicht gestartet werden: %ls"), why);
+    Msg(g_main, text, MB_ICONERROR);
 }
 
 void StartUpdateCheck(bool manual) {
     if (g_updChecking || g_updDownloading) return;
+    CloseThread(g_checkThread);
     g_updChecking = true;
-    HANDLE t = CreateThread(nullptr, 0, CheckThread, reinterpret_cast<LPVOID>(static_cast<INT_PTR>(manual ? 1 : 0)), 0, nullptr);
-    if (t) CloseHandle(t);
-    else g_updChecking = false;
+    g_checkThread = CreateThread(nullptr, 0, CheckThread, reinterpret_cast<LPVOID>(static_cast<INT_PTR>(manual ? 1 : 0)), 0, nullptr);
+    if (!g_checkThread) {
+        const DWORD e = GetLastError();
+        g_updChecking = false;
+        if (manual) ShowThreadError(e);
+    }
 }
 
 void StartUpdateInstall() {
@@ -401,15 +560,19 @@ void StartUpdateInstall() {
         return;
     }
     UpdateInfo* copy = static_cast<UpdateInfo*>(HeapAlloc(GetProcessHeap(), 0, sizeof(UpdateInfo)));
-    if (!copy) return;
+    if (!copy) { ShowThreadError(ERROR_NOT_ENOUGH_MEMORY); return; }
     *copy = g_upd;
+    CloseThread(g_dlThread);
+    g_updDir[0] = 0;
     g_updDownloading = true;
-    StrCopy(g_nid.szTip, _countof(g_nid.szTip), T(L"Update wird heruntergeladen …"));
-    g_nid.uFlags = NIF_TIP | NIF_SHOWTIP;
-    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
-    HANDLE t = CreateThread(nullptr, 0, DownloadThread, copy, 0, nullptr);
-    if (t) CloseHandle(t);
-    else { HeapFree(GetProcessHeap(), 0, copy); g_updDownloading = false; }
+    g_dlThread = CreateThread(nullptr, 0, DownloadThread, copy, 0, nullptr);
+    if (!g_dlThread) {
+        const DWORD e = GetLastError();
+        HeapFree(GetProcessHeap(), 0, copy);
+        g_updDownloading = false;
+        ShowThreadError(e);
+    }
+    UpdateTray(NIM_MODIFY);   // Tooltip zeigt den laufenden Download (UpdateTray beachtet g_updDownloading)
 }
 
 void ShowUpdateDialog() {
@@ -426,15 +589,42 @@ void ShowUpdateDialog() {
     else if (r == IDNO) OpenReleasePage();
 }
 
+// Verstaendliche Ursache eines Fehlers bei der Update-Pruefung bzw. beim Download (mit naechstem Schritt).
+void UpdateErrorText(DWORD e, wchar_t* out, size_t cap) {
+    if ((e & 0xFFFF0000u) == 0xE0020000u) {   // HTTP-Status (siehe update.cpp, HttpGet)
+        const unsigned long status = e & 0xFFFFu;
+        if (status == 403 || status == 429)
+            StrCopy(out, cap, T(L"GitHub begrenzt gerade die Zahl der Anfragen. Bitte später erneut versuchen."));
+        else if (status == 404)
+            StrCopy(out, cap, T(L"Auf GitHub wurde kein Release gefunden."));
+        else
+            FormatBuf(out, cap, T(L"Der Server hat mit HTTP %lu geantwortet. Bitte später erneut versuchen."), status);
+        return;
+    }
+    wchar_t why[300];
+    ErrorText(e, why, _countof(why));
+    switch (e) {
+    case 12002:   // ERROR_WINHTTP_TIMEOUT
+    case 12007:   // ERROR_WINHTTP_NAME_NOT_RESOLVED
+    case 12029:   // ERROR_WINHTTP_CANNOT_CONNECT
+    case 12030:   // ERROR_WINHTTP_CONNECTION_ERROR
+        FormatBuf(out, cap, T(L"Keine Internetverbindung oder GitHub nicht erreichbar. Bitte die Verbindung prüfen. (%ls)"), why);
+        break;
+    default:
+        StrCopy(out, cap, why);
+        break;
+    }
+}
+
 void OnUpdateChecked(bool manual, DWORD e) {
     g_updChecking = false;
-    wchar_t text[400];
+    CloseThread(g_checkThread);
+    wchar_t text[600];
     if (e) {
         if (manual) {
-            if ((e & 0xFFFF0000u) == 0xE0020000u)
-                FormatBuf(text, _countof(text), T(L"Die Update-Prüfung ist fehlgeschlagen (HTTP %lu)."), e & 0xFFFFu);
-            else
-                FormatBuf(text, _countof(text), T(L"Die Update-Prüfung ist fehlgeschlagen (Fehler %lu)."), e);
+            wchar_t why[400];
+            UpdateErrorText(e, why, _countof(why));
+            FormatBuf(text, _countof(text), T(L"Die Update-Prüfung ist fehlgeschlagen: %ls"), why);
             Msg(g_main, text, MB_ICONWARNING);
         }
         return;
@@ -444,7 +634,7 @@ void OnUpdateChecked(bool manual, DWORD e) {
     SetUserValue(L"LastUpdateCheck", REG_QWORD, &now, sizeof now);
     if (!g_upd.available) {
         if (manual) {
-            FormatBuf(text, _countof(text), T(L"Sie verwenden die neueste Version (%ls)."), WGAS_VERSION_WSTR);
+            FormatBuf(text, _countof(text), T(L"Du verwendest die neueste Version (%ls)."), WGAS_VERSION_WSTR);
             Msg(g_main, text);
         }
         return;
@@ -455,15 +645,14 @@ void OnUpdateChecked(bool manual, DWORD e) {
     RegGetValueW(HKEY_CURRENT_USER, kUserKey, L"NotifiedVersion", RRF_RT_REG_SZ, nullptr, notified, &cb);
     if (StrEq(notified, g_upd.tag)) return;
     SetUserValue(L"NotifiedVersion", REG_SZ, g_upd.tag, static_cast<DWORD>((wcslen(g_upd.tag) + 1) * sizeof(wchar_t)));
-    g_nid.uFlags = NIF_INFO;
-    g_nid.dwInfoFlags = NIIF_INFO;
-    StrCopy(g_nid.szInfoTitle, _countof(g_nid.szInfoTitle), T(L"Update verfügbar"));
-    FormatBuf(g_nid.szInfo, _countof(g_nid.szInfo), T(L"WG-AutoSwitch %ls ist verfügbar. Klicken zum Anzeigen."), g_upd.tag);
-    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    wchar_t info[256];
+    FormatBuf(info, _countof(info), T(L"WG-AutoSwitch %ls ist verfügbar. Klicken zum Anzeigen."), g_upd.tag);
+    ShowBalloon(1, T(L"Update verfügbar"), info);
 }
 
 void OnUpdateDownloaded(DWORD e) {
     g_updDownloading = false;
+    CloseThread(g_dlThread);
     UpdateTray(NIM_MODIFY);
     wchar_t text[800];
     if (e == kUpdateUnsigned) {
@@ -474,21 +663,21 @@ void OnUpdateDownloaded(DWORD e) {
         return;
     }
     if (e) {
-        wchar_t code[32];
-        FormatBuf(code, _countof(code), L"%lu", e);
-        FormatBuf(text, _countof(text), T(L"Das Update konnte nicht heruntergeladen oder geprüft werden: %ls"),
-                  g_updMsg[0] ? g_updMsg : code);
+        wchar_t why[400];
+        if (g_updMsg[0]) StrCopy(why, _countof(why), g_updMsg);
+        else UpdateErrorText(e, why, _countof(why));
+        FormatBuf(text, _countof(text), T(L"Das Update konnte nicht heruntergeladen oder geprüft werden: %ls"), why);
         Msg(g_main, text, MB_ICONERROR);
         return;
     }
     wchar_t params[MAX_PATH + 32];
     if (!FormatExact(params, _countof(params), L"update \"%ls\"", g_updDir)) {
         CleanupUpdateDir(g_updDir);
-        FormatBuf(text, _countof(text), T(L"Das Update konnte nicht heruntergeladen oder geprüft werden: %ls"), L"path too long");
+        FormatBuf(text, _countof(text), T(L"Das Update konnte nicht heruntergeladen oder geprüft werden: %ls"), T(L"Pfad zu lang"));
         Msg(g_main, text, MB_ICONERROR);
         return;
     }
-    RunWgasElevated(g_main, params, Op::Update, g_updDir);
+    RunWgasElevated(g_main, params, Op::Update, g_updDir);   // raeumt den Ordner bei einem Fehler selbst auf
 }
 
 void OnUpdateTimer() {
@@ -528,7 +717,7 @@ void RestartGui(const wchar_t* path) {
 }
 
 void ChangeLanguage(const wchar_t* code) {
-    SetLanguageOverride(code);
+    if (!SetLanguageOverride(code)) { SettingNotSaved(); return; }
     InitLanguage(false);
     if (MessageBoxW(g_main, T(L"Die Sprache wird nach einem Neustart der Oberfläche übernommen. Jetzt neu starten?"),
                     kTitle, MB_YESNO | MB_ICONQUESTION) == IDYES)
@@ -536,7 +725,7 @@ void ChangeLanguage(const wchar_t* code) {
 }
 
 void SetThemeChoice(DWORD choice) {
-    SetUserDword(L"Theme", choice);
+    if (!SetUserDword(L"Theme", choice)) { SettingNotSaved(); return; }
     ApplyPalette(WantDark());
     ApplyTheme();
 }
@@ -567,8 +756,14 @@ void FillTunnelChoices(HWND combo, const Config& cfg, bool withNone, const wchar
     if (SendMessageW(combo, CB_GETCURSEL, 0, 0) != sel) SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(sel), 0);
 }
 
+// Dezimaltrennzeichen des Benutzer-Gebietsschemas; nur ',' oder '.' (ParseSeconds versteht beide).
+wchar_t DecimalSep() {
+    wchar_t sep[8] = L"";
+    return GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SDECIMAL, sep, _countof(sep)) > 0 && sep[0] == L',' ? L',' : L'.';
+}
+
 void FormatSeconds(unsigned ms, wchar_t* out, size_t cap) {
-    const wchar_t sep = CurrentLanguage() == Lang::De ? L',' : L'.';
+    const wchar_t sep = DecimalSep();
     unsigned frac = ms % 1000, digits = 3;
     while (frac && frac % 10 == 0) { frac /= 10; --digits; }
     if (frac) FormatBuf(out, cap, L"%u%lc%0*u", ms / 1000, sep, static_cast<int>(digits), frac);
@@ -579,12 +774,14 @@ const wchar_t* ReadRuleFields(HWND h, Config& cfg, int editIndex, Rule& out) {
     Rule r;
     ZeroBytes(&r, sizeof r);
     wchar_t v[kDnsLen];
-    if (!GetText(GetDlgItem(h, IDC_F_NAME), v, kRuleLen) || !IsValidRuleName(v)) return T(L"Name: 1–47 Zeichen aus A–Z, a–z, 0–9, _ . -");
+    if (GetText(GetDlgItem(h, IDC_F_NAME), v, kRuleLen) != TextRes::Ok || !IsValidRuleName(v)) return T(L"Name: 1–47 Zeichen aus A–Z, a–z, 0–9, _ . -");
     for (int i = 0; i < cfg.ruleCount; ++i)
         if (i != editIndex && StrIEq(cfg.rules[i].name, v)) return T(L"Es gibt bereits eine Regel mit diesem Namen.");
     StrCopy(r.name, kRuleLen, v);
     const LRESULT type = SendMessageW(GetDlgItem(h, IDC_F_TYPE), CB_GETCURSEL, 0, 0);
     if (type >= 1 && type <= 4) { r.hasKind = true; r.kind = kKinds[type - 1]; }
+    if (GetWindowTextLengthW(GetDlgItem(h, IDC_F_SSID)) >= kDnsLen) return T(L"SSID: höchstens 32 Byte, ohne Anführungszeichen.");
+    v[0] = 0;
     GetWindowTextW(GetDlgItem(h, IDC_F_SSID), v, kDnsLen);
     if (v[0]) {
         const int utf8 = WideCharToMultiByte(CP_UTF8, 0, v, -1, nullptr, 0, nullptr, nullptr);
@@ -594,15 +791,19 @@ const wchar_t* ReadRuleFields(HWND h, Config& cfg, int editIndex, Rule& out) {
         r.hasSsid = true;
         StrCopy(r.ssid, kSsidLen, v);
     }
-    if (GetText(GetDlgItem(h, IDC_F_BSSID), v, kDnsLen)) {
-        if (!ParseMac(v, r.bssid) || MacIsZero(r.bssid)) return T(L"BSSID: Format aa:bb:cc:dd:ee:ff");
+    TextRes tr = GetText(GetDlgItem(h, IDC_F_BSSID), v, kDnsLen);
+    if (tr != TextRes::Empty) {
+        if (tr == TextRes::TooLong || !ParseMac(v, r.bssid) || MacIsZero(r.bssid)) return T(L"BSSID: Format aa:bb:cc:dd:ee:ff");
         r.hasBssid = true;
     }
-    if (GetText(GetDlgItem(h, IDC_F_MAC), v, kDnsLen)) {
-        if (!ParseMac(v, r.gwMac) || MacIsZero(r.gwMac)) return T(L"Gateway-MAC: Format aa:bb:cc:dd:ee:ff");
+    tr = GetText(GetDlgItem(h, IDC_F_MAC), v, kDnsLen);
+    if (tr != TextRes::Empty) {
+        if (tr == TextRes::TooLong || !ParseMac(v, r.gwMac) || MacIsZero(r.gwMac)) return T(L"Gateway-MAC: Format aa:bb:cc:dd:ee:ff");
         r.hasMac = true;
     }
-    if (GetText(GetDlgItem(h, IDC_F_DNS), v, kDnsLen)) {
+    tr = GetText(GetDlgItem(h, IDC_F_DNS), v, kDnsLen);
+    if (tr == TextRes::TooLong) return T(L"DNS-Suffix: höchstens 255 Zeichen.");
+    if (tr == TextRes::Ok) {
         if (!IsValidDnsSuffix(v)) return T(L"DNS-Suffix: nur A–Z, a–z, 0–9, Punkt und Bindestrich.");
         r.hasDns = true;
         StrCopy(r.dnsSuffix, kDnsLen, v);
@@ -633,7 +834,7 @@ bool RuleValid(const Config& c, int i) {
 }
 
 void MakeUniqueName(Rule& r, const Config& c) {
-    if (!r.name[0]) StrCopy(r.name, kRuleLen, L"regel");
+    if (!r.name[0]) StrCopy(r.name, kRuleLen, T(L"regel"));
     wchar_t base[kRuleLen];
     StrCopy(base, kRuleLen, r.name);
     for (int n = 2; n < 100; ++n) {
@@ -771,12 +972,37 @@ void FillOptions() {
     g_filling = false;
 }
 
+// Bearbeiten der Regeln und Optionen gesperrt: ohne gueltigen Dienststand ist g_m.cfg der Notbetrieb
+// (oder leer) und darf nie als bearbeitbare Konfiguration gelten; waehrend "setconfig" laeuft ebenso.
+bool EditLocked() { return !g_m.connected || !g_m.cfgValid || g_applyPending; }
+
+const wchar_t* LockText() {
+    if (g_applyPending) return T(L"Änderungen werden übernommen …");
+    if (!g_haveStatus) return T(L"Status wird abgefragt …");
+    if (!g_m.connected) return T(L"Bearbeiten gesperrt: Der Dienst ist nicht erreichbar.");
+    if (!g_m.cfgValid)
+        return T(L"Bearbeiten gesperrt: config.ini ist ungültig – angezeigt wird der Notbetrieb, nicht deine Regeln. Datei reparieren (wgas check zeigt den Fehler).");
+    return L"";
+}
+
 void ShowRuleHint() {
-    SetTextIfChanged(Item(IDC_F_HINT),
-                     g_ruleErr[0] ? g_ruleErr
-                     : (g_ruleSel >= 0 ? T(L"Leere Felder gelten als beliebig. Ein vertrautes Netz braucht die Gateway-MAC und dazu DNS-Suffix, SSID oder BSSID.")
-                                       : T(L"Regel links auswählen oder neu anlegen.")));
-    InvalidateRect(Item(IDC_F_HINT), nullptr, TRUE);
+    wchar_t text[700];
+    StrCopy(text, _countof(text),
+            g_ruleErr[0] ? g_ruleErr
+            : (g_ruleSel >= 0 ? T(L"Leere Felder gelten als beliebig. Ein vertrautes Netz braucht die Gateway-MAC und dazu DNS-Suffix, SSID oder BSSID.")
+                              : T(L"Regel links auswählen oder neu anlegen.")));
+    const wchar_t* why = L"";
+    if (!g_ruleErr[0] && !EditLocked() && g_m.nIf > 0 && TrustCandidate(&why) < 0 && why[0]) {
+        Appendf(text, _countof(text), L"\r\n\r\n");
+        Appendf(text, _countof(text), T(L"«Aus aktuellem Netz» ist nicht möglich: %ls."), why);
+    }
+    HWND hint = Item(IDC_F_HINT);
+    wchar_t cur[700];
+    cur[0] = 0;
+    GetWindowTextW(hint, cur, _countof(cur));
+    if (wcscmp(cur, text) == 0) return;
+    SetWindowTextW(hint, text);
+    InvalidateRect(hint, nullptr, TRUE);
 }
 
 void LoadRuleFields(bool force) {
@@ -834,28 +1060,38 @@ void PositionTunActions() {
         x += S(w[i]) + gap;
     }
     const TunInfo& t = g_m.tun[sel];
-    SetTextIfChanged(Item(IDC_CONNECT), t.state == static_cast<int>(TState::Running) ? T(L"Trennen") : T(L"Verbinden"));
-    EnableWindow(Item(IDC_CONNECT), g_m.connected && t.state != static_cast<int>(TState::Missing));
+    SetTextIfChanged(Item(IDC_CONNECT), g_cmdBusy ? T(L"Schaltet …")
+                                        : t.state == static_cast<int>(TState::Running) ? T(L"Trennen") : T(L"Verbinden"));
+    EnableWindow(Item(IDC_CONNECT), g_m.connected && !g_cmdBusy && t.state != static_cast<int>(TState::Missing));
     InvalidateRect(Item(IDC_CONNECT), nullptr, FALSE);
 }
 
 void UpdateButtons() {
     const bool conn = g_m.connected;
+    const bool locked = EditLocked();
     const bool info = g_page == 0 && g_info != 0;
     ShowWindow(Item(IDC_STATUS), info ? SW_SHOW : SW_HIDE);
-    ShowWindow(Item(IDC_INSTALL), (info && WireGuardInstalled() && !g_m.installed) ? SW_SHOW : SW_HIDE);
+    ShowWindow(Item(IDC_INSTALL), (info && g_haveStatus && WireGuardInstalled() && !g_m.installed) ? SW_SHOW : SW_HIDE);
     const bool autoBtn = info && conn && !StrEq(g_m.mode, L"auto");
     ShowWindow(Item(IDC_AUTO), autoBtn ? SW_SHOW : SW_HIDE);
-    SetTextIfChanged(Item(IDC_AUTO), StrEq(g_m.mode, L"paused") ? T(L"Automatik fortsetzen") : T(L"Zurück zur Automatik"));
+    SetTextIfChanged(Item(IDC_AUTO), g_cmdBusy ? T(L"Schaltet …")
+                                     : StrEq(g_m.mode, L"paused") ? T(L"Automatik fortsetzen") : T(L"Zurück zur Automatik"));
+    EnableWindow(Item(IDC_AUTO), !g_cmdBusy);
     PositionTunActions();
     const int r = g_ruleSel;
     const bool full = g_edit.ruleCount >= kMaxRules;
-    EnableWindow(Item(IDC_RUP), r > 0);
-    EnableWindow(Item(IDC_RDOWN), r >= 0 && r + 1 < g_edit.ruleCount);
-    EnableWindow(Item(IDC_RNEW), !full);
-    EnableWindow(Item(IDC_TRUST), !full && conn && g_m.nIf > 0);
-    const bool bar = g_dirty && (g_page == 1 || g_page == 2);
-    for (int id : kBarIds) ShowWindow(Item(id), bar ? SW_SHOW : SW_HIDE);
+    EnableWindow(Item(IDC_RUP), !locked && r > 0);
+    EnableWindow(Item(IDC_RDOWN), !locked && r >= 0 && r + 1 < g_edit.ruleCount);
+    EnableWindow(Item(IDC_RNEW), !locked && !full);
+    EnableWindow(Item(IDC_TRUST), !locked && !full && conn && g_m.nIf > 0 && TrustCandidate(nullptr) >= 0);
+    static const int kEditIds[] = { IDC_DEFAULT, IDC_RDEL, IDC_F_NAME, IDC_F_TYPE, IDC_F_SSID, IDC_F_BSSID, IDC_F_MAC,
+                                    IDC_F_DNS, IDC_F_TUNNEL, IDC_NONET, IDC_CAPTIVE, IDC_DEBOUNCE };
+    for (int id : kEditIds) EnableWindow(Item(id), !locked);
+    // Leiste unten: offene Aenderungen oder Sperrhinweis. Uebernehmen nur ohne Sperre, Verwerfen nicht waehrend setconfig.
+    const bool bar = (g_page == 1 || g_page == 2) && (g_dirty || locked);
+    ShowWindow(Item(IDC_APPLY), bar && g_dirty && !locked ? SW_SHOW : SW_HIDE);
+    ShowWindow(Item(IDC_DISCARD), bar && g_dirty && !g_applyPending ? SW_SHOW : SW_HIDE);
+    if (g_page == 1) ShowRuleHint();
     InvalidateRect(g_main, &g_rcBar, FALSE);
 }
 
@@ -865,6 +1101,9 @@ void UpdateUi() {
     if (!WireGuardInstalled()) {
         info = 1;
         Appendf(s, _countof(s), T(L"WireGuard für Windows fehlt – bitte installieren: https://www.wireguard.com/install/"));
+    } else if (!g_haveStatus) {
+        info = 2;
+        Appendf(s, _countof(s), L"%ls", T(L"Status wird abgefragt …"));
     } else if (!g_m.installed) {
         info = 1;
         Appendf(s, _countof(s), T(L"Der Dienst WG-AutoSwitch ist nicht installiert. Ohne Dienst gibt es keine Automatik."));
@@ -876,8 +1115,8 @@ void UpdateUi() {
         Appendf(s, _countof(s), T(L"Konfiguration ungültig: %ls"), g_m.cfgErr);
     } else if (StrEq(g_m.mode, L"paused")) {
         info = 2;
-        wchar_t t[16];
-        FormatLocalTime(g_m.pausedUntil, t, _countof(t));
+        wchar_t t[32];
+        FormatTimeUi(g_m.pausedUntil, t, _countof(t));
         Appendf(s, _countof(s), T(L"Automatik pausiert bis %ls. Danach entscheidet sie wieder selbst."), t);
     } else if (StrEq(g_m.mode, L"manual")) {
         info = 2;
@@ -909,6 +1148,22 @@ void UpdateUi() {
     if (g_page == 2) InvalidateRect(g_main, nullptr, FALSE);
     UpdateButtons();
 }
+
+// Texte der Seite "Verhalten" bzw. "Regeln", die umbrechen (Layout und Zeichnen muessen dieselben verwenden).
+const wchar_t* OptTitle(int i) {
+    return i == 0 ? T(L"Ohne Netz Tunnel an") : i == 1 ? T(L"Captive Portal abwarten (max. 5 Min.)") : nullptr;
+}
+const wchar_t* OptDesc(int i) {
+    return i == 0 ? T(L"Normalerweise aus: ohne Netz bleibt der Tunnel aus und spart Strom.")
+         : i == 1 ? T(L"Im Hotel oder Zug bleibt der Tunnel bis zur Anmeldung im Browser aus – höchstens 5 Minuten, danach ist er wieder an.")
+                  : T(L"Verhindert Hin- und Herschalten beim Wechsel zwischen Access Points oder beim Andocken.");
+}
+const wchar_t* NetIntro() {
+    return T(L"Diese Merkmale vergleicht der Dienst mit deinen Regeln. «Aus aktuellem Netz» übernimmt sie in eine neue Regel.");
+}
+const wchar_t* DefCardSub() { return T(L"Mobilfunk, Hotspots, offenes WLAN und jedes Netz ohne passende Regel"); }
+int OptDescWidth(int w) { return w - S(18) - S(190); }
+int DefSubWidth(int w) { return w - S(18) - S(370); }
 
 void Layout() {
     RECT rc;
@@ -947,7 +1202,12 @@ void Layout() {
     Move(IDC_TUNLIST, x + 1, ty + 1, w - 2, g_rcTunCard.bottom - ty - 2);
     SetTunRowHeights();
 
-    g_rcDefCard = { x, y0, x + w, y0 + S(64) };
+    {
+        const int subW = DefSubWidth(w);
+        const int subH = subW > 0 ? TextHeight(g_fontSmall, subW, DefCardSub()) : 0;
+        const int defH = S(32) + subH + S(10);
+        g_rcDefCard = { x, y0, x + w, y0 + (defH > S(64) ? defH : S(64)) };
+    }
     Move(IDC_DEFAULT, x + w - S(16) - S(190), y0 + S(16), S(190), S(240));
     Move(IDC_DEFLBL, x + w - S(16) - S(190) - S(10) - S(130), y0 + S(22), S(130), S(20));
     const int cy = g_rcDefCard.bottom + S(12), ch = g_rcBar.top - S(12) - cy;
@@ -980,14 +1240,26 @@ void Layout() {
     const int hintH = delY - S(8) - fy - S(4);
     Move(IDC_F_HINT, dx, fy + S(4), dw, hintH > S(40) ? hintH : S(40));
 
-    for (int i = 0; i < 3; ++i) g_rcOptRows[i] = { x, y0 + i * S(68), x + w, y0 + (i + 1) * S(68) };
-    g_rcOptCard = { x, y0, x + w, y0 + 3 * S(68) };
+    {
+        int oy = y0;
+        const int descW = OptDescWidth(w);
+        for (int i = 0; i < 3; ++i) {
+            const int dh = descW > 0 ? TextHeight(g_fontSmall, descW, OptDesc(i)) : 0;
+            const int rh = S(34) + dh + S(12);
+            g_rcOptRows[i] = { x, oy, x + w, oy + (rh > S(68) ? rh : S(68)) };
+            oy = g_rcOptRows[i].bottom;
+        }
+    }
+    g_rcOptCard = { x, y0, x + w, g_rcOptRows[2].bottom };
     const int cbx = x + w - S(18) - S(24);
     Move(IDC_NONET, cbx, g_rcOptRows[0].top + S(22), S(24), S(24));
     Move(IDC_CAPTIVE, cbx, g_rcOptRows[1].top + S(22), S(24), S(24));
     Move(IDC_DEBLBL, x + S(18), g_rcOptRows[2].top + S(12), w - S(260), S(20));
     Move(IDC_DEBOUNCE, x + w - S(18) - S(80) - S(8) - S(70), g_rcOptRows[2].top + S(18), S(70), S(30));
-    g_rcNetHead = { x, g_rcOptCard.bottom + S(18), x + w, g_rcOptCard.bottom + S(18) + S(54) };
+    {
+        const int ih = TextHeight(g_font, w, NetIntro());
+        g_rcNetHead = { x, g_rcOptCard.bottom + S(18), x + w, g_rcOptCard.bottom + S(18) + S(32) + (ih > S(22) ? ih : S(22)) };
+    }
     g_rcNetCard = { x, g_rcNetHead.bottom + S(10), x + w, g_rcBar.top - S(12) };
 
     Move(IDC_LOG_OPEN, x + w - S(240), top + S(8), S(240), bh);
@@ -1014,7 +1286,7 @@ void Layout() {
 
 void PaintNetCards(HDC dc) {
     const RECT area = g_rcNetCard;
-    const int n = g_m.nIf ? (g_m.nIf < 3 ? g_m.nIf : 3) : 1;
+    const int n = g_m.nIf ? (g_m.nIf < kNetCards ? g_m.nIf : kNetCards) : 1;
     const int cw = (area.right - area.left - (n - 1) * S(12)) / n;
     const int ch = S(176) < area.bottom - area.top ? S(176) : area.bottom - area.top;
     for (int k = 0; k < n; ++k) {
@@ -1022,7 +1294,9 @@ void PaintNetCards(HDC dc) {
         FillRound(dc, c, S(8), fc::Surface, fc::Border);
         RECT r = { c.left + S(16), c.top + S(12), c.right - S(16), c.top + S(36) };
         if (!g_m.nIf) {
-            DrawTextIn(dc, g_font, fc::Text2, r, g_m.connected ? T(L"Kein Netz verbunden.") : T(L"Dienst nicht erreichbar."), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextIn(dc, g_font, fc::Text2, r,
+                       g_m.connected ? T(L"Kein Netz verbunden.") : g_haveStatus ? T(L"Dienst nicht erreichbar.") : T(L"Status wird abgefragt …"),
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             break;
         }
         const IfInfo& f = g_m.ifs[k];
@@ -1086,18 +1360,19 @@ void PaintMain(HDC dc, const RECT& client) {
         }
         FillRound(dc, g_rcTunCard, S(8), fc::Surface, fc::Border);
         if (g_m.nTun == 0) {
+            // Ohne Verbindung zum Dienst sind die Tunnel unbekannt: nicht wie "keine Tunnel" aussehen lassen.
+            const wchar_t* empty = !g_haveStatus ? T(L"Status wird abgefragt …")
+                                 : !g_m.connected ? T(L"Dienst nicht erreichbar – die installierten Tunnel können gerade nicht angezeigt werden.")
+                                 : T(L"Noch kein Tunnel. Importiere eine WireGuard-Konfiguration (.conf) oder füge sie aus der Zwischenablage ein.");
             r = { g_rcTunCard.left + S(18), g_rcTunCard.top + S(16), g_rcTunCard.right - S(18), g_rcTunCard.top + S(80) };
-            DrawTextIn(dc, g_font, fc::Text2, r,
-                       T(L"Noch kein Tunnel. Importiere eine WireGuard-Konfiguration (.conf) oder füge sie aus der Zwischenablage ein."),
-                       DT_LEFT | DT_WORDBREAK);
+            DrawTextIn(dc, g_font, fc::Text2, r, empty, DT_LEFT | DT_WORDBREAK);
         }
     } else if (g_page == 1) {
         FillRound(dc, g_rcDefCard, S(8), fc::Surface, fc::Border);
         r = { g_rcDefCard.left + S(18), g_rcDefCard.top + S(12), g_rcDefCard.right - S(370), g_rcDefCard.top + S(32) };
         DrawTextIn(dc, g_fontBold, fc::Text, r, T(L"Alle anderen Netze"), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        r = { g_rcDefCard.left + S(18), g_rcDefCard.top + S(32), g_rcDefCard.right - S(370), g_rcDefCard.bottom - S(10) };
-        DrawTextIn(dc, g_fontSmall, fc::Text2, r, T(L"Mobilfunk, Hotspots, offenes WLAN und jedes Netz ohne passende Regel"),
-                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        r = { g_rcDefCard.left + S(18), g_rcDefCard.top + S(32), g_rcDefCard.right - S(370), g_rcDefCard.bottom - S(4) };
+        DrawTextIn(dc, g_fontSmall, fc::Text2, r, DefCardSub(), DT_LEFT | DT_WORDBREAK);
 
         FillRound(dc, g_rcListCard, S(8), fc::Surface, fc::Border);
         r = { g_rcListCard.left + S(14), g_rcListCard.top, g_rcListCard.right - S(14), g_rcListCard.top + S(36) };
@@ -1119,37 +1394,42 @@ void PaintMain(HDC dc, const RECT& client) {
         }
     } else if (g_page == 2) {
         FillRound(dc, g_rcOptCard, S(8), fc::Surface, fc::Border);
-        const wchar_t* titles[] = { T(L"Ohne Netz Tunnel an"), T(L"Captive Portal abwarten"), nullptr };
-        const wchar_t* descs[] = { T(L"Normalerweise aus: ohne Netz bleibt der Tunnel aus und spart Strom."),
-                                   T(L"Im Hotel oder Zug startet der Tunnel erst nach der Anmeldung im Browser."),
-                                   T(L"Verhindert Hin- und Herschalten beim Wechsel zwischen Access Points oder beim Andocken.") };
+        const int dw = OptDescWidth(g_rcOptCard.right - g_rcOptCard.left);
         for (int i = 0; i < 3; ++i) {
             const RECT& row = g_rcOptRows[i];
             if (i > 0) { const RECT line = { row.left + 1, row.top, row.right - 1, row.top + 1 }; FillRectColor(dc, line, fc::Divider); }
-            if (titles[i]) {
+            if (const wchar_t* title = OptTitle(i)) {
                 r = { row.left + S(18), row.top + S(12), row.right - S(80), row.top + S(34) };
-                DrawTextIn(dc, g_font, fc::Text, r, titles[i], DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                DrawTextIn(dc, g_font, fc::Text, r, title, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
-            r = { row.left + S(18), row.top + S(34), row.right - S(260), row.top + S(56) };
-            DrawTextIn(dc, g_fontSmall, fc::Text2, r, descs[i], DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            r = { row.left + S(18), row.top + S(34), row.left + S(18) + dw, row.bottom - S(4) };
+            DrawTextIn(dc, g_fontSmall, fc::Text2, r, OptDesc(i), DT_LEFT | DT_WORDBREAK);
         }
         r = { g_rcOptRows[2].right - S(18) - S(80), g_rcOptRows[2].top + S(18), g_rcOptRows[2].right - S(18), g_rcOptRows[2].top + S(48) };
         DrawTextIn(dc, g_font, fc::Text2, r, T(L"Sekunden"), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         r = { g_rcNetHead.left, g_rcNetHead.top, g_rcNetHead.right, g_rcNetHead.top + S(30) };
         DrawTextIn(dc, g_fontHead, fc::Text, r, T(L"Aktuelles Netz"), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if (g_m.nIf > kNetCards) {   // weitere Netze nicht still weglassen
+            wchar_t more[32];
+            FormatBuf(more, _countof(more), T(L"+%d weitere"), g_m.nIf - kNetCards);
+            DrawTextIn(dc, g_font, fc::Text2, r, more, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
         r = { g_rcNetHead.left, g_rcNetHead.top + S(32), g_rcNetHead.right, g_rcNetHead.bottom };
-        DrawTextIn(dc, g_font, fc::Text2, r, T(L"Diese Merkmale vergleicht der Dienst mit deinen Regeln. «Aus aktuellem Netz» übernimmt sie in eine neue Regel."),
-                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextIn(dc, g_font, fc::Text2, r, NetIntro(), DT_LEFT | DT_WORDBREAK);
         PaintNetCards(dc);
     } else {
         FillRound(dc, g_rcLogCard, S(8), fc::Surface, fc::Border);
     }
-    if ((g_page == 1 || g_page == 2) && g_dirty) {
+    if ((g_page == 1 || g_page == 2) && (g_dirty || EditLocked())) {
         FillRound(dc, g_rcBar, S(6), fc::WarnBg, fc::WarnBorder);
-        r = { g_rcBar.left + S(16), g_rcBar.top, g_rcBar.right - S(290), g_rcBar.bottom };
-        DrawTextIn(dc, g_font, fc::WarnText, r, T(L"Änderungen noch nicht übernommen. Übernehmen fragt einmal nach Administratorrechten."),
-                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        const wchar_t* text = EditLocked() ? LockText()
+                            : T(L"Änderungen noch nicht übernommen. Übernehmen fragt einmal nach Administratorrechten.");
+        const int right = g_dirty ? g_rcBar.right - S(290) : g_rcBar.right - S(16);
+        r = { g_rcBar.left + S(16), g_rcBar.top + S(4), right, g_rcBar.bottom - S(4) };
+        const int th = TextHeight(g_font, r.right - r.left, text);
+        if (th < r.bottom - r.top) { r.top += (r.bottom - r.top - th) / 2; r.bottom = r.top + th; }
+        DrawTextIn(dc, g_font, fc::WarnText, r, text, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 }
 
@@ -1216,8 +1496,8 @@ void DrawMainItem(const DRAWITEMSTRUCT* d) {
             DrawTextIn(dc, g_fontSmall, fc::Text2, tr, use, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             if (on) {
                 wchar_t rx[32], tx[32], l1[64], l2[64];
-                FormatBytes(t.rx, rx, _countof(rx));
-                FormatBytes(t.tx, tx, _countof(tx));
+                FormatBytesUi(t.rx, rx, _countof(rx));
+                FormatBytesUi(t.tx, tx, _countof(tx));
                 FormatBuf(l1, _countof(l1), T(L"%ls empfangen"), rx);
                 FormatBuf(l2, _countof(l2), T(L"%ls gesendet"), tx);
                 RECT a = { r.right - S(260), r.top + S(10), r.right - S(110), r.top + S(30) };
@@ -1310,6 +1590,10 @@ void CreateMainControls() {
             Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, row.field);
         } else {
             HWND e = Ctl(g_main, WC_EDITW, L"", ES_AUTOHSCROLL | WS_TABSTOP, row.field, WS_EX_CLIENTEDGE);
+            // Laengen wie in ReadRuleFields geprueft: Name 47, SSID 32, MAC/BSSID 17, DNS-Suffix 255 Zeichen.
+            const int limit = row.field == IDC_F_NAME ? kRuleLen - 1 : row.field == IDC_F_SSID ? kSsidLen - 1
+                            : row.field == IDC_F_DNS ? kDnsLen - 1 : 17;
+            SendMessageW(e, EM_SETLIMITTEXT, static_cast<WPARAM>(limit), 0);
             if (row.field != IDC_F_NAME) SendMessageW(e, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(T(L"beliebig")));
             if (row.field == IDC_F_MAC || row.field == IDC_F_BSSID) SendMessageW(e, WM_SETFONT, reinterpret_cast<WPARAM>(g_mono), FALSE);
         }
@@ -1320,7 +1604,7 @@ void CreateMainControls() {
     Ctl(g_main, WC_BUTTONW, T(L"Regel löschen"), BS_OWNERDRAW | WS_TABSTOP, IDC_RDEL);
 
     Ctl(g_main, WC_BUTTONW, T(L"Ohne Netz Tunnel an"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_NONET);
-    Ctl(g_main, WC_BUTTONW, T(L"Captive Portal abwarten"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_CAPTIVE);
+    Ctl(g_main, WC_BUTTONW, T(L"Captive Portal abwarten (max. 5 Min.)"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_CAPTIVE);
     Ctl(g_main, L"STATIC", T(L"Wartezeit nach Netzwechsel"), SS_LEFT, IDC_DEBLBL);
     Ctl(g_main, WC_EDITW, L"", ES_AUTOHSCROLL | ES_RIGHT | WS_TABSTOP, IDC_DEBOUNCE, WS_EX_CLIENTEDGE);
     SendMessageW(Item(IDC_DEBOUNCE), EM_SETLIMITTEXT, 6, 0);
@@ -1353,15 +1637,12 @@ void MarkDirty() {
     InvalidateRect(g_main, &g_rcDetail, FALSE);
 }
 
-Rule RuleFromCurrentNetwork(bool trusted) {
+// Regelentwurf "vertrautes Netz" (kein Tunnel) aus den Merkmalen einer Schnittstelle.
+Rule RuleFromInterface(const IfInfo& f) {
     Rule r;
     ZeroBytes(&r, sizeof r);
-    const IfInfo* f = nullptr;
-    for (int i = 0; i < g_m.nIf && !f; ++i) if (!g_m.ifRule[i][0]) f = &g_m.ifs[i];
-    if (!f && g_m.nIf > 0) f = &g_m.ifs[0];
-    r.tunnel = trusted ? kNoTunnel : g_edit.defaultTunnel;
-    if (!f) return r;
-    const wchar_t* base = f->hasSsid ? f->ssid : f->dnsSuffix[0] ? f->dnsSuffix : (f->kind == IfKind::Ethernet ? L"lan" : L"netz");
+    r.tunnel = kNoTunnel;
+    const wchar_t* base = f.hasSsid ? f.ssid : f.dnsSuffix[0] ? f.dnsSuffix : (f.kind == IfKind::Ethernet ? L"lan" : T(L"netz"));
     int o = 0;
     for (const wchar_t* p = base; *p && o < kRuleLen - 1; ++p) {
         const wchar_t c = *p;
@@ -1370,10 +1651,10 @@ Rule RuleFromCurrentNetwork(bool trusted) {
     }
     r.name[o] = 0;
     r.hasKind = true;
-    r.kind = f->kind;
-    if (f->hasMac) { r.hasMac = true; memcpy(r.gwMac, f->gwMac, 6); }
-    if (f->dnsSuffix[0] && IsValidDnsSuffix(f->dnsSuffix)) { r.hasDns = true; StrCopy(r.dnsSuffix, kDnsLen, f->dnsSuffix); }
-    if (f->hasSsid) { r.hasSsid = true; StrCopy(r.ssid, kSsidLen, f->ssid); }
+    r.kind = f.kind;
+    if (f.hasMac) { r.hasMac = true; memcpy(r.gwMac, f.gwMac, 6); }
+    if (f.dnsSuffix[0] && IsValidDnsSuffix(f.dnsSuffix)) { r.hasDns = true; StrCopy(r.dnsSuffix, kDnsLen, f.dnsSuffix); }
+    if (f.hasSsid) { r.hasSsid = true; StrCopy(r.ssid, kSsidLen, f.ssid); }
     return r;
 }
 
@@ -1392,6 +1673,7 @@ void SelectRule(int i) {
 }
 
 void AddRule(Rule r) {
+    if (EditLocked()) { if (g_page != 1) ShowPage(1); MessageBeep(MB_ICONWARNING); return; }
     if (g_edit.ruleCount >= kMaxRules) { Msg(g_main, T(L"Maximal 32 Regeln."), MB_ICONWARNING); return; }
     if (RuleFormBlocked()) return;
     MakeUniqueName(r, g_edit);
@@ -1405,7 +1687,7 @@ void AddRule(Rule r) {
 }
 
 void OnRuleFieldChanged() {
-    if (g_filling || g_ruleSel < 0 || g_ruleSel >= g_edit.ruleCount) return;
+    if (g_filling || EditLocked() || g_ruleSel < 0 || g_ruleSel >= g_edit.ruleCount) return;
     g_dirty = true;
     Rule r;
     const wchar_t* err = ReadRuleFields(g_main, g_edit, g_ruleSel, r);
@@ -1429,6 +1711,7 @@ void OnRuleSelChange() {
 }
 
 void DiscardChanges() {
+    if (g_applyPending) return;
     g_dirty = false;
     g_ruleErr[0] = 0;
     g_edit = g_m.cfg;
@@ -1440,6 +1723,8 @@ void DiscardChanges() {
 }
 
 void ApplyConfig() {
+    // Nie den Notbetrieb oder einen leeren Stand ueber die gespeicherte config.ini schreiben.
+    if (EditLocked()) { MessageBeep(MB_ICONWARNING); UpdateButtons(); return; }
     if (g_ruleErr[0]) {
         ShowPage(1);
         Msg(g_main, g_ruleErr, MB_ICONWARNING);
@@ -1499,7 +1784,11 @@ void ApplyConfig() {
         Msg(g_main, T(L"Temporäre Datei konnte nicht geschrieben werden."), MB_ICONERROR);
         return;
     }
-    RunWgasElevated(g_main, params, Op::SetConfig, tmp);
+    if (RunWgasElevated(g_main, params, Op::SetConfig, tmp)) {
+        g_applyPending = true;   // bis WM_APP_ELEVDONE: Uebernehmen, Verwerfen und Felder gesperrt
+        UpdateButtons();
+        InvalidateRect(g_main, nullptr, FALSE);
+    }
 }
 
 void OnCommand(int id) {
@@ -1517,7 +1806,7 @@ void OnCommand(int id) {
         ShellExecuteW(g_main, L"open", L"eventvwr.exe", L"/c:Application", nullptr, SW_SHOWNORMAL);
         break;
     case IDC_INSTALL:
-        RunWgasElevated(g_main, L"install");
+        RunWgasElevated(g_main, L"install", Op::Install);
         break;
     case IDC_CONNECT:
         if (tun && tun->state == static_cast<int>(TState::Running)) SendCommand(L"disconnect");
@@ -1571,20 +1860,31 @@ void OnCommand(int id) {
             }
         }
         break;
-    case IDC_TRUST:
-        AddRule(RuleFromCurrentNetwork(true));
+    case IDC_TRUST: {
+        if (EditLocked()) { if (g_page != 1) ShowPage(1); MessageBeep(MB_ICONWARNING); break; }
+        const wchar_t* why = L"";
+        const int i = TrustCandidate(&why);
+        if (i < 0) {
+            wchar_t text[300];
+            FormatBuf(text, _countof(text), T(L"«Aus aktuellem Netz» ist nicht möglich: %ls."), why[0] ? why : T(L"Kein Netz verbunden."));
+            if (g_page != 1) ShowPage(1);
+            Msg(g_main, text, MB_ICONINFORMATION);
+            break;
+        }
+        AddRule(RuleFromInterface(g_m.ifs[i]));
         break;
+    }
     case IDC_RNEW: {
         Rule r;
         ZeroBytes(&r, sizeof r);
         r.tunnel = kNoTunnel;
-        StrCopy(r.name, kRuleLen, L"regel");
+        StrCopy(r.name, kRuleLen, T(L"regel"));
         AddRule(r);
         break;
     }
     case IDC_RDEL: {
         const int r = g_ruleSel;
-        if (r < 0 || r >= g_edit.ruleCount) break;
+        if (EditLocked() || r < 0 || r >= g_edit.ruleCount) break;
         for (int i = r; i + 1 < g_edit.ruleCount; ++i) g_edit.rules[i] = g_edit.rules[i + 1];
         --g_edit.ruleCount;
         g_ruleErr[0] = 0;
@@ -1597,7 +1897,7 @@ void OnCommand(int id) {
     case IDC_RDOWN: {
         const int r = g_ruleSel;
         const int o = id == IDC_RUP ? r - 1 : r + 1;
-        if (r < 0 || o < 0 || o >= g_edit.ruleCount || RuleFormBlocked()) break;
+        if (EditLocked() || r < 0 || o < 0 || o >= g_edit.ruleCount || RuleFormBlocked()) break;
         const Rule tmp = g_edit.rules[r];
         g_edit.rules[r] = g_edit.rules[o];
         g_edit.rules[o] = tmp;
@@ -1655,6 +1955,111 @@ void OnMainCommand(WPARAM wp, LPARAM lp) {
     if (code == BN_CLICKED) OnCommand(id);
 }
 
+// Ergebnis einer Statusabfrage uebernehmen (Fenster-Thread). Gibt r frei.
+void OnStatusResult(StatusResult* r) {
+    g_statusInFlight = false;
+    // L1: Kam waehrend der Abfrage ein weiterer Anstoss (Zustandsereignis, Befehl), erneut abfragen -
+    // die gerade gelieferte Antwort kann den Stand davor zeigen. Sequenz und Zustand werden so nach
+    // jedem Wecken frisch gelesen; die Warteschleife wartet danach auf das Ereignis zu SEQ+1.
+    const bool again = g_statusQueued;
+    g_statusQueued = false;
+    if (!r) { if (again) Refresh(); return; }   // Speichermangel im Status-Thread
+    const DWORD e = r->m.err;
+    const bool busy = e == ERROR_PIPE_BUSY || e == ERROR_SEM_TIMEOUT || e == ERROR_TIMEOUT;
+    if (busy && (g_m.connected || !g_haveStatus) && g_busyCount < kMaxBusy) {
+        // (deckt auch "again" ab: es wird ohnehin sofort erneut gefragt)
+        // Der Dienst schaltet gerade (blockierende Umschaltung, eine Pipe-Instanz): letzten Stand behalten
+        // statt kurz "nicht erreichbar" zu melden, und gleich erneut fragen.
+        ++g_busyCount;
+        HeapFree(GetProcessHeap(), 0, r);
+        Refresh();
+        return;
+    }
+    g_busyCount = 0;
+    g_m = r->m;   // bei einem Fehler: Live-Daten verworfen (keine veralteten Tunnel, Netze, Regeln)
+    HeapFree(GetProcessHeap(), 0, r);
+    g_haveStatus = true;
+    if (!g_dirty) g_edit = g_m.cfg;
+    if (!g_stateEv[0]) g_stateEv[0] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent);
+    if (!g_stateEv[1]) g_stateEv[1] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent1);
+    if (!g_m.connected || !g_stateEv[0] || !g_stateEv[1]) SetTimer(g_main, TIMER_RECONNECT, 30000, nullptr);
+    else KillTimer(g_main, TIMER_RECONNECT);
+    if (MainVisible()) UpdateUi();   // unsichtbar/minimiert: ShowMain bzw. Wiederherstellen holt es nach
+    UpdateTray(NIM_MODIFY);
+    FlyoutUpdate();
+    if (g_m.connected) {   // Hinweise nur bei steigender Flanke (letzter bekannter Stand bleibt ueber Verbindungsabbrueche)
+        if (g_m.portal && !g_lastPortal && !g_m.captive)
+            ShowBalloon(2, kTitle, T(L"Captive Portal erkannt. Zum Anmelden «Trennen» wählen, danach «Zurück zur Automatik»."));
+        if (g_m.captiveExpired && !g_lastCaptiveTo)
+            ShowBalloon(2, kTitle, T(L"Captive-Portal-Anmeldung nicht abgeschlossen – der Tunnel ist nach 5 Minuten wieder aktiv."));
+        g_lastPortal = g_m.portal;
+        g_lastCaptiveTo = g_m.captiveExpired;
+    }
+    if (again) Refresh();
+}
+
+// Ende einer Admin-Aktion (Threadpool-Wait oder TIMER_PENDING).
+void OnElevatedFinished(Pending* p) {
+    if (!p || !p->process) { Refresh(); return; }
+    DWORD code = 1;
+    if (!GetExitCodeProcess(p->process, &code)) code = 1;
+    if (p->wait) UnregisterWaitEx(p->wait, INVALID_HANDLE_VALUE);
+    CloseHandle(p->process);
+    const Op op = p->op;
+    if (op == Op::SetConfig) {
+        g_applyPending = false;
+        if (code == 0) g_dirty = false;   // waehrend des Laufs war Bearbeiten gesperrt: keine spaeteren Aenderungen
+    }
+    CleanupOpTemp(op, p->tmp);
+    ZeroBytes(p, sizeof *p);
+    if (code == 0 && op == Op::Update) {
+        RestartGui(g_paths.guiExe);
+        return;
+    }
+    if (code == 0 && op == Op::Install) {
+        // Autostart und Oberflaeche aus dem Programmordner statt aus dem entpackten Download-Ordner.
+        if (AutostartEnabled() && !SetAutostart(true)) SettingNotSaved();
+        wchar_t self[MAX_PATH];
+        const DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH);
+        if (n && n < MAX_PATH && FileExists(g_paths.guiExe) && !StrIEq(self, g_paths.guiExe)) {
+            RestartGui(g_paths.guiExe);
+            return;
+        }
+    }
+    UpdateButtons();
+    InvalidateRect(g_main, nullptr, FALSE);
+    Refresh();
+}
+
+void OnPendingTimer() {
+    bool open = false;
+    for (Pending& p : g_pending) {
+        if (!p.process || p.wait) continue;
+        if (WaitForSingleObject(p.process, 0) == WAIT_OBJECT_0) OnElevatedFinished(&p);
+        else open = true;
+    }
+    if (!open) KillTimer(g_main, TIMER_PENDING);
+}
+
+// Beim Beenden: Hintergrund-Threads abbrechen und (begrenzt) auf sie warten; liegengebliebene Update-Dateien loeschen.
+void StopBackgroundThreads() {
+    if (g_quitEv) SetEvent(g_quitEv);
+    const HANDLE all[] = { g_statusThread, g_checkThread, g_dlThread, g_cmdThread };
+    HANDLE running[4];
+    DWORD n = 0;
+    for (HANDLE h : all) if (h) running[n++] = h;
+    if (n) WaitForMultipleObjects(n, running, TRUE, 3000);
+    // Download fertig, Ergebnis aber nicht mehr verarbeitet (Meldung liegt noch in der Warteschlange).
+    if (g_dlThread && WaitForSingleObject(g_dlThread, 0) == WAIT_OBJECT_0 && g_updDownloading && g_updDir[0]) {
+        CleanupUpdateDir(g_updDir);
+        g_updDir[0] = 0;
+    }
+    CloseThread(g_statusThread);
+    CloseThread(g_checkThread);
+    CloseThread(g_dlThread);
+    CloseThread(g_cmdThread);
+}
+
 LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g_taskbarCreated && g_taskbarCreated) {
         UpdateTray(NIM_ADD);
@@ -1662,7 +2067,18 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     switch (msg) {
     case WM_SIZE:
-        if (g_built && wp != SIZE_MINIMIZED) Layout();
+        if (wp == SIZE_MINIMIZED) {   // minimiert: keine regelmaessigen Abfragen (Akku), Tray/Flyout bleiben aktuell
+            g_iconic = true;
+            KillTimer(hwnd, TIMER_REFRESH);
+            return 0;
+        }
+        if (g_built) Layout();
+        if (g_iconic && IsWindowVisible(hwnd)) {   // wiederhergestellt: Stand nachholen
+            g_iconic = false;
+            UpdateUi();
+            Refresh();
+            SetTimer(hwnd, TIMER_REFRESH, 2000, nullptr);
+        }
         return 0;
     case WM_SETTINGCHANGE:
         if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
@@ -1671,9 +2087,21 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_GETMINMAXINFO: {
+        // Mindestgroesse hoechstens so gross wie die Arbeitsflaeche (z. B. Full HD mit 150 %): die Leiste
+        // "Uebernehmen" am unteren Rand muss immer erreichbar bleiben.
         MINMAXINFO* mm = reinterpret_cast<MINMAXINFO*>(lp);
-        mm->ptMinTrackSize.x = S(940);
-        mm->ptMinTrackSize.y = S(700);
+        int minW = S(940), minH = S(700);
+        MONITORINFO mi;
+        ZeroMemory(&mi, sizeof mi);
+        mi.cbSize = sizeof mi;
+        if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+            const int ww = static_cast<int>(mi.rcWork.right - mi.rcWork.left);
+            const int wh = static_cast<int>(mi.rcWork.bottom - mi.rcWork.top);
+            if (minW > ww) minW = ww;
+            if (minH > wh) minH = wh;
+        }
+        mm->ptMinTrackSize.x = minW;
+        mm->ptMinTrackSize.y = minH;
         return 0;
     }
     case WM_DPICHANGED: {
@@ -1759,6 +2187,11 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == TIMER_REFRESH || wp == TIMER_RECONNECT) Refresh();
         else if (wp == TIMER_UPDATE) OnUpdateTimer();
+        else if (wp == TIMER_PENDING) OnPendingTimer();
+        else if (wp == TIMER_ORPHAN) DeleteOrphanTmp();
+        return 0;
+    case WM_APP_STATUS:
+        OnStatusResult(reinterpret_cast<StatusResult*>(lp));
         return 0;
     case WM_APP_UPDCHECK:
         OnUpdateChecked(wp != 0, static_cast<DWORD>(lp));
@@ -1772,7 +2205,8 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_TRAY:
         switch (LOWORD(lp)) {
         case kNinBalloonUserClick:
-            ShowUpdateDialog();
+            if (g_balloon == 1) ShowUpdateDialog();
+            else if (g_balloon == 2) ShowFlyout();   // Captive Portal: "Trennen" im Flyout
             break;
         case NIN_SELECT:
         case NIN_KEYSELECT:
@@ -1790,34 +2224,29 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_SHOW:
         ShowMain();
         return 0;
-    case WM_APP_ELEVDONE: {
-        Pending* p = reinterpret_cast<Pending*>(wp);
-        if (p && p->process) {
-            DWORD code = 1;
-            GetExitCodeProcess(p->process, &code);
-            if (p->wait) UnregisterWaitEx(p->wait, INVALID_HANDLE_VALUE);
-            CloseHandle(p->process);
-            const bool updated = p->op == Op::Update && code == 0;
-            if (p->op == Op::SetConfig && code == 0) g_dirty = false;
-            CleanupOpTemp(p->op, p->tmp);
-            ZeroBytes(p, sizeof *p);
-            if (updated) {
-                RestartGui(g_paths.guiExe);
-                return 0;
-            }
-        }
-        Refresh();
+    case WM_APP_ELEVDONE:
+        OnElevatedFinished(reinterpret_cast<Pending*>(wp));
         return 0;
-    }
     case WM_CLOSE:
         HideMain();
         return 0;
     case WM_DESTROY:
+        StopBackgroundThreads();
+        KillTimer(hwnd, TIMER_PENDING);
         for (Pending& p : g_pending) {
             if (p.wait) UnregisterWaitEx(p.wait, INVALID_HANDLE_VALUE);
-            if (p.process) CloseHandle(p.process);
+            if (p.process) {
+                // Laufendes setconfig: kurz auf das Ende warten, dann die temporaere config.ini loeschen
+                // (die Quelle wird gleich nach dem Start gelesen). Update-Ordner nicht anfassen.
+                if (p.op == Op::SetConfig) {
+                    WaitForSingleObject(p.process, 2000);
+                    CleanupOpTemp(p.op, p.tmp);
+                }
+                CloseHandle(p.process);
+            }
             ZeroBytes(&p, sizeof p);
         }
+        DeleteOrphanTmp();
         FreeEventLog();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
@@ -1868,7 +2297,22 @@ int RunMain(bool startHidden) {
     ApplyPalette(WantDark());
     CreateFonts();
     CreateMainControls();
-    SetWindowPos(g_main, nullptr, 0, 0, S(1060), S(740), SWP_NOMOVE | SWP_NOZORDER);
+    {   // Startgroesse auf die Arbeitsflaeche begrenzen und das Fenster darin zentrieren
+        int w = S(1060), h = S(740);
+        MONITORINFO mi;
+        ZeroMemory(&mi, sizeof mi);
+        mi.cbSize = sizeof mi;
+        if (GetMonitorInfoW(MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST), &mi)) {
+            const int ww = static_cast<int>(mi.rcWork.right - mi.rcWork.left);
+            const int wh = static_cast<int>(mi.rcWork.bottom - mi.rcWork.top);
+            if (w > ww) w = ww;
+            if (h > wh) h = wh;
+            SetWindowPos(g_main, nullptr, static_cast<int>(mi.rcWork.left) + (ww - w) / 2,
+                         static_cast<int>(mi.rcWork.top) + (wh - h) / 2, w, h, SWP_NOZORDER);
+        } else {
+            SetWindowPos(g_main, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER);
+        }
+    }
     Layout();
     ShowPage(0);
     CreateFlyout();
@@ -1880,8 +2324,13 @@ int RunMain(bool startHidden) {
     g_nid.hWnd = g_main;
     g_nid.uID = 1;
     g_nid.uCallbackMessage = WM_APP_TRAY;
-    Refresh();
+    // Statusabfragen laufen in einem eigenen Thread (die Pipe kann waehrend einer Umschaltung lange blockieren).
+    g_quitEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_statusWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    SetUpdateCancelEvent(g_quitEv);
+    if (g_quitEv && g_statusWake) g_statusThread = CreateThread(nullptr, 0, StatusThread, nullptr, 0, nullptr);
     UpdateTray(NIM_ADD);
+    Refresh();
     if (!startHidden) ShowMain();
     CheckWireGuardOnStart();
     ShowPrivacyNoticeOnce();
@@ -1889,7 +2338,8 @@ int RunMain(bool startHidden) {
 
     MSG msg;
     for (;;) {
-        HANDLE waitEv = (g_m.connected && g_stateEv[0] && g_stateEv[1])
+        // Waehrend eine Abfrage laeuft, nicht auf das (manuell zurueckgesetzte) Ereignis warten: es bliebe gesetzt.
+        HANDLE waitEv = (g_m.connected && !g_statusInFlight && g_stateEv[0] && g_stateEv[1])
                             ? g_stateEv[(g_m.stateSeq + 1ull) & 1ull]
                             : nullptr;
         const DWORD n = waitEv ? 1 : 0;
@@ -1933,14 +2383,18 @@ void Msg(HWND owner, const wchar_t* text, UINT icon) {
     MessageBoxW(owner, text, kTitle, MB_OK | icon);
 }
 
-bool GetText(HWND h, wchar_t* out, int cap) {
+TextRes GetText(HWND h, wchar_t* out, int cap) {
+    out[0] = 0;
+    if (cap <= 0) return TextRes::TooLong;
+    // Nicht still kuerzen: passt der Text nicht vollstaendig, gilt er als zu lang (Aufrufer meldet die Laenge).
+    if (GetWindowTextLengthW(h) >= cap) return TextRes::TooLong;
     GetWindowTextW(h, out, cap);
     int n = StrLen(out);
     while (n && (out[n - 1] == L' ' || out[n - 1] == L'\t')) out[--n] = 0;
     int s = 0;
     while (out[s] == L' ' || out[s] == L'\t') ++s;
     if (s) memmove(out, out + s, (static_cast<size_t>(n - s) + 1) * sizeof(wchar_t));
-    return out[0] != 0;
+    return out[0] ? TextRes::Ok : TextRes::Empty;
 }
 
 void WgasExe(wchar_t* out, size_t cap) {
@@ -1955,7 +2409,71 @@ DWORD GetUserDword(const wchar_t* name, DWORD def) {
     return RegGetValueW(HKEY_CURRENT_USER, kUserKey, name, RRF_RT_REG_DWORD, nullptr, &v, &cb) == ERROR_SUCCESS ? v : def;
 }
 
-void SetUserDword(const wchar_t* name, DWORD v) { SetUserValue(name, REG_DWORD, &v, sizeof v); }
+bool SetUserDword(const wchar_t* name, DWORD v) { return SetUserValue(name, REG_DWORD, &v, sizeof v); }
+
+void ErrorText(DWORD e, wchar_t* out, size_t cap) {
+    wchar_t sys[300] = L"";
+    // WinHTTP-Fehler (12000-12199) stehen in winhttp.dll, alle anderen in der Systemtabelle.
+    HMODULE mod = (e >= 12000 && e < 12200) ? GetModuleHandleW(L"winhttp.dll") : nullptr;
+    const DWORD flags = FORMAT_MESSAGE_IGNORE_INSERTS | (mod ? FORMAT_MESSAGE_FROM_HMODULE : FORMAT_MESSAGE_FROM_SYSTEM);
+    const DWORD lang = CurrentLanguage() == Lang::De ? MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN)
+                                                     : MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+    DWORD n = FormatMessageW(flags, mod, e, lang, sys, _countof(sys), nullptr);
+    if (!n) n = FormatMessageW(flags, mod, e, 0, sys, _countof(sys), nullptr);   // Sprache nicht installiert
+    if (n >= _countof(sys)) n = _countof(sys) - 1;
+    sys[n] = 0;
+    while (n && (sys[n - 1] == L'\r' || sys[n - 1] == L'\n' || sys[n - 1] == L' ' || sys[n - 1] == L'.')) sys[--n] = 0;
+    if (n) FormatBuf(out, cap, T(L"%ls (Fehler %lu)"), sys, e);
+    else FormatBuf(out, cap, T(L"Fehler %lu"), e);
+}
+
+void FormatBytesUi(ULONG64 v, wchar_t* out, size_t cap) {
+    if (v < 1024ull) { FormatBuf(out, cap, L"%llu B", v); return; }
+    static const wchar_t* const kUnits[] = { L"KB", L"MB", L"GB", L"TB" };
+    int u = 0;
+    double x = static_cast<double>(v) / 1024.0;
+    while (u < 3 && x >= 1024.0) { x /= 1024.0; ++u; }
+    const unsigned long long tenths = static_cast<unsigned long long>(x * 10.0 + 0.5);
+    FormatBuf(out, cap, L"%llu%lc%llu %ls", tenths / 10ull, DecimalSep(), tenths % 10ull, kUnits[u]);
+}
+
+void FormatTimeUi(ULONGLONG fileTime, wchar_t* out, size_t cap) {
+    FILETIME ft;
+    ft.dwLowDateTime = static_cast<DWORD>(fileTime & 0xFFFFFFFFull);
+    ft.dwHighDateTime = static_cast<DWORD>(fileTime >> 32);
+    SYSTEMTIME utc, loc;
+    if (cap > 0 && FileTimeToSystemTime(&ft, &utc) && SystemTimeToTzSpecificLocalTime(nullptr, &utc, &loc) &&
+        GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &loc, nullptr, out, static_cast<int>(cap)) > 0)
+        return;
+    FormatLocalTime(fileTime, out, cap);   // Ersatz: HH:MM
+}
+
+const TunInfo* FindTun(const wchar_t* name) {
+    for (int i = 0; i < g_m.nTun; ++i)
+        if (StrIEq(g_m.tun[i].name, name)) return &g_m.tun[i];
+    return nullptr;
+}
+
+bool CommandBusy() { return g_cmdBusy; }
+bool StatusKnown() { return g_haveStatus; }
+
+int TrustCandidate(const wchar_t** why) {
+    if (why) *why = L"";
+    if (!g_m.connected || g_m.nIf <= 0) return -1;
+    bool anyFree = false, anyMac = false;
+    for (int i = 0; i < g_m.nIf; ++i) {
+        // Netze mit passender Regel (beim Dienst oder in den noch nicht uebernommenen Aenderungen) ueberspringen.
+        if (g_m.ifRule[i][0] || MatchRule(g_edit, g_m.ifs[i]) >= 0) continue;
+        anyFree = true;
+        const Rule r = RuleFromInterface(g_m.ifs[i]);
+        if (r.hasMac) anyMac = true;
+        if (RuleStrongEnough(r)) return i;
+    }
+    if (why) *why = !anyFree ? T(L"alle Netze haben schon eine Regel")
+                  : !anyMac  ? T(L"Gateway-MAC nicht ermittelbar")
+                             : T(L"zweites Merkmal fehlt (DNS-Suffix oder SSID)");
+    return -1;
+}
 
 void SetTextIfChanged(HWND h, const wchar_t* text) {
     wchar_t cur[512];
@@ -2011,43 +2529,45 @@ void OnListScrolled(HWND list) {
 }
 
 void Refresh() {
-    static wchar_t rsp[kPipeRspChars];
-    const DWORD e = PipeTransact(L"status", rsp, kPipeRspChars);
-    g_m.connected = e == NO_ERROR;
-    g_m.err = e;
-    g_m.installed = g_m.connected || ServiceInstalled();
-    if (g_m.connected) {
-        ParseStatus(rsp, g_m);
-        if (!g_dirty) g_edit = g_m.cfg;
+    // Hoechstens eine Abfrage gleichzeitig; ein Anstoss waehrend der Abfrage wird vorgemerkt und
+    // nach deren Ergebnis nachgeholt (OnStatusResult), damit keine Zustandsaenderung verloren geht.
+    // Schutz: ging ein Ergebnis verloren (PostMessage fehlgeschlagen), nach 60 s neu anstossen.
+    if (g_statusInFlight && GetTickCount64() - g_statusSince < 60000) { g_statusQueued = true; return; }
+    if (g_statusThread && g_statusWake) {
+        if (SetEvent(g_statusWake)) { g_statusInFlight = true; g_statusSince = GetTickCount64(); }
+        return;
     }
-    if (!g_stateEv[0]) g_stateEv[0] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent);
-    if (!g_stateEv[1]) g_stateEv[1] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent1);
-    if (!g_m.connected || !g_stateEv[0] || !g_stateEv[1]) SetTimer(g_main, TIMER_RECONNECT, 30000, nullptr);
-    else KillTimer(g_main, TIMER_RECONNECT);
-    UpdateUi();
-    UpdateTray(NIM_MODIFY);
-    FlyoutUpdate();
+    // Ersatz, falls der Status-Thread nicht angelegt werden konnte: synchron im Fenster-Thread.
+    {
+        g_statusInFlight = true;
+        OnStatusResult(QueryStatus());
+    }
 }
 
 void SendCommand(const wchar_t* req) {
-    if (g_cmdBusy) return;
+    if (g_cmdBusy) { MessageBeep(MB_ICONWARNING); return; }   // Knoepfe sind waehrenddessen gesperrt
     CmdWork* w = static_cast<CmdWork*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CmdWork)));
-    if (!w) return;
+    if (!w) { ShowThreadError(ERROR_NOT_ENOUGH_MEMORY); return; }
     StrCopy(w->req, _countof(w->req), req);
+    CloseThread(g_cmdThread);
     g_cmdBusy = true;
-    HANDLE t = CreateThread(nullptr, 0, CmdThread, w, 0, nullptr);
-    if (t) {
-        CloseHandle(t);
-    } else {
+    g_cmdThread = CreateThread(nullptr, 0, CmdThread, w, 0, nullptr);
+    if (!g_cmdThread) {
+        const DWORD e = GetLastError();
         g_cmdBusy = false;
         HeapFree(GetProcessHeap(), 0, w);
+        ShowThreadError(e);
     }
+    UpdateButtons();
+    FlyoutUpdate();
 }
 
 void ShowMain() {
     HideFlyout();
+    UpdateUi();   // war das Fenster verborgen, wurde die Anzeige nicht nachgefuehrt
     ShowWindow(g_main, SW_SHOWNORMAL);
     SetForegroundWindow(g_main);
+    g_iconic = false;
     Refresh();
     SetTimer(g_main, TIMER_REFRESH, 2000, nullptr);
 }
@@ -2059,21 +2579,28 @@ void TrayMenu(HWND owner, const POINT* at) {
         AppendMenuW(menu, MF_STRING, ID_TRAY_WG_DOWNLOAD, T(L"WireGuard herunterladen …"));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
+    g_trayTunN = 0;
     if (g_m.connected) {
-        for (int i = 0; i < g_m.nTun && i < 64; ++i) {
+        // Waehrend ein Befehl laeuft, sind die Schalteintraege gesperrt (sichtbar statt still verworfen).
+        const UINT busy = g_cmdBusy ? static_cast<UINT>(MF_GRAYED) : 0u;
+        for (int i = 0; i < g_m.nTun && g_trayTunN < kMaxKnown; ++i) {
             const TunInfo& t = g_m.tun[i];
             if (t.state == static_cast<int>(TState::Missing)) continue;
             const bool on = t.state == static_cast<int>(TState::Running);
-            AppendMenuW(menu, MF_STRING | (on ? MF_CHECKED : 0), ID_TRAY_TUNNEL0 + static_cast<UINT>(i), t.name);
+            // ID -> Name merken: g_m kann sich aendern, solange das Menue offen ist.
+            StrCopy(g_trayTun[g_trayTunN], kNameLen, t.name);
+            AppendMenuW(menu, MF_STRING | busy | (on ? static_cast<UINT>(MF_CHECKED) : 0u), ID_TRAY_TUNNEL0 + static_cast<UINT>(g_trayTunN), t.name);
+            ++g_trayTunN;
         }
-        AppendMenuW(menu, MF_STRING | (AnyRunning() ? 0 : MF_GRAYED), ID_TRAY_DISCONNECT, T(L"Trennen"));
+        AppendMenuW(menu, MF_STRING | (AnyRunning() && !g_cmdBusy ? 0u : static_cast<UINT>(MF_GRAYED)), ID_TRAY_DISCONNECT, T(L"Trennen"));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         if (!StrEq(g_m.mode, L"auto"))
-            AppendMenuW(menu, MF_STRING, StrEq(g_m.mode, L"paused") ? ID_TRAY_RESUME : ID_TRAY_AUTO, T(L"Automatik fortsetzen"));
+            AppendMenuW(menu, MF_STRING | busy, StrEq(g_m.mode, L"paused") ? ID_TRAY_RESUME : ID_TRAY_AUTO,
+                        StrEq(g_m.mode, L"paused") ? T(L"Automatik fortsetzen") : T(L"Zurück zur Automatik"));
         AppendMenuW(pause, MF_STRING, ID_TRAY_PAUSE15, T(L"15 Minuten"));
         AppendMenuW(pause, MF_STRING, ID_TRAY_PAUSE60, T(L"1 Stunde"));
         AppendMenuW(pause, MF_STRING, ID_TRAY_PAUSE480, T(L"8 Stunden"));
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(pause), T(L"Automatik pausieren"));
+        AppendMenuW(menu, MF_POPUP | busy, reinterpret_cast<UINT_PTR>(pause), T(L"Automatik pausieren"));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     } else {
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, T(L"Dienst nicht erreichbar"));
@@ -2123,9 +2650,10 @@ void OnTrayCommand(UINT id) {
     wchar_t req[64];
     if (id >= ID_TRAY_TUNNEL0 && id < ID_TRAY_TUNNEL0 + kMaxKnown) {
         const int i = static_cast<int>(id - ID_TRAY_TUNNEL0);
-        if (i < g_m.nTun) {
-            if (g_m.tun[i].state == static_cast<int>(TState::Running)) SendCommand(L"disconnect");
-            else { FormatBuf(req, _countof(req), L"connect\t%ls", g_m.tun[i].name); SendCommand(req); }
+        if (i < g_trayTunN) {
+            const TunInfo* t = FindTun(g_trayTun[i]);   // Zustand ueber den Namen, nicht ueber die Position
+            if (t && t->state == static_cast<int>(TState::Running)) SendCommand(L"disconnect");
+            else if (t) { FormatBuf(req, _countof(req), L"connect\t%ls", g_trayTun[i]); SendCommand(req); }
         }
         return;
     }
@@ -2137,13 +2665,13 @@ void OnTrayCommand(UINT id) {
     case ID_TRAY_PAUSE15:        SendCommand(L"pause\t15"); break;
     case ID_TRAY_PAUSE60:        SendCommand(L"pause\t60"); break;
     case ID_TRAY_PAUSE480:       SendCommand(L"pause\t480"); break;
-    case ID_TRAY_AUTOSTART:      SetAutostart(!AutostartEnabled()); break;
+    case ID_TRAY_AUTOSTART:      if (!SetAutostart(!AutostartEnabled())) SettingNotSaved(); break;
     case ID_TRAY_EXIT:           DestroyWindow(g_main); break;
     case ID_TRAY_LANG_AUTO:      ChangeLanguage(nullptr); break;
     case ID_TRAY_LANG_DE:        ChangeLanguage(L"de"); break;
     case ID_TRAY_LANG_EN:        ChangeLanguage(L"en"); break;
     case ID_TRAY_UPDATE_CHECK:   StartUpdateCheck(true); break;
-    case ID_TRAY_UPDATE_AUTO:    SetUserDword(L"AutoUpdateCheck", AutoUpdateEnabled() ? 0 : 1); break;
+    case ID_TRAY_UPDATE_AUTO:    if (!SetUserDword(L"AutoUpdateCheck", AutoUpdateEnabled() ? 0 : 1)) SettingNotSaved(); break;
     case ID_TRAY_UPDATE_INSTALL: ShowUpdateDialog(); break;
     case ID_TRAY_ABOUT:          ShowAbout(); break;
     case ID_TRAY_WG_DOWNLOAD:    OpenWireGuardDownload(); break;

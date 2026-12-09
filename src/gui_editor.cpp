@@ -61,11 +61,61 @@ bool RunForm(Form& f, HWND owner, int firstFocus) {
     return f.ok;
 }
 
+// Meldung mit lesbarer Fehlerursache: fmt enthaelt genau ein %ls.
+void MsgError(HWND owner, const wchar_t* fmt, DWORD e) {
+    wchar_t why[300], text[600];
+    ErrorText(e, why, _countof(why));
+    FormatBuf(text, _countof(text), fmt, why);
+    Msg(owner, text, MB_ICONERROR);
+}
+
+// Startet exe und wartet ohne Zeitlimit auf das Ende, ohne das Fenster einzufrieren: Nachrichten werden
+// weiter verarbeitet, owner ist so lange gesperrt. Der Kindprozess (wgas --gui) zeigt eigene Meldungen an;
+// die Lesezeit des Benutzers darf dabei nicht als Zeitueberschreitung gelten.
+// Rueckgabe: Exitcode; started = false, wenn der Prozess nicht gestartet werden konnte (Rueckgabe = Fehlercode).
+DWORD RunAndWait(HWND owner, const wchar_t* exe, wchar_t* cmd, bool& started) {
+    started = false;
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return GetLastError();
+    started = true;
+    CloseHandle(pi.hThread);
+    EnableWindow(owner, FALSE);
+    bool quit = false;
+    int quitCode = 0;
+    for (;;) {
+        const DWORD r = MsgWaitForMultipleObjects(1, &pi.hProcess, FALSE, INFINITE, QS_ALLINPUT);
+        if (r == WAIT_OBJECT_0) break;
+        if (r != WAIT_OBJECT_0 + 1) {   // WAIT_FAILED: ohne Nachrichtenschleife zu Ende warten
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            break;
+        }
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { quit = true; quitCode = static_cast<int>(msg.wParam); continue; }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    DWORD code = 1;
+    if (!GetExitCodeProcess(pi.hProcess, &code)) code = 1;
+    CloseHandle(pi.hProcess);
+    if (quit) PostQuitMessage(quitCode);
+    return code;
+}
+
 bool TunnelFormOk(Form& f) {
     TunnelForm& tf = *static_cast<TunnelForm*>(f.data);
     HWND h = f.hwnd;
     wchar_t name[64];
-    if (!GetText(GetDlgItem(h, IDC_F_NAME), name, _countof(name)) || !IsValidTunnelName(name)) {
+    if (GetText(GetDlgItem(h, IDC_F_NAME), name, _countof(name)) != TextRes::Ok || !IsValidTunnelName(name)) {
         Msg(h, T(L"Tunnelname: 1–32 Zeichen aus A–Z, a–z, 0–9, _ = + . -"), MB_ICONWARNING);
         return false;
     }
@@ -75,7 +125,7 @@ bool TunnelFormOk(Form& f) {
 
     if (tf.isNew) {
         SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-        const bool exists = scm && QueryTunnel(scm, name) != TState::Missing;
+        const bool exists = (scm && QueryTunnel(scm, name) != TState::Missing) || TunnelConfigExists(g_paths, name);
         if (scm) CloseServiceHandle(scm);
         if (exists && MessageBoxW(h, T(L"Ein Tunnel mit diesem Namen existiert bereits. Ersetzen?"), kTitle,
                                   MB_YESNO | MB_ICONQUESTION) != IDYES)
@@ -114,20 +164,28 @@ bool TunnelFormOk(Form& f) {
         SecureZeroMemory(text, (static_cast<size_t>(len) + 1) * sizeof(wchar_t));
         SecureZeroMemory(utf8, static_cast<size_t>(len) * 3 + 1);
         if (wrote) {
+            // wgas import verschluesselt die Konfiguration (DPAPI, .conf.dpapi) und installiert den Tunneldienst.
             wchar_t exe[MAX_PATH], cmd[MAX_PATH * 2 + 64];
             WgasExe(exe, MAX_PATH);
-            SetCursor(LoadCursorW(nullptr, IDC_WAIT));
             if (FormatExact(cmd, _countof(cmd), L"\"%ls\" --gui import \"%ls\"", exe, path)) {
-                const DWORD code = RunProcessWait(exe, cmd, 120000, false);
-                ok = code == 0;   // Fehlermeldungen zeigt wgas.exe selbst an
+                bool started = false;
+                const DWORD code = RunAndWait(h, exe, cmd, started);
+                if (!started) MsgError(h, T(L"wgas.exe konnte nicht gestartet werden: %ls"), code);
+                ok = started && code == 0;   // sonst hat wgas.exe die Ursache bereits selbst gemeldet
             } else {
                 Msg(h, T(L"wgas.exe konnte nicht gestartet werden."), MB_ICONERROR);
             }
-            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         } else {
             Msg(h, T(L"Die Arbeitskopie konnte nicht geschrieben werden."), MB_ICONERROR);
         }
-        if (pathsOk) WipeFile(path);
+        // Erst nach dem Ende von wgas.exe loeschen (der Import liest die Datei bis zuletzt).
+        if (pathsOk && !WipeFile(path)) {
+            wchar_t warn[MAX_PATH + 200];
+            FormatBuf(warn, _countof(warn), T(L"Die Arbeitskopie mit dem privaten Schlüssel konnte nicht gelöscht werden. Bitte von Hand löschen:\n%ls"), path);
+            Msg(h, warn, MB_ICONWARNING);
+        }
+    } else {
+        Msg(h, T(L"Nicht genug Speicher."), MB_ICONERROR);
     }
     if (text) HeapFree(heap, 0, text);
     if (utf8) HeapFree(heap, 0, utf8);
@@ -140,41 +198,68 @@ bool TunnelFormOk(Form& f) {
     }
     if (tf.sourceFile[0] &&
         MessageBoxW(h, T(L"Tunnel importiert.\n\nDie Quelldatei enthält den privaten Schlüssel. Jetzt löschen?"), kTitle,
-                    MB_YESNO | MB_ICONQUESTION) == IDYES)
-        WipeFile(tf.sourceFile);
+                    MB_YESNO | MB_ICONQUESTION) == IDYES &&
+        !WipeFile(tf.sourceFile)) {
+        MsgError(h, T(L"Die Quelldatei konnte nicht gelöscht werden: %ls"), GetLastError());
+    }
     return true;
 }
 
-// Liest eine Datei (UTF-8 oder ANSI) als Text. Rueckgabe: HeapAlloc-Puffer oder nullptr.
-wchar_t* ReadTextFile(const wchar_t* path) {
+// Dekodiert UTF-8 (mit oder ohne BOM) oder ANSI. Rueckgabe: NO_ERROR und out (HeapAlloc) oder Fehlercode.
+DWORD DecodeText(const BYTE* raw, DWORD n, wchar_t*& out) {
+    out = nullptr;
+    const DWORD skip = (n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) ? 3 : 0;
+    if (n <= skip) return ERROR_HANDLE_EOF;
+    const char* src = reinterpret_cast<const char*>(raw + skip);
+    const int len = static_cast<int>(n - skip);
+    UINT cp = CP_UTF8;
+    int wlen = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, src, len, nullptr, 0);
+    if (wlen <= 0) { cp = CP_ACP; wlen = MultiByteToWideChar(cp, 0, src, len, nullptr, 0); }
+    if (wlen <= 0) return ERROR_INVALID_DATA;
+    out = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, (static_cast<size_t>(wlen) + 1) * sizeof(wchar_t)));
+    if (!out) return ERROR_NOT_ENOUGH_MEMORY;
+    MultiByteToWideChar(cp, 0, src, len, out, wlen);
+    out[wlen] = 0;
+    return NO_ERROR;
+}
+
+// Liest eine Datei (UTF-8 oder ANSI) als Text. Rueckgabe: NO_ERROR und out (HeapAlloc) oder Fehlercode
+// (ERROR_HANDLE_EOF = leer, ERROR_FILE_TOO_LARGE = groesser als 64 KB).
+DWORD ReadTextFile(const wchar_t* path, wchar_t*& out) {
+    out = nullptr;
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return nullptr;
+    if (f == INVALID_HANDLE_VALUE) return GetLastError();
     LARGE_INTEGER size;
-    wchar_t* out = nullptr;
-    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart <= 64 * 1024) {
+    size.QuadPart = 0;
+    DWORD err = NO_ERROR;
+    if (!GetFileSizeEx(f, &size)) err = GetLastError();
+    else if (size.QuadPart == 0) err = ERROR_HANDLE_EOF;
+    else if (size.QuadPart > 64 * 1024) err = ERROR_FILE_TOO_LARGE;
+    if (err == NO_ERROR) {
         HANDLE heap = GetProcessHeap();
         const DWORD n = static_cast<DWORD>(size.QuadPart);
-        char* raw = static_cast<char*>(HeapAlloc(heap, 0, n));
+        BYTE* raw = static_cast<BYTE*>(HeapAlloc(heap, 0, n));
         DWORD got = 0;
-        if (raw && ReadFile(f, raw, n, &got, nullptr) && got == n) {
-            int skip = (n >= 3 && static_cast<unsigned char>(raw[0]) == 0xEF && static_cast<unsigned char>(raw[1]) == 0xBB &&
-                        static_cast<unsigned char>(raw[2]) == 0xBF) ? 3 : 0;
-            UINT cp = CP_UTF8;
-            int wlen = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, raw + skip, static_cast<int>(n) - skip, nullptr, 0);
-            if (wlen <= 0) { cp = CP_ACP; wlen = MultiByteToWideChar(cp, 0, raw + skip, static_cast<int>(n) - skip, nullptr, 0); }
-            if (wlen > 0) {
-                out = static_cast<wchar_t*>(HeapAlloc(heap, 0, (static_cast<size_t>(wlen) + 1) * sizeof(wchar_t)));
-                if (out) {
-                    MultiByteToWideChar(cp, 0, raw + skip, static_cast<int>(n) - skip, out, wlen);
-                    out[wlen] = 0;
-                }
-            }
+        if (!raw) {
+            err = ERROR_NOT_ENOUGH_MEMORY;
+        } else {
+            if (!ReadFile(f, raw, n, &got, nullptr)) err = GetLastError();
+            else if (got != n) err = ERROR_READ_FAULT;
+            else err = DecodeText(raw, n, out);
             SecureZeroMemory(raw, n);
+            HeapFree(heap, 0, raw);
         }
-        if (raw) HeapFree(heap, 0, raw);
     }
     CloseHandle(f);
-    return out;
+    return err;
+}
+
+// Meldung zu einem Lesefehler einer Konfigurationsdatei.
+void MsgReadError(DWORD e) {
+    if (e == ERROR_HANDLE_EOF) Msg(nullptr, T(L"Die Datei ist leer."), MB_ICONERROR);
+    else if (e == ERROR_FILE_TOO_LARGE) Msg(nullptr, T(L"Die Datei ist zu groß für eine WireGuard-Konfiguration (höchstens 64 KB)."), MB_ICONERROR);
+    else if (e == ERROR_NOT_ENOUGH_MEMORY) Msg(nullptr, T(L"Nicht genug Speicher."), MB_ICONERROR);
+    else MsgError(nullptr, T(L"Die Datei konnte nicht gelesen werden: %ls"), e);
 }
 
 // Einzelne \n in \r\n wandeln (Edit-Steuerelement braucht CRLF).
@@ -260,7 +345,7 @@ LRESULT CALLBACK FormProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
-    if (!IsElevatedAdmin()) { Msg(nullptr, T(L"Der Tunnel-Editor braucht Adminrechte."), MB_ICONERROR); return 1; }
+    if (!IsElevatedAdmin()) { Msg(nullptr, T(L"Der Tunnel-Editor braucht Administratorrechte."), MB_ICONERROR); return 1; }
     ApplyPalette(WantDark());
     if (!g_brBg) g_brBg = CreateSolidBrush(fc::Bg);
     if (!g_brSurface) g_brSurface = CreateSolidBrush(fc::Surface);
@@ -274,14 +359,28 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
     if (StrEq(mode, L"--edit")) {
         if (!arg || !IsValidTunnelName(arg)) return 2;
         StrCopy(name, kNameLen, arg);
-        wchar_t path[MAX_PATH];
-        if (!FormatExact(path, _countof(path), L"%ls\\%ls.conf", g_paths.tunDir, arg)) return 1;
-        text = ReadTextFile(path);
-        if (!text) { Msg(nullptr, T(L"Die Konfiguration dieses Tunnels liegt nicht im WG-AutoSwitch-Ordner (nicht über WG-AutoSwitch importiert)."), MB_ICONERROR); return 1; }
+        // Gespeicherte Konfiguration (DPAPI-verschluesselt oder Altbestand im Klartext) nur im Speicher entschluesseln.
+        BYTE* raw = nullptr;
+        DWORD rawLen = 0;
+        if (!ReadTunnelConfig(g_paths, arg, raw, rawLen)) {
+            const DWORD e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND)
+                Msg(nullptr, T(L"Die Konfiguration dieses Tunnels liegt nicht im WG-AutoSwitch-Ordner (nicht über WG-AutoSwitch importiert)."), MB_ICONERROR);
+            else
+                MsgError(nullptr, T(L"Die Konfiguration dieses Tunnels konnte nicht gelesen werden: %ls"), e);
+            return 1;
+        }
+        const DWORD e = DecodeText(raw, rawLen, text);
+        if (raw) { SecureZeroMemory(raw, rawLen); LocalFree(raw); }
+        if (e != NO_ERROR) { MsgReadError(e); return 1; }
     } else if (StrEq(mode, L"--clip")) {
         tf.isNew = tf.fromClipboard = true;
         tf.clipSeq = GetClipboardSequenceNumber();
-        if (OpenClipboard(nullptr)) {
+        if (!OpenClipboard(nullptr)) {
+            MsgError(nullptr, T(L"Die Zwischenablage konnte nicht geöffnet werden: %ls"), GetLastError());
+            return 1;
+        }
+        {
             HANDLE data = GetClipboardData(CF_UNICODETEXT);
             const wchar_t* src = data ? static_cast<const wchar_t*>(GlobalLock(data)) : nullptr;
             if (src) {
@@ -303,14 +402,16 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
     } else {   // --new [datei]
         tf.isNew = true;
         if (arg && arg[0]) {
-            text = ReadTextFile(arg);
-            if (!text) { Msg(nullptr, T(L"Die Datei konnte nicht gelesen werden (leer, zu gross oder kein Zugriff)."), MB_ICONERROR); return 1; }
+            const DWORD e = ReadTextFile(arg, text);
+            if (e != NO_ERROR) { MsgReadError(e); return 1; }
             StrCopy(tf.sourceFile, MAX_PATH, arg);
             SuggestName(arg, name);
         }
     }
     wchar_t* crlf = text ? ToCrLf(text) : nullptr;
+    const bool noMem = text && !crlf;
     if (text) { SecureZeroMemory(text, wcslen(text) * sizeof(wchar_t)); HeapFree(heap, 0, text); }
+    if (noMem) { Msg(nullptr, T(L"Nicht genug Speicher."), MB_ICONERROR); return 1; }
 
     Form f;
     ZeroBytes(&f, sizeof f);
@@ -327,6 +428,7 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
     HWND lbl = Ctl(h, L"STATIC", T(L"Tunnelname:"), SS_LEFT, -1);
     MoveWindow(lbl, S(12), S(15), S(100), S(20), FALSE);
     HWND nameEdit = Ctl(h, WC_EDITW, name, ES_AUTOHSCROLL | WS_TABSTOP | (tf.isNew ? 0 : ES_READONLY), IDC_F_NAME, WS_EX_CLIENTEDGE);
+    SendMessageW(nameEdit, EM_SETLIMITTEXT, kNameLen - 1, 0);
     MoveWindow(nameEdit, S(116), S(12), S(250), S(24), FALSE);
     HWND edit = Ctl(h, WC_EDITW, crlf ? crlf : L"[Interface]\r\nPrivateKey = \r\nAddress = \r\nDNS = \r\n\r\n[Peer]\r\nPublicKey = \r\nAllowedIPs = 0.0.0.0/0, ::/0\r\nEndpoint = \r\n",
                     ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
@@ -335,7 +437,7 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
     MoveWindow(edit, S(12), S(46), S(596), S(420), FALSE);
     if (crlf) { SecureZeroMemory(crlf, wcslen(crlf) * sizeof(wchar_t)); HeapFree(heap, 0, crlf); }
     HWND hint = Ctl(h, L"STATIC",
-                    T(L"Der Schlüssel wird nur im geschützten Ordner gespeichert (SYSTEM/Administratoren). Für einen Kill-Switch AllowedIPs = 0.0.0.0/0, ::/0 verwenden."),
+                    T(L"Die Konfiguration wird verschlüsselt (DPAPI) im geschützten Ordner gespeichert (nur SYSTEM/Administratoren). Für einen Kill-Switch AllowedIPs = 0.0.0.0/0, ::/0 verwenden."),
                     SS_LEFT, IDC_F_HINT);
     MoveWindow(hint, S(12), S(474), S(596), S(36), FALSE);
     HWND ok = Ctl(h, WC_BUTTONW, T(L"Speichern"), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);

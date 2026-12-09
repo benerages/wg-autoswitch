@@ -34,8 +34,9 @@ enum : UINT {
     WM_APP_UPDCHECK,
     WM_APP_UPDREADY,
     WM_APP_CMDDONE,
+    WM_APP_STATUS,        // lParam: StatusResult* aus dem Status-Thread (Empfaenger gibt frei), 0 = Speicherfehler
 };
-enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_RECONNECT = 2, TIMER_UPDATE = 3 };
+enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_RECONNECT = 2, TIMER_UPDATE = 3, TIMER_PENDING = 4, TIMER_ORPHAN = 5 };
 inline constexpr UINT kNinBalloonUserClick = WM_USER + 5;   // NIN_BALLOONUSERCLICK
 inline constexpr int  kFlyMaxTun           = 6;
 
@@ -86,9 +87,11 @@ struct FlyState {
     wchar_t  netSub[160];        // "WLAN, Internet verfuegbar"
     wchar_t  netRule[kRuleLen];  // passende Regel; leer = unbekanntes Netz
     int      nTun;
-    int      tunIdx[kFlyMaxTun]; // Index in g_m.tun
+    wchar_t  tunName[kFlyMaxTun][kNameLen];   // Tunnelname (nicht Listenposition: g_m kann sich aendern)
     int      tunState[kFlyMaxTun];
     bool     showPause;
+    bool     busy;               // ein Befehl an den Dienst laeuft: Schaltknoepfe gesperrt
+    bool     trustOk;            // "Als vertraut speichern" moeglich
 };
 
 extern StatusModel     g_m;
@@ -121,6 +124,7 @@ COLORREF CardFg(COLORREF card);
 void     CreateFonts();
 void     CreateMainFonts();
 void     CreateIcons();
+HICON    TrayIcon(int i);    // g_icons[i] oder ein Systemsymbol, falls die Erzeugung scheiterte
 BOOL CALLBACK SetFontProc(HWND h, LPARAM font);
 BOOL CALLBACK ThemeChildProc(HWND h, LPARAM);
 void     ApplyTheme();
@@ -176,10 +180,22 @@ LRESULT CALLBACK FlyoutProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 HWND  Ctl(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, int id, DWORD ex = 0);
 HWND  Item(int id);
 void  Msg(HWND owner, const wchar_t* text, UINT icon = MB_ICONINFORMATION);
-bool  GetText(HWND h, wchar_t* out, int cap);
+enum class TextRes { Empty, Ok, TooLong };
+// Liest ein Eingabefeld ohne fuehrende/abschliessende Leerzeichen. TooLong: passt nicht in cap (out leer).
+TextRes GetText(HWND h, wchar_t* out, int cap);
 void  WgasExe(wchar_t* out, size_t cap);
 DWORD GetUserDword(const wchar_t* name, DWORD def);
-void  SetUserDword(const wchar_t* name, DWORD v);
+bool  SetUserDword(const wchar_t* name, DWORD v);
+// Lesbarer Fehlertext ("<Windows-Meldung> (Fehler <n>)") in der Sprache der Oberflaeche, soweit vorhanden.
+void  ErrorText(DWORD e, wchar_t* out, size_t cap);
+// Datenmenge bzw. Uhrzeit (FILETIME, UTC) nach dem Gebietsschema des Benutzers.
+void  FormatBytesUi(ULONG64 v, wchar_t* out, size_t cap);
+void  FormatTimeUi(ULONGLONG fileTime, wchar_t* out, size_t cap);
+const TunInfo* FindTun(const wchar_t* name);
+bool  CommandBusy();
+bool  StatusKnown();      // mindestens eine Statusabfrage ist abgeschlossen
+// Schnittstelle, fuer die "Als vertraut speichern" eine gueltige Regel ergaebe (-1 = keine; why = Grund).
+int   TrustCandidate(const wchar_t** why);
 void  SetTextIfChanged(HWND h, const wchar_t* text);
 int   SelectedIndex(int id);
 void  SetCell(HWND lv, int row, int col, const wchar_t* text);
@@ -187,7 +203,7 @@ void  EnsureRows(HWND lv, int n);
 const wchar_t* StateText(int s);
 bool  OnCard(int id);
 void  OnListScrolled(HWND list);
-void  Refresh();
+void  Refresh();          // fordert asynchron einen neuen Status an (Ergebnis: WM_APP_STATUS)
 void  SendCommand(const wchar_t* req);
 void  ShowMain();
 void  TrayMenu(HWND owner, const POINT* at);

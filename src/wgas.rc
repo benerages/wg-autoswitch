@@ -22,7 +22,7 @@ BEGIN
       VALUE "OriginalFilename", "wgas.exe"
       VALUE "ProductName",      "WG-AutoSwitch"
       VALUE "CompanyName",      "WG-AutoSwitch contributors"
-      VALUE "LegalCopyright",   "MIT License"
+      VALUE "LegalCopyright",   "Copyright (c) 2026 benerages"
       VALUE "ProductVersion",   WGAS_VERSION_STR
     END
   END

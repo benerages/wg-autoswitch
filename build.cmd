@@ -2,13 +2,17 @@
 rem build.cmd - baut WG-AutoSwitch (wgas.exe = Dienst/CLI, wgas-gui.exe = Oberflaeche)
 rem   build.cmd         Release fuer ARM64  -> build\arm64\wgas.exe + wgas-gui.exe
 rem   build.cmd x64     Release fuer x64    -> build\x64\wgas.exe
-rem   build.cmd test    Unit-Tests der Entscheidungslogik bauen und ausfuehren
+rem   build.cmd test    Unit-Tests (Entscheidungslogik, Uebersetzungen, Parser) bauen und ausfuehren
+rem   build.cmd test asan  dieselben Tests mit AddressSanitizer (nur auf x64-Rechnern) -> build\asan\
 rem Optional: set WGAS_SIGN_THUMB=<SHA1-Fingerabdruck> signiert mit einem Zertifikat aus dem Speicher.
-rem Optional: set WGAS_NOWX=1 macht Warnungen nicht zu Fehlern.
+rem Optional: set WGAS_NOWX=1 macht Warnungen nicht zu Fehlern (die von /sdl gemeldeten bleiben Fehler).
+rem Optional: set WGAS_SPECTRE=1 baut zusaetzlich mit /Qspectre (Spectre-Variante-1-Schutz; siehe README).
 setlocal EnableExtensions
 cd /d "%~dp0"
 
 set "HOSTARCH=x64"
+rem Systembibliotheken fuer wgas.exe/common.cpp - auch fuer die Tests, damit beide Listen nicht auseinanderlaufen.
+set "SYSLIBS=iphlpapi.lib wlanapi.lib advapi32.lib user32.lib wintrust.lib crypt32.lib bcrypt.lib version.lib"
 if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "HOSTARCH=arm64"
 
 if /i "%~1"=="test" goto :test
@@ -29,11 +33,15 @@ popd
 
 rem --- Compiler/Linker gemaess Projektvorgaben
 rem /MT + /NODEFAULTLIB:libucrt.lib ucrt.lib = statische vcruntime, dynamische UCRT (Teil von Windows 11)
-set "CFLAGS=/nologo /std:c++20 /utf-8 /O1 /GL /GS /guard:cf /W4 /permissive- /EHs-c- /GR- /MT /Zc:inline"
-set "CFLAGS=%CFLAGS% /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A00000C"
+rem Haertung: /GS /guard:cf /sdl (zusaetzliche Sicherheitspruefungen und -warnungen als Fehler),
+rem _MSVC_STL_HARDENING=1 (wirkt nur, falls je STL-Header genutzt werden), /CETCOMPAT auf x64.
+set "CFLAGS=/nologo /std:c++20 /utf-8 /O1 /GL /GS /guard:cf /sdl /W4 /permissive- /EHs-c- /GR- /MT /Zc:inline"
+set "CFLAGS=%CFLAGS% /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A00000C /D_MSVC_STL_HARDENING=1"
 if not defined WGAS_NOWX set "CFLAGS=%CFLAGS% /WX"
+rem /Qspectre nur auf Wunsch: braucht keine Spectre-Bibliotheken, ist fuer ARM64 aber noch nicht in CI erprobt.
+if defined WGAS_SPECTRE set "CFLAGS=%CFLAGS% /Qspectre"
 set "LFLAGS=/LTCG /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /guard:cf /MANIFEST:EMBED"
-set "LIBS=/NODEFAULTLIB:libucrt.lib ucrt.lib iphlpapi.lib wlanapi.lib advapi32.lib user32.lib wintrust.lib crypt32.lib bcrypt.lib version.lib"
+set "LIBS=/NODEFAULTLIB:libucrt.lib ucrt.lib %SYSLIBS%"
 if /i "%ARCH%"=="x64" set "LFLAGS=%LFLAGS% /CETCOMPAT"
 
 rem Dienst + CLI
@@ -52,13 +60,36 @@ exit /b 0
 
 :test
 call :vsenv %HOSTARCH% || exit /b 1
-if not exist build mkdir build
-cl /nologo /std:c++20 /utf-8 /W4 /WX /EHsc /Fobuild\ /Febuild\test_decide.exe tests\test_decide.cpp || goto :fail
-cl /nologo /std:c++20 /utf-8 /W4 /WX /EHsc /Fobuild\ /Febuild\test_i18n.exe tests\test_i18n.cpp || goto :fail
-cl /nologo /std:c++20 /utf-8 /W4 /WX /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A00000C /Fobuild\ /Febuild\test_parsers.exe tests\test_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link iphlpapi.lib wlanapi.lib advapi32.lib user32.lib wintrust.lib crypt32.lib bcrypt.lib version.lib winhttp.lib || goto :fail
-build\test_decide.exe || goto :fail
-build\test_i18n.exe || goto :fail
-build\test_parsers.exe || goto :fail
+set "TOUT=build"
+set "TFLAGS=/nologo /std:c++20 /utf-8 /W4 /WX /EHsc"
+set "TLINK=/NOLOGO"
+if /i not "%~2"=="asan" goto :test_build
+rem AddressSanitizer (MSVC: nur x64/x86). Laufzeit-DLL clang_rt.asan_dynamic-x86_64.dll liegt neben cl.exe;
+rem der Ordner wird ausdruecklich vorn in PATH gesetzt, damit die Tests sie sicher finden.
+rem HeapAlloc wird nur mit ASAN_OPTIONS=windows_hook_rtl_allocators=true ueberwacht (nicht voreingestellt).
+if /i not "%HOSTARCH%"=="x64" (
+  echo AddressSanitizer-Tests laufen nur auf x64-Rechnern.
+  exit /b 1
+)
+set "TOUT=build\asan"
+set "TFLAGS=%TFLAGS% /fsanitize=address /Zi /Od /MD /Fdbuild\asan\"
+set "TLINK=%TLINK% /INCREMENTAL:NO"
+set "PATH=%VCToolsInstallDir%bin\Hostx64\x64;%PATH%"
+:test_build
+if not exist "%TOUT%" mkdir "%TOUT%"
+rem Alle Quelldateien fuer die Pruefung, ob jeder T(L"...")-Schluessel in src\i18n_table.h steht
+set "I18N_SRCS="
+for %%F in (src\*.cpp src\*.h) do call :addsrc "%%F"
+cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_decide.exe tests\test_decide.cpp /link %TLINK% || goto :fail
+cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_i18n.exe tests\test_i18n.cpp /link %TLINK% || goto :fail
+cl %TFLAGS% /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A00000C /Fo%TOUT%\ /Fe%TOUT%\test_parsers.exe tests\test_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link %TLINK% %SYSLIBS% winhttp.lib shell32.lib ole32.lib || goto :fail
+%TOUT%\test_decide.exe || goto :fail
+%TOUT%\test_i18n.exe %I18N_SRCS% || goto :fail
+%TOUT%\test_parsers.exe || goto :fail
+exit /b 0
+
+:addsrc
+set "I18N_SRCS=%I18N_SRCS% %~1"
 exit /b 0
 
 rem --- Visual-Studio-Umgebung laden, falls cl.exe nicht schon fuer das Ziel bereit ist

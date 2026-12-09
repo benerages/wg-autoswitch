@@ -24,23 +24,35 @@ int  g_hotItem = -1;
 enum class Mark { None, Check, Cross };
 struct Pt { float x, y; };
 
-// Schild im 24er-Raster der Android-Vorlage: M12,3 L19,6 L19,11 C19,15.5 16,19.5 12,21 C8,19.5 5,15.5 5,11 L5,6 Z
+constexpr int kShieldMaxPts = 48;
+
+// Eigenes Wappenschild im 24er-Raster: gerade Oberkante mit abgerundeten Ecken, senkrechte
+// Seiten, unten zu einer Spitze zusammenlaufend (Bezierkurven). Hoechstens kShieldMaxPts Punkte.
 int ShieldOutline(Pt* out) {
     int n = 0;
-    out[n++] = { 12.0f, 3.0f };
-    out[n++] = { 19.0f, 6.0f };
-    out[n++] = { 19.0f, 11.0f };
-    auto bez = [&](Pt a, Pt b, Pt c, Pt d) {   // kubische Bezierkurve als 12 Strecken
+    auto quad = [&](Pt a, Pt b, Pt c, int steps, bool withEnd) {   // quadratische Bezierkurve
+        const int last = withEnd ? steps : steps - 1;
+        for (int i = 1; i <= last; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(steps), u = 1.0f - t;
+            out[n++] = { u * u * a.x + 2 * u * t * b.x + t * t * c.x, u * u * a.y + 2 * u * t * b.y + t * t * c.y };
+        }
+    };
+    auto cubic = [&](Pt a, Pt b, Pt c, Pt d) {   // kubische Bezierkurve als 12 Strecken
         for (int i = 1; i <= 12; ++i) {
             const float t = static_cast<float>(i) / 12.0f, u = 1.0f - t;
             out[n++] = { u * u * u * a.x + 3 * u * u * t * b.x + 3 * u * t * t * c.x + t * t * t * d.x,
                          u * u * u * a.y + 3 * u * u * t * b.y + 3 * u * t * t * c.y + t * t * t * d.y };
         }
     };
-    bez({ 19.0f, 11.0f }, { 19.0f, 15.5f }, { 16.0f, 19.5f }, { 12.0f, 21.0f });
-    bez({ 12.0f, 21.0f }, { 8.0f, 19.5f }, { 5.0f, 15.5f }, { 5.0f, 11.0f });
-    out[n++] = { 5.0f, 6.0f };
-    return n;
+    out[n++] = { 6.5f, 3.5f };
+    out[n++] = { 17.5f, 3.5f };
+    quad({ 17.5f, 3.5f }, { 19.0f, 3.5f }, { 19.0f, 5.0f }, 4, true);
+    out[n++] = { 19.0f, 11.5f };
+    cubic({ 19.0f, 11.5f }, { 19.0f, 16.5f }, { 15.5f, 19.8f }, { 12.0f, 21.5f });
+    cubic({ 12.0f, 21.5f }, { 8.5f, 19.8f }, { 5.0f, 16.5f }, { 5.0f, 11.5f });
+    out[n++] = { 5.0f, 5.0f };
+    quad({ 5.0f, 5.0f }, { 5.0f, 3.5f }, { 6.5f, 3.5f }, 4, false);   // Endpunkt = Startpunkt
+    return n;   // 2 + 4 + 1 + 12 + 12 + 1 + 3 = 35
 }
 
 bool InPolygon(const Pt* p, int n, float x, float y) {
@@ -75,8 +87,11 @@ HICON MakeShieldIcon(COLORREF c, int size, Mark mark) {
     HDC dc = GetDC(nullptr);
     HBITMAP color = CreateDIBSection(dc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
     ReleaseDC(nullptr, dc);
-    if (!color || !bits) return nullptr;
-    Pt shield[40];
+    if (!color || !bits) {
+        if (color) DeleteObject(color);
+        return nullptr;
+    }
+    Pt shield[kShieldMaxPts];
     const int ns = ShieldOutline(shield);
     const Pt check[] = { { 8.9f, 12.1f }, { 11.0f, 14.3f }, { 15.1f, 10.1f } };
     const Pt cross[] = { { 9.6f, 9.3f }, { 14.4f, 14.1f }, { 14.4f, 9.3f }, { 9.6f, 14.1f } };
@@ -111,14 +126,22 @@ HICON MakeShieldIcon(COLORREF c, int size, Mark mark) {
     // Null-initialisierte 1-bpp-Maske (WORD-ausgerichtete Zeilen): verhindert uninitialisierte Maskenbits.
     const size_t maskBytes = static_cast<size_t>(((size + 15) / 16) * 2) * static_cast<size_t>(size);
     void* maskBits = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, maskBytes ? maskBytes : 2);
+    if (!maskBits) {   // ohne definierte Maske kein Symbol (Aufrufer verwendet dann ein Ersatzsymbol)
+        DeleteObject(color);
+        return nullptr;
+    }
     HBITMAP mask = CreateBitmap(size, size, 1, 1, maskBits);
-    if (maskBits) HeapFree(GetProcessHeap(), 0, maskBits);
+    HeapFree(GetProcessHeap(), 0, maskBits);
+    if (!mask) {
+        DeleteObject(color);
+        return nullptr;
+    }
     ICONINFO ii;
     ii.fIcon = TRUE;
     ii.xHotspot = ii.yHotspot = 0;
     ii.hbmMask = mask;
     ii.hbmColor = color;
-    HICON icon = CreateIconIndirect(&ii);
+    HICON icon = CreateIconIndirect(&ii);   // nullptr bei Fehler
     DeleteObject(mask);
     DeleteObject(color);
     return icon;
@@ -226,14 +249,21 @@ void CreateIcons() {
     const int size = GetSystemMetricsForDpi(SM_CXSMICON, static_cast<UINT>(g_dpi));
     const int theme = TaskbarLight() ? 1 : 2;
     if (size == g_iconDpi && theme == g_iconTheme) return;
-    for (HICON& i : g_icons) if (i) DestroyIcon(i);
+    for (HICON& i : g_icons) if (i) { DestroyIcon(i); i = nullptr; }
     const bool light = theme == 1;
     g_icons[0] = MakeShieldIcon(light ? RGB(0x6B, 0x72, 0x80) : RGB(0x8A, 0x91, 0x9C), size, Mark::None);
     g_icons[1] = MakeShieldIcon(light ? RGB(0x1D, 0x4E, 0xD8) : RGB(0x4C, 0x8D, 0xFF), size, Mark::Check);
     g_icons[2] = MakeShieldIcon(light ? RGB(0xC2, 0x41, 0x0C) : RGB(0xF5, 0x9E, 0x0B), size, Mark::None);
     g_icons[3] = MakeShieldIcon(light ? RGB(0xB9, 0x1C, 0x1C) : RGB(0xF8, 0x71, 0x71), size, Mark::Cross);
-    g_iconDpi = size;
+    bool all = true;
+    for (HICON i : g_icons) all = all && i != nullptr;
+    g_iconDpi = all ? size : 0;   // bei einem Fehler beim naechsten Aufruf erneut versuchen
     g_iconTheme = theme;
+}
+
+HICON TrayIcon(int i) {
+    if (i >= 0 && i < static_cast<int>(_countof(g_icons)) && g_icons[i]) return g_icons[i];
+    return LoadIconW(nullptr, IDI_APPLICATION);   // gemeinsames Systemsymbol, wird nie freigegeben
 }
 
 BOOL CALLBACK SetFontProc(HWND h, LPARAM font) {
@@ -387,12 +417,17 @@ void FocusRing(HDC dc, RECT r, int inset, int thick, int radius) {
 }
 
 void DrawShield(HDC dc, int x, int y, int size, COLORREF c) {
-    auto P = [&](int px, int py) { POINT p = { x + MulDiv(px, size, 24), y + MulDiv(py, size, 24) }; return p; };
-    POINT pts[] = { P(12, 2), P(20, 5), P(20, 11), P(18, 16), P(12, 22), P(6, 16), P(4, 11), P(4, 5), P(12, 2) };
+    Pt outline[kShieldMaxPts];
+    const int n = ShieldOutline(outline);
+    POINT pts[kShieldMaxPts + 1];
+    for (int i = 0; i < n; ++i)
+        pts[i] = { x + static_cast<LONG>(outline[i].x * static_cast<float>(size) / 24.0f + 0.5f),
+                   y + static_cast<LONG>(outline[i].y * static_cast<float>(size) / 24.0f + 0.5f) };
+    pts[n] = pts[0];   // geschlossener Umriss
     const int pw = MulDiv(2, size, 24);
     HPEN p = CreatePen(PS_SOLID, pw < 2 ? 2 : pw, c);
     HGDIOBJ op = SelectObject(dc, p);
-    Polyline(dc, pts, _countof(pts));
+    Polyline(dc, pts, n + 1);
     SelectObject(dc, op);
     DeleteObject(p);
 }

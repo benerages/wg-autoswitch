@@ -12,6 +12,36 @@ namespace {
 constexpr DWORD kMaxApiBytes = 512 * 1024;
 constexpr DWORD kMaxZipBytes = 8 * 1024 * 1024;
 
+HANDLE g_cancelEv = nullptr;   // siehe SetUpdateCancelEvent
+
+bool Cancelled() { return g_cancelEv && WaitForSingleObject(g_cancelEv, 0) == WAIT_OBJECT_0; }
+
+// Startet exe verborgen und wartet hoechstens timeoutMs; bricht ab (Prozess beenden), wenn das
+// Abbruch-Ereignis gesetzt wird. Rueckgabe: Exitcode, ERROR_TIMEOUT, ERROR_CANCELLED oder Startfehler.
+DWORD RunCancellable(const wchar_t* exe, wchar_t* cmd, DWORD timeoutMs) {
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return GetLastError();
+    CloseHandle(pi.hThread);
+    const HANDLE waits[2] = { pi.hProcess, g_cancelEv };
+    const DWORD r = WaitForMultipleObjects(g_cancelEv ? 2u : 1u, waits, FALSE, timeoutMs);
+    DWORD code = ERROR_TIMEOUT;
+    if (r == WAIT_OBJECT_0) {
+        if (!GetExitCodeProcess(pi.hProcess, &code)) code = GetLastError();
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+        code = r == WAIT_OBJECT_0 + 1 ? ERROR_CANCELLED : ERROR_TIMEOUT;
+    }
+    CloseHandle(pi.hProcess);
+    return code;
+}
+
 // ---------------------------------------------------------------- HTTPS-Abruf
 
 // Nur HTTPS und nur GitHub-Hosts. Weiterleitungen (zu den GitHub-Downloadservern) folgt
@@ -23,6 +53,7 @@ bool AllowedHost(const wchar_t* host) {
 DWORD HttpGet(const wchar_t* url, DWORD maxBytes, BYTE** data, DWORD* size) {
     *data = nullptr;
     *size = 0;
+    if (Cancelled()) return ERROR_CANCELLED;
     wchar_t host[256], path[2048];
     URL_COMPONENTS uc;
     ZeroMemory(&uc, sizeof uc);
@@ -61,6 +92,7 @@ DWORD HttpGet(const wchar_t* url, DWORD maxBytes, BYTE** data, DWORD* size) {
     BYTE* buf = nullptr;
     DWORD used = 0, cap = 0;
     while (!err) {
+        if (Cancelled()) { err = ERROR_CANCELLED; break; }
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(req, &avail)) { err = GetLastError(); break; }
         if (!avail) break;
@@ -247,6 +279,32 @@ bool IsSafeAssetName(const wchar_t* s) {
     return n > 0 && s[0] != L'.' && s[n - 1] != L'.';
 }
 
+// Release-Tag als einzelnes Pfadsegment: [A-Za-z0-9._+-], nicht leer, kein ".." und nicht nur "." -
+// damit sind "/", "\\", "%" (kodierte Punkte/Schraegstriche), "?" und "#" ausgeschlossen.
+bool IsSafeTagSegment(const wchar_t* s, size_t n) {
+    if (n == 0 || n > 64 || s[0] == L'.') return false;
+    for (size_t i = 0; i < n; ++i) {
+        const wchar_t c = s[i];
+        const bool ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
+                        c == L'.' || c == L'_' || c == L'-' || c == L'+';
+        if (!ok) return false;
+        if (c == L'.' && i > 0 && s[i - 1] == L'.') return false;
+    }
+    return true;
+}
+
+// Prueft, dass url genau "https://github.com/<repo>/releases/download/<tag>/<datei>" ist
+// (prefix = alles bis einschliesslich "download/"), mit genau einem Tag-Segment und einem sicheren
+// Dateinamen. Rueckgabe: Zeiger auf den Dateinamen in url oder nullptr.
+const wchar_t* AssetFileName(const wchar_t* url, const wchar_t* prefix) {
+    if (!StartsWithI(url, prefix)) return nullptr;
+    const wchar_t* rest = url + StrLen(prefix);
+    const wchar_t* slash = wcschr(rest, L'/');
+    if (!slash || !IsSafeTagSegment(rest, static_cast<size_t>(slash - rest))) return nullptr;
+    const wchar_t* fname = slash + 1;
+    return IsSafeAssetName(fname) ? fname : nullptr;   // kein weiteres "/", "\\", "%", "?" oder ".."
+}
+
 DWORD WriteFileAll(const wchar_t* path, const BYTE* data, DWORD size) {
     HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return GetLastError();
@@ -338,15 +396,14 @@ void ParseReleaseJson(const char* js, size_t len, const wchar_t* arch, UpdateInf
                             if (ReadJsonRawString(js, len, p, tmp, kTmpCap)) {
                                 wchar_t asset[512];
                                 Utf8ToWideTrunc(tmp, asset, _countof(asset));
-                                if (StartsWithI(asset, prefix)) {
-                                    const wchar_t* slash = wcsrchr(asset, L'/');
-                                    const wchar_t* fname = slash ? slash + 1 : asset;
-                                    if (EndsWithI(asset, archSuffix) && IsSafeAssetName(fname)) {
-                                        StrCopy(u.zipUrl, _countof(u.zipUrl), asset);
-                                        StrCopy(u.zipName, _countof(u.zipName), fname);
-                                    } else if (EndsWithI(asset, L"/SHA256SUMS.txt")) {
-                                        StrCopy(u.sumsUrl, _countof(u.sumsUrl), asset);
-                                    }
+                                // Nur exakt .../releases/download/<tag>/<datei>; Pfadtricks wie "/../",
+                                // kodierte Zeichen (%2e, %2f, %5c) oder weitere Segmente werden verworfen.
+                                const wchar_t* fname = AssetFileName(asset, prefix);
+                                if (fname && EndsWithI(fname, archSuffix)) {
+                                    StrCopy(u.zipUrl, _countof(u.zipUrl), asset);
+                                    StrCopy(u.zipName, _countof(u.zipName), fname);
+                                } else if (fname && StrIEq(fname, L"SHA256SUMS.txt")) {
+                                    StrCopy(u.sumsUrl, _countof(u.sumsUrl), asset);
                                 }
                             }
                         } else {
@@ -400,6 +457,8 @@ bool ParseSha256Sums(const char* text, const wchar_t* fileName, wchar_t* hexOut,
     }
     return false;
 }
+
+void SetUpdateCancelEvent(HANDLE ev) { g_cancelEv = ev; }
 
 bool IsProjectUrl(const wchar_t* url) {
     wchar_t prefix[160];
@@ -473,11 +532,11 @@ DWORD DownloadUpdate(const UpdateInfo& u, wchar_t* dir, size_t dirCap, wchar_t* 
     if (!e) e = HttpGet(u.zipUrl, kMaxZipBytes, &data, &size);
     if (!e) e = WriteFileAll(zip, data, size);
     if (data) HeapFree(GetProcessHeap(), 0, data);
+    if (!e && Cancelled()) e = ERROR_CANCELLED;
     if (e) {
         if (sums) HeapFree(GetProcessHeap(), 0, sums);
         DeleteDirRecursive(base);
-        FormatBuf(msg, msgCap, T(L"Download fehlgeschlagen (Fehler %lu)."), e);
-        return e;
+        return e;   // msg bleibt leer: die Oberflaeche erklaert den Fehlercode (Rate-Limit, offline ...)
     }
 
     // 2. SHA-256 gegen die Zeile "<hash>  <zipName>" in SHA256SUMS.txt
@@ -491,14 +550,20 @@ DWORD DownloadUpdate(const UpdateInfo& u, wchar_t* dir, size_t dirCap, wchar_t* 
     }
 
     // 3. Entpacken mit tar.exe aus System32 (Windows 10 1803+); keine weitere Bibliothek noetig.
-    wchar_t sysDir[MAX_PATH], tar[MAX_PATH], cmd[MAX_PATH * 3], exe[MAX_PATH], gui[MAX_PATH];
+    wchar_t sysDir[MAX_PATH], tar[MAX_PATH], cmd[MAX_PATH * 3], exe[MAX_PATH] = L"", gui[MAX_PATH] = L"";
     const UINT sn = GetSystemDirectoryW(sysDir, MAX_PATH);
-    if (!sn || sn >= MAX_PATH ||
-        !FormatExact(tar, _countof(tar), L"%ls\\tar.exe", sysDir) ||
-        !FormatExact(cmd, _countof(cmd), L"\"%ls\" -xf \"%ls\" -C \"%ls\"", tar, zip, pkg) ||
-        !FormatExact(exe, _countof(exe), L"%ls\\wgas.exe", pkg) ||
-        !FormatExact(gui, _countof(gui), L"%ls\\wgas-gui.exe", pkg) ||
-        RunProcessWait(tar, cmd, 60000, true) != 0 || !FileExists(exe) || !FileExists(gui)) {
+    DWORD tarRc = ERROR_FILENAME_EXCED_RANGE;
+    if (sn && sn < MAX_PATH &&
+        FormatExact(tar, _countof(tar), L"%ls\\tar.exe", sysDir) &&
+        FormatExact(cmd, _countof(cmd), L"\"%ls\" -xf \"%ls\" -C \"%ls\"", tar, zip, pkg) &&
+        FormatExact(exe, _countof(exe), L"%ls\\wgas.exe", pkg) &&
+        FormatExact(gui, _countof(gui), L"%ls\\wgas-gui.exe", pkg))
+        tarRc = RunCancellable(tar, cmd, 60000);
+    if (tarRc == ERROR_CANCELLED || (tarRc == NO_ERROR && Cancelled())) {
+        DeleteDirRecursive(base);
+        return ERROR_CANCELLED;
+    }
+    if (tarRc != NO_ERROR || !FileExists(exe) || !FileExists(gui)) {
         DeleteDirRecursive(base);
         FormatBuf(msg, msgCap, L"%ls", T(L"Entpacken fehlgeschlagen."));
         return ERROR_INVALID_DATA;

@@ -30,7 +30,7 @@ static void TestConfigRoundTrip() {
     ResetConfig(c);
     c.debounceMs = 3250;
     c.noNetworkOn = true;
-    c.captiveWait = false;
+    c.captiveWait = true;   // nicht die Voreinstellung (ignore), damit der Rundweg etwas prueft
     c.defaultTunnel = AddTunnel(c, L"wg-home");
     const int office = AddTunnel(c, L"wg-office");
 
@@ -62,7 +62,7 @@ static void TestConfigRoundTrip() {
     CHECK(LoadConfig(path, loaded, err, _countof(err)));
     CHECK(loaded.debounceMs == 3250);
     CHECK(loaded.noNetworkOn == true);
-    CHECK(loaded.captiveWait == false);
+    CHECK(loaded.captiveWait == true);
     CHECK(loaded.ruleCount == 2);
     CHECK(loaded.defaultTunnel >= 0 && StrEq(loaded.tunnels[loaded.defaultTunnel], L"wg-home"));
     CHECK(StrEq(loaded.rules[0].name, L"home-wifi"));
@@ -104,6 +104,35 @@ static void TestConfigErrors() {
     DeleteFileW(path);
 }
 
+// Schreibt text in eine eigene Temp-Datei (je Fall ein eigener Name: die Profile-API cached Dateien)
+// und laedt sie mit LoadConfig.
+static bool LoadIniText(const wchar_t* tag, const wchar_t* text, Config& c) {
+    wchar_t path[MAX_PATH], err[256];
+    MakeTempIni(path, _countof(path), tag);
+    CHECK(WriteUtf16File(path, text, false));
+    const bool ok = LoadConfig(path, c, err, _countof(err));
+    DeleteFileW(path);
+    return ok;
+}
+
+// captive_portal: Voreinstellung ignore (1.5.3, H3); "wait" muss ausdruecklich gesetzt werden.
+static void TestConfigCaptiveDefault() {
+    Config c;
+    ResetConfig(c);
+    CHECK(c.captiveWait == false);
+
+    CHECK(LoadIniText(L"captive-none", L"[general]\r\ndefault_tunnel = wg-home\r\n", c));
+    CHECK(c.captiveWait == false);
+
+    CHECK(LoadIniText(L"captive-wait", L"[general]\r\ndefault_tunnel = wg-home\r\ncaptive_portal = wait\r\n", c));
+    CHECK(c.captiveWait == true);
+
+    CHECK(LoadIniText(L"captive-ignore", L"[general]\r\ndefault_tunnel = wg-home\r\ncaptive_portal = ignore\r\n", c));
+    CHECK(c.captiveWait == false);
+
+    CHECK(!LoadIniText(L"captive-bad", L"[general]\r\ndefault_tunnel = wg-home\r\ncaptive_portal = sometimes\r\n", c));
+}
+
 static void TestParseStatus() {
     wchar_t buf[2048];
     StrCopy(buf, _countof(buf),
@@ -131,33 +160,247 @@ static void TestParseStatus() {
     CHECK(m.nIf == 1 && m.ifs[0].hasSsid && StrEq(m.ifs[0].ssid, L"MeinWLAN") && StrEq(m.ifRule[0], L"home"));
     CHECK(m.nTun == 1 && StrEq(m.tun[0].name, L"wg-home") && m.tun[0].rx == 1024 && m.tun[0].tx == 2048);
     CHECK(m.cfg.ruleCount == 1 && m.cfg.rules[0].tunnel == kNoTunnel);
+    // Antwort eines aelteren Dienstes ohne SNAP/PORTAL/CAPTIVETO: Netzbild gilt als gueltig, kein Portal.
+    CHECK(m.snapOk && !m.portal && !m.captiveExpired);
 }
 
-static void TestUpdateParsers() {
+// 1.5.3: neue Statuszeilen SNAP, PORTAL und CAPTIVETO (Captive Portal mit 5-Minuten-Grenze).
+static void TestParseStatusCaptiveTags() {
+    wchar_t buf[1024];
+    StrCopy(buf, _countof(buf),
+            L"V\t2\n"
+            L"SVC\tauto\t0\t\n"
+            L"OPT\t2500\t0\t1\twg-home\n"
+            L"TARGET\t\t1\t0\t0\n"
+            L"CONN\t3\n"
+            L"SNAP\t0\n"
+            L"PORTAL\t1\n"
+            L"CAPTIVETO\t1\n");
+    StatusModel m;
+    ZeroBytes(&m, sizeof m);
+    ParseStatus(buf, m);
+    CHECK(m.cfg.captiveWait);
+    CHECK(m.captive);
+    CHECK(!m.snapOk);
+    CHECK(m.portal);
+    CHECK(m.captiveExpired);
+
+    // Werte 0 werden als false gelesen
+    StrCopy(buf, _countof(buf), L"V\t2\nSNAP\t1\nPORTAL\t0\nCAPTIVETO\t0\n");
+    ParseStatus(buf, m);
+    CHECK(m.snapOk && !m.portal && !m.captiveExpired);
+
+    // Felder muessen bei jedem Aufruf zurueckgesetzt werden (Modell wird in der GUI wiederverwendet)
+    StrCopy(buf, _countof(buf), L"V\t2\nSNAP\t0\nPORTAL\t1\nCAPTIVETO\t1\nTARGET\twg-home\t1\t0\t0\n");
+    ParseStatus(buf, m);
+    CHECK(m.portal && m.captiveExpired && m.captive && !m.snapOk);
+    StrCopy(buf, _countof(buf), L"V\t2\nTARGET\twg-home\t0\t0\t0\n");
+    ParseStatus(buf, m);
+    CHECK(!m.portal);
+    CHECK(!m.captiveExpired);
+    CHECK(!m.captive);
+    CHECK(m.snapOk);
+}
+
+// --- Release-JSON (Update-Pruefung) -------------------------------------------------
+// Jeder Angriff wird fuer sich geprueft; zipUrl/sumsUrl werden exakt verglichen.
+
+#define REL_BASE "https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/"
+static const wchar_t kRealZipX64[]   = L"https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip";
+static const wchar_t kRealZipArm64[] = L"https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-arm64.zip";
+static const wchar_t kRealSums[]     = L"https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/SHA256SUMS.txt";
+static const wchar_t kRealPage[]     = L"https://github.com/benerages/wg-autoswitch/releases/tag/v1.6.0";
+
+static void ParseJson(const char* js, const wchar_t* arch, UpdateInfo& u) {
+    ZeroBytes(&u, sizeof u);
+    ParseReleaseJson(js, std::strlen(js), arch, u);
+}
+
+static void TestReleaseJsonValid() {
     const char json[] =
         "{"
-        "  \"author\": {\"html_url\": \"https://evil.example/fake\", \"tag_name\": \"v9.9.9\"},"
         "  \"tag_name\": \"v1.6.0\","
         "  \"html_url\": \"https://github.com/benerages/wg-autoswitch/releases/tag/v1.6.0\","
         "  \"body\": \"Fix \\u00fc & \\uD83D\\uDE80 & nul\\u0000tail\","
         "  \"assets\": ["
-        "    {\"browser_download_url\": \"https://evil.example/wg-autoswitch-1.6.0-windows-arm64.zip\"},"
-        "    {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-arm64.zip\"},"
-        "    {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip\"},"
-        "    {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/SHA256SUMS.txt\"}"
+        "    {\"name\": \"wg-autoswitch-1.6.0-windows-arm64.zip\", \"size\": 123, \"uploader\": {\"login\": \"x\"},"
+        "     \"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-arm64.zip\"},"
+        "    {\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.zip\", \"state\": \"uploaded\"},"
+        "    {\"browser_download_url\": \"" REL_BASE "SHA256SUMS.txt\"}"
         "  ]"
         "}";
     UpdateInfo u;
-    ZeroBytes(&u, sizeof u);
-    ParseReleaseJson(json, sizeof(json) - 1, L"x64", u);
+    ParseJson(json, L"x64", u);
     CHECK(StrEq(u.tag, L"v1.6.0"));
+    CHECK(StrEq(u.pageUrl, kRealPage));
     CHECK(IsProjectUrl(u.pageUrl));
+    CHECK(StrEq(u.zipUrl, kRealZipX64));
     CHECK(StrEq(u.zipName, L"wg-autoswitch-1.6.0-windows-x64.zip"));
-    CHECK(ContainsI(u.sumsUrl, L"SHA256SUMS.txt"));
+    CHECK(StrEq(u.sumsUrl, kRealSums));
     // \u0000 darf den String nicht vorzeitig abschneiden
     CHECK(ContainsI(u.notes, L"tail"));
-    CHECK(ContainsI(u.notes, L"Fix \u00FC"));
+    CHECK(ContainsI(u.notes, L"Fix ü"));
 
+    ParseJson(json, L"arm64", u);
+    CHECK(StrEq(u.zipUrl, kRealZipArm64));
+    CHECK(StrEq(u.zipName, L"wg-autoswitch-1.6.0-windows-arm64.zip"));
+    CHECK(StrEq(u.sumsUrl, kRealSums));
+}
+
+// Fremde Paketadressen fuer DIESELBE Architektur vor und nach der echten: es zaehlt nur die Projektadresse.
+static void TestReleaseJsonForeignZipSameArch() {
+    const char json[] =
+        "{"
+        "  \"tag_name\": \"v1.6.0\","
+        "  \"assets\": ["
+        "    {\"browser_download_url\": \"https://evil.example/x/wg-autoswitch-1.6.0-windows-x64.zip\"},"
+        "    {\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.zip\"},"
+        "    {\"browser_download_url\": \"https://evil.example/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip\"},"
+        "    {\"browser_download_url\": \"https://github.com.evil.example/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip\"},"
+        "    {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch-evil/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip\"},"
+        "    {\"browser_download_url\": \"http://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip\"},"
+        "    {\"browser_download_url\": \"" REL_BASE "SHA256SUMS.txt\"}"
+        "  ]"
+        "}";
+    UpdateInfo u;
+    ParseJson(json, L"x64", u);
+    CHECK(StrEq(u.zipUrl, kRealZipX64));
+    CHECK(StrEq(u.zipName, L"wg-autoswitch-1.6.0-windows-x64.zip"));
+    CHECK(StrEq(u.sumsUrl, kRealSums));
+}
+
+// Nur fremde Adressen (Paket und Pruefsummen): nichts darf uebernommen werden.
+static void TestReleaseJsonOnlyForeign() {
+    const char json[] =
+        "{"
+        "  \"tag_name\": \"v1.6.0\","
+        "  \"assets\": ["
+        "    {\"browser_download_url\": \"https://evil.example/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip\"},"
+        "    {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch-evil/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip\"},"
+        "    {\"browser_download_url\": \"https://evil.example/benerages/wg-autoswitch/releases/download/v1.6.0/SHA256SUMS.txt\"}"
+        "  ]"
+        "}";
+    UpdateInfo u;
+    ParseJson(json, L"x64", u);
+    CHECK(u.zipUrl[0] == 0);
+    CHECK(u.zipName[0] == 0);
+    CHECK(u.sumsUrl[0] == 0);
+}
+
+// Fremde SHA256SUMS.txt vor und nach der echten: es zaehlt nur die Projektadresse.
+static void TestReleaseJsonForeignSums() {
+    const char json[] =
+        "{"
+        "  \"tag_name\": \"v1.6.0\","
+        "  \"assets\": ["
+        "    {\"browser_download_url\": \"https://evil.example/v1.6.0/SHA256SUMS.txt\"},"
+        "    {\"browser_download_url\": \"" REL_BASE "SHA256SUMS.txt\"},"
+        "    {\"browser_download_url\": \"https://github.com.evil.example/benerages/wg-autoswitch/releases/download/v1.6.0/SHA256SUMS.txt\"},"
+        "    {\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.zip\"}"
+        "  ]"
+        "}";
+    UpdateInfo u;
+    ParseJson(json, L"x64", u);
+    CHECK(StrEq(u.sumsUrl, kRealSums));
+    CHECK(StrEq(u.zipUrl, kRealZipX64));
+}
+
+// Verschachtelte Objekte stehen HINTER den echten Feldern: ein Parser, der verschachtelte Schluessel
+// uebernimmt, wuerde sie mit falschen Werten ueberschreiben.
+static void TestReleaseJsonNestedIgnored() {
+    const char json[] =
+        "{"
+        "  \"tag_name\": \"v1.6.0\","
+        "  \"html_url\": \"https://github.com/benerages/wg-autoswitch/releases/tag/v1.6.0\","
+        "  \"body\": \"echte Notizen\","
+        "  \"assets\": ["
+        "    {\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.zip\","
+        "     \"uploader\": {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/v9.9.9/wg-autoswitch-9.9.9-windows-x64.zip\"}},"
+        "    {\"browser_download_url\": \"" REL_BASE "SHA256SUMS.txt\","
+        "     \"uploader\": {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/v9.9.9/SHA256SUMS.txt\"}}"
+        "  ],"
+        "  \"author\": {\"html_url\": \"https://evil.example/fake\", \"tag_name\": \"v9.9.9\", \"body\": \"gefaelscht\","
+        "              \"assets\": [{\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/v9.9.9/wg-autoswitch-9.9.9-windows-x64.zip\"}]},"
+        "  \"reactions\": [{\"tag_name\": \"v9.9.8\"}, \"x\", 1, true, null]"
+        "}";
+    UpdateInfo u;
+    ParseJson(json, L"x64", u);
+    CHECK(StrEq(u.tag, L"v1.6.0"));
+    CHECK(StrEq(u.pageUrl, kRealPage));
+    CHECK(StrEq(u.notes, L"echte Notizen"));
+    CHECK(StrEq(u.zipUrl, kRealZipX64));
+    CHECK(StrEq(u.zipName, L"wg-autoswitch-1.6.0-windows-x64.zip"));
+    CHECK(StrEq(u.sumsUrl, kRealSums));
+}
+
+// Pfadtricks innerhalb der Projektadresse: ".." / "." als Segment, kodierte Punkte und Schraegstriche
+// (%2e, %2f, %5c in beliebiger Schreibung), Backslashes, zusaetzliche oder leere Segmente, Query/Fragment.
+// Jede boese Adresse steht HINTER der echten und darf sie nicht ersetzen; allein darf sie nichts liefern.
+static void TestReleaseJsonPathTricks() {
+    static const char* const bad[] = {
+        "v1.6.0/../../../other/repo/releases/download/v1/wg-autoswitch-1.6.0-windows-x64.zip",
+        "../../../../other/repo/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip",
+        "./wg-autoswitch-1.6.0-windows-x64.zip",
+        "v1.6.0/./wg-autoswitch-1.6.0-windows-x64.zip",
+        "v1.6.0/../wg-autoswitch-1.6.0-windows-x64.zip",
+        "v1.6.0/%2e%2e/wg-autoswitch-1.6.0-windows-x64.zip",
+        "v1.6.0/%2E%2E/wg-autoswitch-1.6.0-windows-x64.zip",
+        "%2e%2e/wg-autoswitch-1.6.0-windows-x64.zip",
+        "v1.6.0%2F..%2Fx/wg-autoswitch-1.6.0-windows-x64.zip",
+        "v1.6.0/x%2fwg-autoswitch-1.6.0-windows-x64.zip",
+        "v1.6.0/x%5Cwg-autoswitch-1.6.0-windows-x64.zip",
+        "v1.6.0%5c..%5cother/wg-autoswitch-1.6.0-windows-x64.zip",
+        "v1.6.0\\\\..\\\\wg-autoswitch-1.6.0-windows-x64.zip",
+        "v1.6.0/x\\\\wg-autoswitch-1.6.0-windows-x64.zip",
+        "v1.6.0/extra/wg-autoswitch-1.6.0-windows-x64.zip",
+        "/wg-autoswitch-1.6.0-windows-x64.zip",
+        "wg-autoswitch-1.6.0-windows-x64.zip",
+        "v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip?x=1",
+        "v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip#f",
+        "v1.6.0/../x/SHA256SUMS.txt",
+        "v1.6.0/%2e%2e/SHA256SUMS.txt",
+        "v1.6.0/extra/SHA256SUMS.txt",
+        "v1.6.0\\\\SHA256SUMS.txt",
+        "../SHA256SUMS.txt",
+        "/SHA256SUMS.txt",
+        "v1.6.0/x/../SHA256SUMS.txt",
+    };
+    static char json[2048];
+    for (const char* b : bad) {
+        UpdateInfo u;
+        std::snprintf(json, sizeof json,
+                      "{\"tag_name\": \"v1.6.0\", \"assets\": ["
+                      "{\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.zip\"},"
+                      "{\"browser_download_url\": \"" REL_BASE "SHA256SUMS.txt\"},"
+                      "{\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/%s\"}]}",
+                      b);
+        ParseJson(json, L"x64", u);
+        CHECK(StrEq(u.zipUrl, kRealZipX64));
+        CHECK(StrEq(u.zipName, L"wg-autoswitch-1.6.0-windows-x64.zip"));
+        CHECK(StrEq(u.sumsUrl, kRealSums));
+
+        std::snprintf(json, sizeof json,
+                      "{\"tag_name\": \"v1.6.0\", \"assets\": ["
+                      "{\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/%s\"}]}",
+                      b);
+        ParseJson(json, L"x64", u);
+        CHECK(u.zipUrl[0] == 0);
+        CHECK(u.zipName[0] == 0);
+        CHECK(u.sumsUrl[0] == 0);
+    }
+}
+
+static void TestIsProjectUrl() {
+    CHECK(IsProjectUrl(kRealPage));
+    CHECK(IsProjectUrl(L"https://github.com/benerages/wg-autoswitch/releases"));
+    CHECK(!IsProjectUrl(L"https://github.com/benerages/wg-autoswitch-evil/releases"));
+    CHECK(!IsProjectUrl(L"https://github.com.evil.example/benerages/wg-autoswitch/releases"));
+    CHECK(!IsProjectUrl(L"http://github.com/benerages/wg-autoswitch/releases"));
+    CHECK(!IsProjectUrl(L"https://evil.example/fake"));
+    CHECK(!IsProjectUrl(L""));
+}
+
+static void TestSha256Sums() {
     // SHA256SUMS mit UTF-8 BOM, Binaer-Stern und CRLF
     const char sums[] =
         "\xEF\xBB\xBF"
@@ -174,11 +417,21 @@ static void TestUpdateParsers() {
 }
 
 int main() {
-    InitLanguage(false);
+    // Sprache bewusst NICHT aus Registry/System lesen (InitLanguage): die Tests laufen fest auf Englisch
+    // (Voreinstellung in i18n.cpp) und haengen so nicht von der Rechnereinstellung ab.
     TestConfigRoundTrip();
     TestConfigErrors();
+    TestConfigCaptiveDefault();
     TestParseStatus();
-    TestUpdateParsers();
+    TestParseStatusCaptiveTags();
+    TestReleaseJsonValid();
+    TestReleaseJsonForeignZipSameArch();
+    TestReleaseJsonOnlyForeign();
+    TestReleaseJsonForeignSums();
+    TestReleaseJsonNestedIgnored();
+    TestReleaseJsonPathTricks();
+    TestIsProjectUrl();
+    TestSha256Sums();
     std::printf("%d Parser-Pruefungen, %d Fehler\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }

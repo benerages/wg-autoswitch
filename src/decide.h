@@ -83,7 +83,7 @@ inline void ResetConfig(Config& c) {
     c.debounceMs    = 2500;
     c.defaultTunnel = kNoTunnel;
     c.noNetworkOn   = false;
-    c.captiveWait   = true;
+    c.captiveWait   = false;
 }
 
 inline int StrLen(const wchar_t* s) { int n = 0; while (s[n]) ++n; return n; }
@@ -342,7 +342,10 @@ inline unsigned long long NetFingerprint(const IfInfo* ifs, int n) {
 //   n == 0              -> kein Netz -> Tunnel aus (F3), ausser no_network = on
 //   mehrere Schnittstellen (F5): Tunnel nur aus, wenn ALLE ein "none" ergeben.
 //     Verlangen Schnittstellen verschiedene Tunnel -> Standardtunnel (Konflikt = Fail-safe).
-inline Decision Decide(const Config& c, const IfInfo* ifs, int n, Connectivity conn, bool stateKnown) {
+//   captiveExpired = true -> die begrenzte Wartezeit auf die Portal-Anmeldung ist in dieser
+//     Episode abgelaufen (siehe CaptiveEpisode): Tunnel wird nicht mehr zurueckgehalten.
+inline Decision Decide(const Config& c, const IfInfo* ifs, int n, Connectivity conn, bool stateKnown,
+                       bool captiveExpired = false) {
     Decision d{ kNoTunnel, false, false, false };
     if (!stateKnown || n < 0) {
         d.tunnel = c.defaultTunnel;
@@ -365,13 +368,50 @@ inline Decision Decide(const Config& c, const IfInfo* ifs, int n, Connectivity c
     d.conflict = conflict;
     d.tunnel = conflict ? c.defaultTunnel : chosen;
 
-    // Captive Portal (Hotel, Zug): Anmeldung ist nur ohne Tunnel moeglich. Erst wenn
-    // Windows (NLA) vollen Internetzugang meldet, kommt der Tunnel.
-    if (d.tunnel != kNoTunnel && conn == Connectivity::Constrained && c.captiveWait) {
+    // Captive Portal (Hotel, Zug), nur mit captive_portal = wait: Anmeldung ist nur ohne Tunnel
+    // moeglich. Die Meldung "eingeschraenkt" kann ein fremdes Netz faelschen, deshalb ist das
+    // Warten zeitlich begrenzt (captiveExpired) und standardmaessig aus.
+    if (d.tunnel != kNoTunnel && conn == Connectivity::Constrained && c.captiveWait && !captiveExpired) {
         d.tunnel = kNoTunnel;
         d.captiveHold = true;
     }
     return d;
+}
+
+// Captive-Portal-Episode: begrenzt das Zurueckhalten des Tunnels auf timeoutMs je Netz.
+// Eine Episode endet, wenn sich das Netz aendert (Fingerabdruck) oder Windows vollen
+// Internetzugang meldet; kurze Zwischenzustaende (unbekannt, lokal) beenden sie nicht,
+// sonst liesse sich die Grenze durch Flattern der Meldung beliebig verlaengern.
+struct CaptiveEpisode {
+    unsigned long long fp;        // Netz der laufenden Episode
+    unsigned long long sinceMs;   // Beginn des Zurueckhaltens (0 = haelt nicht zurueck)
+    bool               expired;   // Wartezeit in dieser Episode abgelaufen
+};
+
+// Vor Decide aufrufen (nur mit gueltigem Netzwerkzustand). Liefert true, wenn die Wartezeit
+// gerade eben abgelaufen ist (fuer Protokoll/Benachrichtigung).
+inline bool CaptiveUpdate(CaptiveEpisode& e, unsigned long long fp, Connectivity conn,
+                          unsigned long long nowMs, unsigned long long timeoutMs) {
+    if (fp != e.fp || conn == Connectivity::Internet) {
+        e.fp = fp;
+        e.sinceMs = 0;
+        e.expired = false;
+    }
+    if (e.sinceMs && !e.expired && nowMs - e.sinceMs >= timeoutMs) {
+        e.expired = true;
+        return true;
+    }
+    return false;
+}
+
+// Nach Decide aufrufen: merkt den Beginn des Zurueckhaltens und liefert die verbleibende
+// Wartezeit in ms (0 = kein Zurueckhalten, kein Zeitgeber noetig).
+inline unsigned long long CaptiveRemaining(CaptiveEpisode& e, bool hold, unsigned long long nowMs,
+                                           unsigned long long timeoutMs) {
+    if (!hold) return 0;
+    if (!e.sinceMs) e.sinceMs = nowMs ? nowMs : 1;
+    const unsigned long long elapsed = nowMs >= e.sinceMs ? nowMs - e.sinceMs : 0;
+    return elapsed >= timeoutMs ? 1 : timeoutMs - elapsed;
 }
 
 } // namespace wgas

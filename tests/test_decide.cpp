@@ -142,23 +142,57 @@ int main() {
         Decision d = Decide(g_cfg, f, 1, Inet, false);
         CHECK(d.tunnel == 0 && d.failSafe);
     }
-    // Captive Portal: unbekanntes Netz, eingeschraenkt -> warten
+    // Captive Portal: Vorgabe "ignore" -> Tunnel bleibt auch bei eingeschraenkter Konnektivitaet an
     {
+        Config def;
+        ResetConfig(def);
+        CHECK(!def.captiveWait);
+        IfInfo f[1] = { MakeIf(IfKind::Wifi, kOtherMac, L"", L"Hotel-Gast") };
+        CHECK(!g_cfg.captiveWait);
+        Decision d = Decide(g_cfg, f, 1, Connectivity::Constrained, true);
+        CHECK(d.tunnel == 0 && !d.captiveHold);
+    }
+    // Captive Portal mit "wait": unbekanntes Netz, eingeschraenkt -> warten, aber nur bis zum Ablauf
+    {
+        g_cfg.captiveWait = true;
         IfInfo f[1] = { MakeIf(IfKind::Wifi, kOtherMac, L"", L"Hotel-Gast") };
         Decision d = Decide(g_cfg, f, 1, Connectivity::Constrained, true);
         CHECK(d.tunnel == kNoTunnel && d.captiveHold);
         d = Decide(g_cfg, f, 1, Connectivity::Internet, true);
         CHECK(d.tunnel == 0 && !d.captiveHold);
+        d = Decide(g_cfg, f, 1, Connectivity::Constrained, true, true);   // Wartezeit abgelaufen
+        CHECK(d.tunnel == 0 && !d.captiveHold);
         g_cfg.captiveWait = false;
         d = Decide(g_cfg, f, 1, Connectivity::Constrained, true);
         CHECK(d.tunnel == 0 && !d.captiveHold);
-        g_cfg.captiveWait = true;
     }
     // Captive-Status ist irrelevant, wenn Tunnel ohnehin aus
     {
+        g_cfg.captiveWait = true;
         IfInfo f[1] = { MakeIf(IfKind::Ethernet, kHomeMac, L"home.lan", nullptr) };
         Decision d = Decide(g_cfg, f, 1, Connectivity::Constrained, true);
         CHECK(d.tunnel == kNoTunnel && !d.captiveHold);
+        g_cfg.captiveWait = false;
+    }
+    // Captive-Episode: hoechstens 5 Minuten je Netz, Ende bei Netzwechsel oder Internet
+    {
+        const unsigned long long kTo = 5ull * 60 * 1000;
+        CaptiveEpisode e;
+        ZeroBytes(&e, sizeof e);
+        const auto C = Connectivity::Constrained;
+        CHECK(!CaptiveUpdate(e, 111, C, 1000, kTo) && !e.expired);
+        CHECK(CaptiveRemaining(e, true, 1000, kTo) == kTo);              // Beginn des Wartens
+        CHECK(!CaptiveUpdate(e, 111, C, 1000 + kTo - 1, kTo) && !e.expired);
+        CHECK(CaptiveRemaining(e, true, 1000 + kTo - 1, kTo) == 1);
+        CHECK(!CaptiveUpdate(e, 111, Connectivity::Unknown, 2000, kTo));  // Flattern beendet nicht
+        CHECK(CaptiveUpdate(e, 111, C, 1000 + kTo, kTo) && e.expired);    // abgelaufen
+        CHECK(!CaptiveUpdate(e, 111, C, 1000 + 2 * kTo, kTo) && e.expired);  // bleibt abgelaufen
+        CHECK(CaptiveRemaining(e, false, 1000 + 2 * kTo, kTo) == 0);
+        CHECK(!CaptiveUpdate(e, 222, C, 1000 + 2 * kTo, kTo) && !e.expired && e.sinceMs == 0);  // Netzwechsel
+        CaptiveRemaining(e, true, 5000 + 2 * kTo, kTo);
+        CHECK(e.sinceMs != 0);
+        CHECK(!CaptiveUpdate(e, 222, Connectivity::Internet, 6000 + 2 * kTo, kTo) && e.sinceMs == 0);  // Anmeldung ok
+        CHECK(CaptiveRemaining(e, false, 6000 + 2 * kTo, kTo) == 0 && e.sinceMs == 0);
     }
     // Hotspot vom Handy (Mobilfunk/USB) -> unbekannt -> Standardtunnel
     {

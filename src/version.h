@@ -6,9 +6,9 @@
 
 #define WGAS_VERSION_MAJOR 1
 #define WGAS_VERSION_MINOR 5
-#define WGAS_VERSION_PATCH 2
-#define WGAS_VERSION_STR   "1.5.2"
-#define WGAS_VERSION_WSTR  L"1.5.2"
+#define WGAS_VERSION_PATCH 3
+#define WGAS_VERSION_STR   "1.5.3"
+#define WGAS_VERSION_WSTR  L"1.5.3"
 
 // GitHub-Repository fuer die Update-Pruefung und den Download der Releases.
 #define WGAS_REPO_WSTR     L"benerages/wg-autoswitch"

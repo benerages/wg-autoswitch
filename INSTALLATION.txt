@@ -23,10 +23,26 @@ Install
   4. Exit the tray app once (tray menu > Exit) and start it again from
      C:\Program Files\WgAutoSwitch\wgas-gui.exe. From now on it starts
      automatically at sign-in. You can delete the unzipped folder.
-  5. Tab "Tunnels": "Import ..." (a .conf file, e.g. from the OPNsense
-     peer generator) or "From clipboard ...".
-  6. Tab "Auto-Tunneling", while connected to your home network:
-     "Save as trusted ...", then "Apply (admin)". Done.
+  5. Open the window (tray flyout > "Manage rules and tunnels"), page
+     "Tunnels": "Import" (a .conf file, e.g. from the OPNsense peer
+     generator) or "From clipboard".
+  6. While connected to your home network: tray flyout > "Save as trusted"
+     (or page "Rules" > "From current network"), then "Apply". Done.
+
+Your tunnel keys
+  Tunnels are stored DPAPI-encrypted (machine scope) as <name>.conf.dpapi
+  in C:\ProgramData\WgAutoSwitch\tunnels (SYSTEM and Administrators only),
+  the same format WireGuard for Windows uses. Plain .conf files from older
+  versions are converted automatically during the update.
+
+Hotel and train Wi-Fi (captive portal)
+  By default the tunnel stays on when Windows reports a login page. To log
+  in, switch the tunnel off for a moment (tray flyout > "Switch tunnel off"
+  or tray menu > "Disconnect"), log in, then choose "Back to automatic"
+  in the tray flyout.
+  Optionally, page "Behaviour" > "Wait for captive portal (max. 5 min)"
+  keeps the tunnel off while the login page is shown - for at most
+  5 minutes, then the tunnel comes back on.
 
 Windows SmartScreen
   As long as this release is not code-signed, Windows may warn on the first
@@ -52,6 +68,9 @@ Check the download (optional)
 More information, source code and help:
   https://github.com/benerages/wg-autoswitch
 
+WireGuard is a registered trademark of Jason A. Donenfeld. WG-AutoSwitch is
+not affiliated with the WireGuard project.
+
 
 DEUTSCH
 -------
@@ -75,10 +94,27 @@ Installation
      C:\Program Files\WgAutoSwitch\wgas-gui.exe neu starten. Ab jetzt startet
      sie automatisch bei der Anmeldung. Der entpackte Ordner kann gelöscht
      werden.
-  5. Reiter "Tunnel": "Importieren ..." (eine .conf-Datei, z. B. aus dem
-     Peer-Generator von OPNsense) oder "Aus Zwischenablage ...".
-  6. Reiter "Auto-Tunneling", während du im Heimnetz bist:
-     "Als vertraut speichern ...", dann "Übernehmen (Admin)". Fertig.
+  5. Das Fenster öffnen (Tray-Flyout > "Regeln und Tunnel verwalten"),
+     Seite "Tunnel": "Importieren" (eine .conf-Datei, z. B. aus dem
+     Peer-Generator von OPNsense) oder "Aus Zwischenablage".
+  6. Während du im Heimnetz bist: Tray-Flyout > "Als vertraut speichern"
+     (oder Seite "Regeln" > "Aus aktuellem Netz"), dann "Übernehmen". Fertig.
+
+Deine Tunnel-Schlüssel
+  Tunnel werden DPAPI-verschlüsselt (Maschinenkontext) als
+  <Name>.conf.dpapi in C:\ProgramData\WgAutoSwitch\tunnels abgelegt (nur
+  SYSTEM und Administratoren) - im selben Format wie bei WireGuard für
+  Windows. Unverschlüsselte .conf-Dateien älterer Versionen werden beim
+  Update automatisch umgewandelt.
+
+WLAN im Hotel oder Zug (Captive Portal)
+  Standardmäßig bleibt der Tunnel an, wenn Windows eine Anmeldeseite meldet.
+  Zum Anmelden den Tunnel kurz ausschalten (Tray-Flyout > "Tunnel
+  ausschalten" oder Tray-Menü > "Trennen"), anmelden und danach im
+  Tray-Flyout "Zurück zur Automatik" wählen.
+  Optional hält Seite "Verhalten" > "Captive Portal abwarten (max. 5 Min.)"
+  den Tunnel aus, solange die Anmeldeseite angezeigt wird - höchstens
+  5 Minuten, danach ist der Tunnel wieder an.
 
 Windows SmartScreen
   Solange dieses Release nicht signiert ist, kann Windows beim ersten Start
@@ -103,3 +139,6 @@ Download prüfen (optional)
 
 Weitere Informationen, Quellcode und Hilfe:
   https://github.com/benerages/wg-autoswitch
+
+WireGuard ist eine eingetragene Marke von Jason A. Donenfeld. WG-AutoSwitch
+ist nicht mit dem WireGuard-Projekt verbunden.

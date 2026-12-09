@@ -48,9 +48,15 @@ jobs:
           }
           "version=$v" >> $env:GITHUB_OUTPUT
 
+      # Enthaelt die Pruefung, dass jeder T(L"...")-Schluessel aus src/ in src/i18n_table.h steht.
       - name: Unit tests
         shell: cmd
         run: build.cmd test
+
+      # Dieselben Tests mit AddressSanitizer (MSVC: nur x64; der Runner ist x64).
+      - name: Unit tests (AddressSanitizer)
+        shell: cmd
+        run: build.cmd test asan
 
       - name: Build ARM64
         shell: cmd
