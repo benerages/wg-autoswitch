@@ -10,6 +10,15 @@
 // packaging/release-signing-key.pub.pem. Der private Schluessel liegt nur als GitHub-Secret
 // WGAS_RELEASE_SIGNING_KEY vor. Schluesselwechsel: neuen Schluessel hier ERGAENZEN, mindestens ein
 // Release mit beiden ausliefern, erst danach den alten entfernen.
+//
+// Nur fuer den Ende-zu-Ende-Test des In-App-Updates in CI: WGAS_TEST_RELEASE_KEY ersetzt diese
+// Schluessel durch release_key_test.h (Wegwerfschluessel, von packaging/sign_sums.py --emit-header
+// erzeugt; build.cmd setzt beides, wenn WGAS_TEST_KEY_DIR gesetzt ist, und baut dann nach
+// build\test-<arch>). Solche Programme werden nie ausgeliefert.
+
+#ifdef WGAS_TEST_RELEASE_KEY
+#include "release_key_test.h"
+#else
 
 namespace wgas {
 
@@ -21,3 +30,5 @@ inline constexpr unsigned char kReleaseKeys[][64] = {
 };
 
 } // namespace wgas
+
+#endif // WGAS_TEST_RELEASE_KEY

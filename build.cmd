@@ -7,6 +7,9 @@ rem   build.cmd test asan  dieselben Tests mit AddressSanitizer (nur auf x64-Rec
 rem Optional: set WGAS_SIGN_THUMB=<SHA1-Fingerabdruck> signiert mit einem Zertifikat aus dem Speicher.
 rem Optional: set WGAS_NOWX=1 macht Warnungen nicht zu Fehlern (die von /sdl gemeldeten bleiben Fehler).
 rem Optional: set WGAS_SPECTRE=1 baut zusaetzlich mit /Qspectre (Spectre-Variante-1-Schutz; siehe README).
+rem Nur CI (Test des In-App-Updates): set WGAS_TEST_KEY_DIR=<ordner mit release_key_test.h> baut mit einem
+rem   Wegwerf-Release-Schluessel statt des echten (src\release_key.h) nach build\test-arm64 bzw. build\test-x64.
+rem   Solche Programme nehmen mit dem Wegwerfschluessel signierte Updates an: nie ausliefern.
 setlocal EnableExtensions
 cd /d "%~dp0"
 
@@ -22,6 +25,13 @@ if /i "%~1"=="x64" set "ARCH=x64"
 call :vsenv %ARCH% || exit /b 1
 
 set "OUT=build\%ARCH%"
+if defined WGAS_TEST_KEY_DIR (
+  if not exist "%WGAS_TEST_KEY_DIR%\release_key_test.h" (
+    echo WGAS_TEST_KEY_DIR: release_key_test.h fehlt in "%WGAS_TEST_KEY_DIR%".
+    exit /b 1
+  )
+  set "OUT=build\test-%ARCH%"
+)
 if not exist "%OUT%" mkdir "%OUT%"
 
 rem --- Meldungstabelle und Ressourcen
@@ -40,6 +50,7 @@ set "CFLAGS=%CFLAGS% /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 
 if not defined WGAS_NOWX set "CFLAGS=%CFLAGS% /WX"
 rem /Qspectre nur auf Wunsch: braucht keine Spectre-Bibliotheken, ist fuer ARM64 aber noch nicht in CI erprobt.
 if defined WGAS_SPECTRE set "CFLAGS=%CFLAGS% /Qspectre"
+if defined WGAS_TEST_KEY_DIR set "CFLAGS=%CFLAGS% /DWGAS_TEST_RELEASE_KEY /I "%WGAS_TEST_KEY_DIR%""
 set "LFLAGS=/LTCG /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /guard:cf /MANIFEST:EMBED"
 set "LIBS=/NODEFAULTLIB:libucrt.lib ucrt.lib %SYSLIBS%"
 if /i "%ARCH%"=="x64" set "LFLAGS=%LFLAGS% /CETCOMPAT"
