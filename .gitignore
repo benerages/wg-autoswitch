@@ -26,3 +26,7 @@ dist/
 __pycache__/
 *.pem
 !packaging/release-signing-key.pub.pem
+
+# CI-Testpakete und -Protokolle (.github/workflows/build.yml, packaging/msi/Test-Msi.ps1)
+test-msi/
+msi-logs/
