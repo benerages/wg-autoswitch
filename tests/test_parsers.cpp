@@ -240,12 +240,13 @@ static void TestParseStatusPortalLogin() {
 }
 
 // --- Release-JSON (Update-Pruefung) -------------------------------------------------
-// Jeder Angriff wird fuer sich geprueft; zipUrl/sumsUrl werden exakt verglichen.
+// Jeder Angriff wird fuer sich geprueft; pkgUrl/sumsUrl werden exakt verglichen.
 
 #define REL_BASE "https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/"
-static const wchar_t kRealZipX64[]   = L"https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip";
-static const wchar_t kRealZipArm64[] = L"https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-arm64.zip";
+static const wchar_t kRealPkgX64[]   = L"https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.msi";
+static const wchar_t kRealPkgArm64[] = L"https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-arm64.msi";
 static const wchar_t kRealSums[]     = L"https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/SHA256SUMS.txt";
+static const wchar_t kRealSig[]      = L"https://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/SHA256SUMS.txt.sig";
 static const wchar_t kRealPage[]     = L"https://github.com/benerages/wg-autoswitch/releases/tag/v1.6.0";
 
 static void ParseJson(const char* js, const wchar_t* arch, UpdateInfo& u) {
@@ -260,27 +261,30 @@ static void TestReleaseJsonValid() {
         "  \"html_url\": \"https://github.com/benerages/wg-autoswitch/releases/tag/v1.6.0\","
         "  \"body\": \"Fix \\u00fc & \\uD83D\\uDE80 & nul\\u0000tail\","
         "  \"assets\": ["
-        "    {\"name\": \"wg-autoswitch-1.6.0-windows-arm64.zip\", \"size\": 123, \"uploader\": {\"login\": \"x\"},"
-        "     \"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-arm64.zip\"},"
-        "    {\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.zip\", \"state\": \"uploaded\"},"
-        "    {\"browser_download_url\": \"" REL_BASE "SHA256SUMS.txt\"}"
+        "    {\"name\": \"wg-autoswitch-1.6.0-windows-arm64.msi\", \"size\": 123, \"uploader\": {\"login\": \"x\"},"
+        "     \"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-arm64.msi\"},"
+        "    {\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.msi\", \"state\": \"uploaded\"},"
+        "    {\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.zip\"},"
+        "    {\"browser_download_url\": \"" REL_BASE "SHA256SUMS.txt\"},"
+        "    {\"browser_download_url\": \"" REL_BASE "SHA256SUMS.txt.sig\"}"
         "  ]"
         "}";
     UpdateInfo u;
     ParseJson(json, L"x64", u);
+    CHECK(StrEq(u.sigUrl, kRealSig));
     CHECK(StrEq(u.tag, L"v1.6.0"));
     CHECK(StrEq(u.pageUrl, kRealPage));
     CHECK(IsProjectUrl(u.pageUrl));
-    CHECK(StrEq(u.zipUrl, kRealZipX64));
-    CHECK(StrEq(u.zipName, L"wg-autoswitch-1.6.0-windows-x64.zip"));
+    CHECK(StrEq(u.pkgUrl, kRealPkgX64));
+    CHECK(StrEq(u.pkgName, L"wg-autoswitch-1.6.0-windows-x64.msi"));
     CHECK(StrEq(u.sumsUrl, kRealSums));
     // \u0000 darf den String nicht vorzeitig abschneiden
     CHECK(ContainsI(u.notes, L"tail"));
     CHECK(ContainsI(u.notes, L"Fix ü"));
 
     ParseJson(json, L"arm64", u);
-    CHECK(StrEq(u.zipUrl, kRealZipArm64));
-    CHECK(StrEq(u.zipName, L"wg-autoswitch-1.6.0-windows-arm64.zip"));
+    CHECK(StrEq(u.pkgUrl, kRealPkgArm64));
+    CHECK(StrEq(u.pkgName, L"wg-autoswitch-1.6.0-windows-arm64.msi"));
     CHECK(StrEq(u.sumsUrl, kRealSums));
 }
 
@@ -290,19 +294,19 @@ static void TestReleaseJsonForeignZipSameArch() {
         "{"
         "  \"tag_name\": \"v1.6.0\","
         "  \"assets\": ["
-        "    {\"browser_download_url\": \"https://evil.example/x/wg-autoswitch-1.6.0-windows-x64.zip\"},"
-        "    {\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.zip\"},"
-        "    {\"browser_download_url\": \"https://evil.example/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip\"},"
-        "    {\"browser_download_url\": \"https://github.com.evil.example/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip\"},"
-        "    {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch-evil/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip\"},"
-        "    {\"browser_download_url\": \"http://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip\"},"
+        "    {\"browser_download_url\": \"https://evil.example/x/wg-autoswitch-1.6.0-windows-x64.msi\"},"
+        "    {\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.msi\"},"
+        "    {\"browser_download_url\": \"https://evil.example/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.msi\"},"
+        "    {\"browser_download_url\": \"https://github.com.evil.example/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.msi\"},"
+        "    {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch-evil/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.msi\"},"
+        "    {\"browser_download_url\": \"http://github.com/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.msi\"},"
         "    {\"browser_download_url\": \"" REL_BASE "SHA256SUMS.txt\"}"
         "  ]"
         "}";
     UpdateInfo u;
     ParseJson(json, L"x64", u);
-    CHECK(StrEq(u.zipUrl, kRealZipX64));
-    CHECK(StrEq(u.zipName, L"wg-autoswitch-1.6.0-windows-x64.zip"));
+    CHECK(StrEq(u.pkgUrl, kRealPkgX64));
+    CHECK(StrEq(u.pkgName, L"wg-autoswitch-1.6.0-windows-x64.msi"));
     CHECK(StrEq(u.sumsUrl, kRealSums));
 }
 
@@ -312,15 +316,15 @@ static void TestReleaseJsonOnlyForeign() {
         "{"
         "  \"tag_name\": \"v1.6.0\","
         "  \"assets\": ["
-        "    {\"browser_download_url\": \"https://evil.example/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip\"},"
-        "    {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch-evil/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip\"},"
+        "    {\"browser_download_url\": \"https://evil.example/benerages/wg-autoswitch/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.msi\"},"
+        "    {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch-evil/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.msi\"},"
         "    {\"browser_download_url\": \"https://evil.example/benerages/wg-autoswitch/releases/download/v1.6.0/SHA256SUMS.txt\"}"
         "  ]"
         "}";
     UpdateInfo u;
     ParseJson(json, L"x64", u);
-    CHECK(u.zipUrl[0] == 0);
-    CHECK(u.zipName[0] == 0);
+    CHECK(u.pkgUrl[0] == 0);
+    CHECK(u.pkgName[0] == 0);
     CHECK(u.sumsUrl[0] == 0);
 }
 
@@ -333,13 +337,13 @@ static void TestReleaseJsonForeignSums() {
         "    {\"browser_download_url\": \"https://evil.example/v1.6.0/SHA256SUMS.txt\"},"
         "    {\"browser_download_url\": \"" REL_BASE "SHA256SUMS.txt\"},"
         "    {\"browser_download_url\": \"https://github.com.evil.example/benerages/wg-autoswitch/releases/download/v1.6.0/SHA256SUMS.txt\"},"
-        "    {\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.zip\"}"
+        "    {\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.msi\"}"
         "  ]"
         "}";
     UpdateInfo u;
     ParseJson(json, L"x64", u);
     CHECK(StrEq(u.sumsUrl, kRealSums));
-    CHECK(StrEq(u.zipUrl, kRealZipX64));
+    CHECK(StrEq(u.pkgUrl, kRealPkgX64));
 }
 
 // Verschachtelte Objekte stehen HINTER den echten Feldern: ein Parser, der verschachtelte Schluessel
@@ -351,13 +355,13 @@ static void TestReleaseJsonNestedIgnored() {
         "  \"html_url\": \"https://github.com/benerages/wg-autoswitch/releases/tag/v1.6.0\","
         "  \"body\": \"echte Notizen\","
         "  \"assets\": ["
-        "    {\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.zip\","
-        "     \"uploader\": {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/v9.9.9/wg-autoswitch-9.9.9-windows-x64.zip\"}},"
+        "    {\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.msi\","
+        "     \"uploader\": {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/v9.9.9/wg-autoswitch-9.9.9-windows-x64.msi\"}},"
         "    {\"browser_download_url\": \"" REL_BASE "SHA256SUMS.txt\","
         "     \"uploader\": {\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/v9.9.9/SHA256SUMS.txt\"}}"
         "  ],"
         "  \"author\": {\"html_url\": \"https://evil.example/fake\", \"tag_name\": \"v9.9.9\", \"body\": \"gefaelscht\","
-        "              \"assets\": [{\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/v9.9.9/wg-autoswitch-9.9.9-windows-x64.zip\"}]},"
+        "              \"assets\": [{\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/v9.9.9/wg-autoswitch-9.9.9-windows-x64.msi\"}]},"
         "  \"reactions\": [{\"tag_name\": \"v9.9.8\"}, \"x\", 1, true, null]"
         "}";
     UpdateInfo u;
@@ -365,8 +369,8 @@ static void TestReleaseJsonNestedIgnored() {
     CHECK(StrEq(u.tag, L"v1.6.0"));
     CHECK(StrEq(u.pageUrl, kRealPage));
     CHECK(StrEq(u.notes, L"echte Notizen"));
-    CHECK(StrEq(u.zipUrl, kRealZipX64));
-    CHECK(StrEq(u.zipName, L"wg-autoswitch-1.6.0-windows-x64.zip"));
+    CHECK(StrEq(u.pkgUrl, kRealPkgX64));
+    CHECK(StrEq(u.pkgName, L"wg-autoswitch-1.6.0-windows-x64.msi"));
     CHECK(StrEq(u.sumsUrl, kRealSums));
 }
 
@@ -375,25 +379,25 @@ static void TestReleaseJsonNestedIgnored() {
 // Jede boese Adresse steht HINTER der echten und darf sie nicht ersetzen; allein darf sie nichts liefern.
 static void TestReleaseJsonPathTricks() {
     static const char* const bad[] = {
-        "v1.6.0/../../../other/repo/releases/download/v1/wg-autoswitch-1.6.0-windows-x64.zip",
-        "../../../../other/repo/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip",
-        "./wg-autoswitch-1.6.0-windows-x64.zip",
-        "v1.6.0/./wg-autoswitch-1.6.0-windows-x64.zip",
-        "v1.6.0/../wg-autoswitch-1.6.0-windows-x64.zip",
-        "v1.6.0/%2e%2e/wg-autoswitch-1.6.0-windows-x64.zip",
-        "v1.6.0/%2E%2E/wg-autoswitch-1.6.0-windows-x64.zip",
-        "%2e%2e/wg-autoswitch-1.6.0-windows-x64.zip",
-        "v1.6.0%2F..%2Fx/wg-autoswitch-1.6.0-windows-x64.zip",
-        "v1.6.0/x%2fwg-autoswitch-1.6.0-windows-x64.zip",
-        "v1.6.0/x%5Cwg-autoswitch-1.6.0-windows-x64.zip",
-        "v1.6.0%5c..%5cother/wg-autoswitch-1.6.0-windows-x64.zip",
-        "v1.6.0\\\\..\\\\wg-autoswitch-1.6.0-windows-x64.zip",
-        "v1.6.0/x\\\\wg-autoswitch-1.6.0-windows-x64.zip",
-        "v1.6.0/extra/wg-autoswitch-1.6.0-windows-x64.zip",
-        "/wg-autoswitch-1.6.0-windows-x64.zip",
-        "wg-autoswitch-1.6.0-windows-x64.zip",
-        "v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip?x=1",
-        "v1.6.0/wg-autoswitch-1.6.0-windows-x64.zip#f",
+        "v1.6.0/../../../other/repo/releases/download/v1/wg-autoswitch-1.6.0-windows-x64.msi",
+        "../../../../other/repo/releases/download/v1.6.0/wg-autoswitch-1.6.0-windows-x64.msi",
+        "./wg-autoswitch-1.6.0-windows-x64.msi",
+        "v1.6.0/./wg-autoswitch-1.6.0-windows-x64.msi",
+        "v1.6.0/../wg-autoswitch-1.6.0-windows-x64.msi",
+        "v1.6.0/%2e%2e/wg-autoswitch-1.6.0-windows-x64.msi",
+        "v1.6.0/%2E%2E/wg-autoswitch-1.6.0-windows-x64.msi",
+        "%2e%2e/wg-autoswitch-1.6.0-windows-x64.msi",
+        "v1.6.0%2F..%2Fx/wg-autoswitch-1.6.0-windows-x64.msi",
+        "v1.6.0/x%2fwg-autoswitch-1.6.0-windows-x64.msi",
+        "v1.6.0/x%5Cwg-autoswitch-1.6.0-windows-x64.msi",
+        "v1.6.0%5c..%5cother/wg-autoswitch-1.6.0-windows-x64.msi",
+        "v1.6.0\\\\..\\\\wg-autoswitch-1.6.0-windows-x64.msi",
+        "v1.6.0/x\\\\wg-autoswitch-1.6.0-windows-x64.msi",
+        "v1.6.0/extra/wg-autoswitch-1.6.0-windows-x64.msi",
+        "/wg-autoswitch-1.6.0-windows-x64.msi",
+        "wg-autoswitch-1.6.0-windows-x64.msi",
+        "v1.6.0/wg-autoswitch-1.6.0-windows-x64.msi?x=1",
+        "v1.6.0/wg-autoswitch-1.6.0-windows-x64.msi#f",
         "v1.6.0/../x/SHA256SUMS.txt",
         "v1.6.0/%2e%2e/SHA256SUMS.txt",
         "v1.6.0/extra/SHA256SUMS.txt",
@@ -407,13 +411,13 @@ static void TestReleaseJsonPathTricks() {
         UpdateInfo u;
         std::snprintf(json, sizeof json,
                       "{\"tag_name\": \"v1.6.0\", \"assets\": ["
-                      "{\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.zip\"},"
+                      "{\"browser_download_url\": \"" REL_BASE "wg-autoswitch-1.6.0-windows-x64.msi\"},"
                       "{\"browser_download_url\": \"" REL_BASE "SHA256SUMS.txt\"},"
                       "{\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/%s\"}]}",
                       b);
         ParseJson(json, L"x64", u);
-        CHECK(StrEq(u.zipUrl, kRealZipX64));
-        CHECK(StrEq(u.zipName, L"wg-autoswitch-1.6.0-windows-x64.zip"));
+        CHECK(StrEq(u.pkgUrl, kRealPkgX64));
+        CHECK(StrEq(u.pkgName, L"wg-autoswitch-1.6.0-windows-x64.msi"));
         CHECK(StrEq(u.sumsUrl, kRealSums));
 
         std::snprintf(json, sizeof json,
@@ -421,8 +425,8 @@ static void TestReleaseJsonPathTricks() {
                       "{\"browser_download_url\": \"https://github.com/benerages/wg-autoswitch/releases/download/%s\"}]}",
                       b);
         ParseJson(json, L"x64", u);
-        CHECK(u.zipUrl[0] == 0);
-        CHECK(u.zipName[0] == 0);
+        CHECK(u.pkgUrl[0] == 0);
+        CHECK(u.pkgName[0] == 0);
         CHECK(u.sumsUrl[0] == 0);
     }
 }
@@ -441,16 +445,68 @@ static void TestSha256Sums() {
     // SHA256SUMS mit UTF-8 BOM, Binaer-Stern und CRLF
     const char sums[] =
         "\xEF\xBB\xBF"
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  wg-autoswitch-1.6.0-windows-arm64.zip\r\n"
-        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *wg-autoswitch-1.6.0-windows-x64.zip\r\n"
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  wg-autoswitch-1.6.0-windows-arm64.msi\r\n"
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *wg-autoswitch-1.6.0-windows-x64.msi\r\n"
         "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  bad.zip\r\n";
     wchar_t hex[80];
-    CHECK(ParseSha256Sums(sums, L"wg-autoswitch-1.6.0-windows-arm64.zip", hex, _countof(hex)));
+    CHECK(ParseSha256Sums(sums, L"wg-autoswitch-1.6.0-windows-arm64.msi", hex, _countof(hex)));
     CHECK(StrEq(hex, L"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
-    CHECK(ParseSha256Sums(sums, L"wg-autoswitch-1.6.0-windows-x64.zip", hex, _countof(hex)));
+    CHECK(ParseSha256Sums(sums, L"wg-autoswitch-1.6.0-windows-x64.msi", hex, _countof(hex)));
     CHECK(StrEq(hex, L"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"));
     CHECK(!ParseSha256Sums(sums, L"bad.zip", hex, _countof(hex)));
     CHECK(!ParseSha256Sums(sums, L"missing.zip", hex, _countof(hex)));
+}
+
+// 1.7.0: Paketname des MSI - nur exakt "wg-autoswitch-X.Y.Z-windows-<arch>.msi".
+static void TestMsiPackageName() {
+    unsigned v[3] = {};
+    CHECK(ParseMsiPackageName(L"wg-autoswitch-1.7.0-windows-x64.msi", L"x64", v) && v[0] == 1 && v[1] == 7 && v[2] == 0);
+    CHECK(ParseMsiPackageName(L"wg-autoswitch-1.10.12-windows-arm64.msi", L"arm64", v) && v[1] == 10 && v[2] == 12);
+    CHECK(!ParseMsiPackageName(L"wg-autoswitch-1.7.0-windows-x64.msi", L"arm64", v));
+    CHECK(!ParseMsiPackageName(L"wg-autoswitch-1.7.0-windows-arm64.msi", L"x64", v));
+    CHECK(!ParseMsiPackageName(L"wg-autoswitch-1.7.0-windows-x64.zip", L"x64", v));
+    CHECK(!ParseMsiPackageName(L"wg-autoswitch-1.7.0-windows-x64.msi.exe", L"x64", v));
+    CHECK(!ParseMsiPackageName(L"wg-autoswitch-1.7-windows-x64.msi", L"x64", v));
+    CHECK(!ParseMsiPackageName(L"wg-autoswitch-v1.7.0-windows-x64.msi", L"x64", v));
+    CHECK(!ParseMsiPackageName(L"wg-autoswitch-1.7.0-dev-abc-windows-x64.msi", L"x64", v));
+    CHECK(!ParseMsiPackageName(L"evil-wg-autoswitch-1.7.0-windows-x64.msi", L"x64", v));
+    CHECK(!ParseMsiPackageName(L"wg-autoswitch-1.7.0-windows-x64.msi ", L"x64", v));
+    CHECK(!ParseMsiPackageName(L"", L"x64", v));
+    CHECK(!ParseMsiPackageName(nullptr, L"x64", v));
+}
+
+// ECDSA P-256 (Testschluessel, mit openssl erzeugt; NICHT der Release-Schluessel).
+static void TestEcdsaSignature() {
+    static const unsigned char pub[64] = {
+        0x85, 0x11, 0xa4, 0x09, 0xda, 0x41, 0x19, 0x61, 0x61, 0x5b, 0xf5, 0x07, 0x0e, 0x28, 0xf5, 0xb6,
+        0x73, 0xfb, 0x5b, 0x92, 0xa4, 0xf2, 0xb5, 0xfc, 0x39, 0x30, 0x1b, 0xde, 0x70, 0x78, 0xee, 0xfa,
+        0xed, 0x09, 0xa2, 0x35, 0x08, 0x1d, 0xc0, 0x25, 0x64, 0x8e, 0x14, 0x2d, 0x8e, 0x06, 0x8b, 0x4f,
+        0x8a, 0xd6, 0x5a, 0x6c, 0x3d, 0xd9, 0xb3, 0x4e, 0xe9, 0x9a, 0x14, 0xa8, 0xe8, 0x1f, 0x68, 0xe9 };
+    static const BYTE sig[64] = {
+        0x1b, 0x81, 0x75, 0x6a, 0x95, 0x81, 0x9e, 0x6e, 0x40, 0xa9, 0xeb, 0x9c, 0x62, 0x75, 0x2b, 0x10,
+        0x4f, 0xf2, 0xf7, 0x9e, 0x9d, 0x90, 0xb5, 0xad, 0x92, 0xcc, 0x64, 0xf6, 0xd4, 0x92, 0x0b, 0x1c,
+        0x20, 0xb0, 0x90, 0x8d, 0x6f, 0x36, 0x87, 0x64, 0x25, 0x49, 0x4e, 0x55, 0x65, 0x54, 0x48, 0xc1,
+        0xb3, 0xe7, 0xd8, 0x47, 0x1e, 0xd4, 0x85, 0xb1, 0xab, 0x64, 0x85, 0xcb, 0xb8, 0xbd, 0xd4, 0x3e };
+    char msg[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  wg-autoswitch-1.7.0-windows-x64.msi\n";
+    const BYTE* m = reinterpret_cast<const BYTE*>(msg);
+    const DWORD n = static_cast<DWORD>(std::strlen(msg));
+    CHECK(VerifyEcdsaP256(pub, m, n, sig, 64));
+    CHECK(!VerifyEcdsaP256(pub, m, n, sig, 63));             // falsche Laenge
+    CHECK(!VerifyEcdsaP256(pub, m, n - 1, sig, 64));         // Nachricht gekuerzt
+    msg[0] = '1';                                            // eine Ziffer der Pruefsumme geaendert
+    CHECK(!VerifyEcdsaP256(pub, m, n, sig, 64));
+    msg[0] = '0';
+    BYTE bad[64];
+    std::memcpy(bad, sig, 64);
+    bad[63] ^= 1;
+    CHECK(!VerifyEcdsaP256(pub, m, n, bad, 64));             // Signatur veraendert
+    unsigned char otherPub[64];
+    std::memcpy(otherPub, pub, 64);
+    otherPub[10] ^= 1;                                       // kein Punkt der Kurve bzw. anderer Schluessel
+    CHECK(!VerifyEcdsaP256(otherPub, m, n, sig, 64));
+    // Mit dem Testschluessel signiert -> mit den eingebauten Release-Schluesseln ungueltig.
+    CHECK(!VerifyReleaseSignature(m, n, sig, 64));
+    CHECK(!VerifyReleaseSignature(m, n, nullptr, 0));
 }
 
 // 1.6.1: Browser fuer die Portal-Anmeldung - nur bekannte Browser, passende Schalter fuer das private Fenster.
@@ -498,6 +554,8 @@ int main() {
     TestIsProjectUrl();
     TestSha256Sums();
     TestPortalBrowser();
+    TestMsiPackageName();
+    TestEcdsaSignature();
     std::printf("%d Parser-Pruefungen, %d Fehler\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }

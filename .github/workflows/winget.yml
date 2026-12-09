@@ -1,0 +1,39 @@
+# Reicht jedes veroeffentlichte Release als Update bei winget ein (Pull Request an microsoft/winget-pkgs).
+#
+# Voraussetzungen (einmalig):
+#   * Das Paket benerages.WgAutoSwitch ist bereits in winget-pkgs aufgenommen (erste Einreichung von Hand).
+#   * Fork von microsoft/winget-pkgs unter dem Konto des Repository-Besitzers.
+#   * Secret WINGET_TOKEN: GitHub-Token (classic) mit dem Recht "public_repo".
+# Ohne WINGET_TOKEN wird der Schritt uebersprungen.
+
+name: winget
+
+on:
+  release:
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release-Tag (z. B. v1.7.0)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+    steps:
+      - name: Skip without token
+        if: env.WINGET_TOKEN == ''
+        run: echo "::notice::Secret WINGET_TOKEN fehlt - keine Einreichung bei winget."
+
+      - uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
+        if: env.WINGET_TOKEN != ''
+        with:
+          identifier: benerages.WgAutoSwitch
+          installers-regex: '-windows-(x64|arm64)\.msi$'
+          release-tag: ${{ inputs.tag || github.event.release.tag_name }}
+          token: ${{ secrets.WINGET_TOKEN }}

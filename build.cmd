@@ -12,7 +12,7 @@ cd /d "%~dp0"
 
 set "HOSTARCH=x64"
 rem Systembibliotheken fuer wgas.exe/common.cpp - auch fuer die Tests, damit beide Listen nicht auseinanderlaufen.
-set "SYSLIBS=iphlpapi.lib wlanapi.lib advapi32.lib user32.lib wintrust.lib crypt32.lib bcrypt.lib version.lib"
+set "SYSLIBS=iphlpapi.lib wlanapi.lib advapi32.lib user32.lib crypt32.lib bcrypt.lib shlwapi.lib"
 if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "HOSTARCH=arm64"
 
 if /i "%~1"=="test" goto :test

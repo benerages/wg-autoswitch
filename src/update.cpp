@@ -1,5 +1,5 @@
 // update.cpp - Update-Pruefung und -Download (siehe update.h).
-// Abhaengigkeiten: winhttp (HTTPS), bcrypt/wintrust ueber common.cpp; tar.exe ist Teil von Windows 10/11.
+// Abhaengigkeiten: winhttp (HTTPS), bcrypt ueber common.cpp (Signatur und Pruefsumme).
 #include "update.h"
 #include <winhttp.h>
 
@@ -10,37 +10,12 @@ namespace wgas {
 namespace {
 
 constexpr DWORD kMaxApiBytes = 512 * 1024;
-constexpr DWORD kMaxZipBytes = 8 * 1024 * 1024;
+constexpr DWORD kMaxPkgBytes = 32 * 1024 * 1024;   // MSI-Paket
+constexpr DWORD kMaxSumsBytes = 64 * 1024;
 
 HANDLE g_cancelEv = nullptr;   // siehe SetUpdateCancelEvent
 
 bool Cancelled() { return g_cancelEv && WaitForSingleObject(g_cancelEv, 0) == WAIT_OBJECT_0; }
-
-// Startet exe verborgen und wartet hoechstens timeoutMs; bricht ab (Prozess beenden), wenn das
-// Abbruch-Ereignis gesetzt wird. Rueckgabe: Exitcode, ERROR_TIMEOUT, ERROR_CANCELLED oder Startfehler.
-DWORD RunCancellable(const wchar_t* exe, wchar_t* cmd, DWORD timeoutMs) {
-    STARTUPINFOW si;
-    ZeroMemory(&si, sizeof si);
-    si.cb = sizeof si;
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi;
-    if (!CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-        return GetLastError();
-    CloseHandle(pi.hThread);
-    const HANDLE waits[2] = { pi.hProcess, g_cancelEv };
-    const DWORD r = WaitForMultipleObjects(g_cancelEv ? 2u : 1u, waits, FALSE, timeoutMs);
-    DWORD code = ERROR_TIMEOUT;
-    if (r == WAIT_OBJECT_0) {
-        if (!GetExitCodeProcess(pi.hProcess, &code)) code = GetLastError();
-    } else {
-        TerminateProcess(pi.hProcess, 1);
-        WaitForSingleObject(pi.hProcess, 5000);
-        code = r == WAIT_OBJECT_0 + 1 ? ERROR_CANCELLED : ERROR_TIMEOUT;
-    }
-    CloseHandle(pi.hProcess);
-    return code;
-}
 
 // ---------------------------------------------------------------- HTTPS-Abruf
 
@@ -261,11 +236,6 @@ void SkipJsonValue(const char* js, size_t len, size_t& p) {
         ++p;
 }
 
-bool EndsWithI(const wchar_t* s, const wchar_t* suffix) {
-    const int a = StrLen(s), b = StrLen(suffix);
-    return a >= b && StrIEq(s + a - b, suffix);
-}
-
 // Dateiname eines Release-Assets: nur [A-Za-z0-9._-], kein "..", kein fuehrender/abschliessender Punkt.
 bool IsSafeAssetName(const wchar_t* s) {
     int n = 0;
@@ -348,8 +318,7 @@ void ParseReleaseJson(const char* js, size_t len, const wchar_t* arch, UpdateInf
     char* tmp = static_cast<char*>(HeapAlloc(heap, 0, kTmpCap));
     if (!tmp) return;
 
-    wchar_t archSuffix[32], prefix[200];
-    FormatBuf(archSuffix, _countof(archSuffix), L"-windows-%ls.zip", arch);
+    wchar_t prefix[200];
     FormatBuf(prefix, _countof(prefix), L"https://github.com/%ls/releases/download/", WGAS_REPO_WSTR);
 
     size_t p = 0;
@@ -399,11 +368,14 @@ void ParseReleaseJson(const char* js, size_t len, const wchar_t* arch, UpdateInf
                                 // Nur exakt .../releases/download/<tag>/<datei>; Pfadtricks wie "/../",
                                 // kodierte Zeichen (%2e, %2f, %5c) oder weitere Segmente werden verworfen.
                                 const wchar_t* fname = AssetFileName(asset, prefix);
-                                if (fname && EndsWithI(fname, archSuffix)) {
-                                    StrCopy(u.zipUrl, _countof(u.zipUrl), asset);
-                                    StrCopy(u.zipName, _countof(u.zipName), fname);
-                                } else if (fname && StrIEq(fname, L"SHA256SUMS.txt")) {
+                                unsigned pkgVer[3];
+                                if (fname && ParseMsiPackageName(fname, arch, pkgVer)) {
+                                    StrCopy(u.pkgUrl, _countof(u.pkgUrl), asset);
+                                    StrCopy(u.pkgName, _countof(u.pkgName), fname);
+                                } else if (fname && StrEq(fname, kSumsName)) {
                                     StrCopy(u.sumsUrl, _countof(u.sumsUrl), asset);
+                                } else if (fname && StrEq(fname, kSigName)) {
+                                    StrCopy(u.sigUrl, _countof(u.sigUrl), asset);
                                 }
                             }
                         } else {
@@ -419,45 +391,6 @@ void ParseReleaseJson(const char* js, size_t len, const wchar_t* arch, UpdateInf
     HeapFree(heap, 0, tmp);
 }
 
-bool ParseSha256Sums(const char* text, const wchar_t* fileName, wchar_t* hexOut, size_t hexCap) {
-    if (!text || !fileName || !hexOut || hexCap < 65) return false;
-    hexOut[0] = 0;
-    // Optionales UTF-8-BOM am Dateianfang ueberspringen
-    const unsigned char* u = reinterpret_cast<const unsigned char*>(text);
-    if (u[0] == 0xEF && u[1] == 0xBB && u[2] == 0xBF) text += 3;
-
-    char nameA[128] = "";
-    WideCharToMultiByte(CP_UTF8, 0, fileName, -1, nameA, sizeof nameA, nullptr, nullptr);
-    const size_t nameLen = strlen(nameA);
-    if (!nameLen) return false;
-
-    for (const char* line = text; *line;) {
-        const char* end = line;
-        while (*end && *end != '\n') ++end;
-        const char* sp = line;
-        while (sp < end && *sp != ' ' && *sp != '\t') ++sp;
-        const char* name = sp;
-        while (name < end && (*name == ' ' || *name == '\t')) ++name;
-        if (name < end && *name == '*') ++name;   // sha256sum-Binaermodus
-        size_t nl = static_cast<size_t>(end - name);
-        while (nl && (name[nl - 1] == '\r' || name[nl - 1] == ' ')) --nl;
-        if (sp - line == 64 && nl == nameLen && memcmp(name, nameA, nl) == 0) {
-            bool allHex = true;
-            for (int i = 0; i < 64; ++i) {
-                if (JsonHex(line[i]) < 0) { allHex = false; break; }
-                hexOut[i] = static_cast<wchar_t>(line[i]);
-            }
-            if (allHex) {
-                hexOut[64] = 0;
-                return true;
-            }
-            hexOut[0] = 0;
-        }
-        line = *end ? end + 1 : end;
-    }
-    return false;
-}
-
 void SetUpdateCancelEvent(HANDLE ev) { g_cancelEv = ev; }
 
 bool IsProjectUrl(const wchar_t* url) {
@@ -466,13 +399,9 @@ bool IsProjectUrl(const wchar_t* url) {
     return StartsWithI(url, prefix);
 }
 
-void CleanupUpdateDir(const wchar_t* pkgDir) {
-    if (!pkgDir || !pkgDir[0]) return;
-    wchar_t base[MAX_PATH];
-    StrCopy(base, _countof(base), pkgDir);
-    wchar_t* slash = wcsrchr(base, L'\\');
-    if (slash && StrIEq(slash + 1, L"pkg")) *slash = 0;
-    DeleteDirRecursive(base);
+void CleanupUpdateDir(const wchar_t* dir) {
+    if (!dir || !dir[0]) return;
+    DeleteDirRecursive(dir);
 }
 
 DWORD CheckLatest(UpdateInfo& u) {
@@ -496,93 +425,75 @@ DWORD CheckLatest(UpdateInfo& u) {
     return NO_ERROR;
 }
 
-DWORD DownloadUpdate(const UpdateInfo& u, wchar_t* dir, size_t dirCap, wchar_t* msg, size_t msgCap,
-                     wchar_t* signer, size_t signerCap) {
+DWORD DownloadUpdate(const UpdateInfo& u, wchar_t* dir, size_t dirCap, wchar_t* msg, size_t msgCap) {
     if (msgCap) msg[0] = 0;
     if (dirCap) dir[0] = 0;
-    if (signerCap) signer[0] = 0;
-    if (!u.zipUrl[0] || !u.sumsUrl[0] || !IsSafeAssetName(u.zipName)) {
+    unsigned pkgVer[3];
+    if (!u.pkgUrl[0] || !u.sumsUrl[0] || !ParseMsiPackageName(u.pkgName, NativeArch(), pkgVer)) {
         FormatBuf(msg, msgCap, T(L"Das Release enthält kein Paket für diese Architektur (%ls)."), NativeArch());
         return ERROR_FILE_NOT_FOUND;
     }
+    if (!u.sigUrl[0]) return kUpdateUnsigned;   // Release ohne Signatur (z. B. aelter als 1.7.0)
+    if (CompareVersion(pkgVer, u.version) != 0) {
+        FormatBuf(msg, msgCap, L"%ls", T(L"Das Update-Paket passt nicht zu dieser Anwendung oder Architektur."));
+        return ERROR_INVALID_DATA;
+    }
     // Eindeutiger Arbeitsordner im Benutzer-Temp (nur fuer Benutzer, SYSTEM und Admins zugaenglich).
-    wchar_t temp[MAX_PATH], base[MAX_PATH], zip[MAX_PATH], pkg[MAX_PATH];
+    wchar_t temp[MAX_PATH], base[MAX_PATH], pkg[MAX_PATH], sumsPath[MAX_PATH], sigPath[MAX_PATH];
     const DWORD tn = GetTempPathW(MAX_PATH, temp);
     if (!tn || tn >= MAX_PATH) return tn ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
     if (!FormatExact(base, _countof(base), L"%lswgas-update-%u.%u.%u-%lu-%llu", temp, u.version[0], u.version[1],
                      u.version[2], GetCurrentProcessId(), GetTickCount64()) ||
-        !FormatExact(zip, _countof(zip), L"%ls\\%ls", base, u.zipName) ||
-        !FormatExact(pkg, _countof(pkg), L"%ls\\pkg", base)) {
+        !FormatExact(pkg, _countof(pkg), L"%ls\\%ls", base, u.pkgName) ||
+        !FormatExact(sumsPath, _countof(sumsPath), L"%ls\\%ls", base, kSumsName) ||
+        !FormatExact(sigPath, _countof(sigPath), L"%ls\\%ls", base, kSigName)) {
         FormatBuf(msg, msgCap, T(L"Download fehlgeschlagen (Fehler %lu)."), static_cast<unsigned long>(ERROR_FILENAME_EXCED_RANGE));
         return ERROR_FILENAME_EXCED_RANGE;
     }
-    if (!CreateDirectoryW(base, nullptr) || !CreateDirectoryW(pkg, nullptr)) {
+    if (!CreateDirectoryW(base, nullptr)) {
         const DWORD ce = GetLastError();
-        DeleteDirRecursive(base);
         FormatBuf(msg, msgCap, T(L"Download fehlgeschlagen (Fehler %lu)."), ce);
         return ce;
     }
 
-    // 1. Pruefsummen und Paket laden
+    // 1. Pruefsummen, Signatur und Paket laden
+    HANDLE heap = GetProcessHeap();
     BYTE* sums = nullptr;
-    DWORD sumsSize = 0;
-    DWORD e = HttpGet(u.sumsUrl, 64 * 1024, &sums, &sumsSize);
+    BYTE* sig = nullptr;
     BYTE* data = nullptr;
-    DWORD size = 0;
-    if (!e) e = HttpGet(u.zipUrl, kMaxZipBytes, &data, &size);
-    if (!e) e = WriteFileAll(zip, data, size);
-    if (data) HeapFree(GetProcessHeap(), 0, data);
+    DWORD sumsSize = 0, sigSize = 0, size = 0;
+    DWORD e = HttpGet(u.sumsUrl, kMaxSumsBytes, &sums, &sumsSize);
+    if (!e) e = HttpGet(u.sigUrl, 1024, &sig, &sigSize);
+    // 2. Signatur von SHA256SUMS.txt mit dem eingebauten Release-Schluessel - vor dem grossen Download.
+    const bool sigOk = !e && VerifyReleaseSignature(sums, sumsSize, sig, sigSize);
+    if (!e && sigOk) e = HttpGet(u.pkgUrl, kMaxPkgBytes, &data, &size);
+    if (!e && sigOk) e = WriteFileAll(pkg, data, size);
+    if (!e && sigOk) e = WriteFileAll(sumsPath, sums, sumsSize);
+    if (!e && sigOk) e = WriteFileAll(sigPath, sig, sigSize);
     if (!e && Cancelled()) e = ERROR_CANCELLED;
+    wchar_t wantW[80] = L"";
+    const bool foundHash = !e && sigOk && ParseSha256Sums(reinterpret_cast<const char*>(sums), u.pkgName, wantW, _countof(wantW));
+    if (data) HeapFree(heap, 0, data);
+    if (sums) HeapFree(heap, 0, sums);
+    if (sig) HeapFree(heap, 0, sig);
     if (e) {
-        if (sums) HeapFree(GetProcessHeap(), 0, sums);
         DeleteDirRecursive(base);
         return e;   // msg bleibt leer: die Oberflaeche erklaert den Fehlercode (Rate-Limit, offline ...)
     }
+    if (!sigOk) {
+        DeleteDirRecursive(base);
+        return kUpdateUnsigned;
+    }
 
-    // 2. SHA-256 gegen die Zeile "<hash>  <zipName>" in SHA256SUMS.txt
-    wchar_t actual[80], wantW[80] = L"";
-    const bool foundHash = ParseSha256Sums(reinterpret_cast<const char*>(sums), u.zipName, wantW, _countof(wantW));
-    HeapFree(GetProcessHeap(), 0, sums);
-    if (!foundHash || !Sha256File(zip, actual, _countof(actual)) || !StrIEq(actual, wantW)) {
+    // 3. SHA-256 des Pakets gegen die Zeile "<hash>  <pkgName>" in der signierten SHA256SUMS.txt.
+    //    Der Admin-Prozess (wgas update) prueft beides spaeter in einem geschuetzten Ordner erneut.
+    wchar_t actual[80];
+    if (!foundHash || !Sha256File(pkg, actual, _countof(actual)) || !StrIEq(actual, wantW)) {
         DeleteDirRecursive(base);
         FormatBuf(msg, msgCap, L"%ls", T(L"SHA-256-Prüfsumme stimmt nicht überein."));
         return ERROR_INVALID_DATA;
     }
-
-    // 3. Entpacken mit tar.exe aus System32 (Windows 10 1803+); keine weitere Bibliothek noetig.
-    wchar_t sysDir[MAX_PATH], tar[MAX_PATH], cmd[MAX_PATH * 3], exe[MAX_PATH] = L"", gui[MAX_PATH] = L"";
-    const UINT sn = GetSystemDirectoryW(sysDir, MAX_PATH);
-    DWORD tarRc = ERROR_FILENAME_EXCED_RANGE;
-    if (sn && sn < MAX_PATH &&
-        FormatExact(tar, _countof(tar), L"%ls\\tar.exe", sysDir) &&
-        FormatExact(cmd, _countof(cmd), L"\"%ls\" -xf \"%ls\" -C \"%ls\"", tar, zip, pkg) &&
-        FormatExact(exe, _countof(exe), L"%ls\\wgas.exe", pkg) &&
-        FormatExact(gui, _countof(gui), L"%ls\\wgas-gui.exe", pkg))
-        tarRc = RunCancellable(tar, cmd, 60000);
-    if (tarRc == ERROR_CANCELLED || (tarRc == NO_ERROR && Cancelled())) {
-        DeleteDirRecursive(base);
-        return ERROR_CANCELLED;
-    }
-    if (tarRc != NO_ERROR || !FileExists(exe) || !FileExists(gui)) {
-        DeleteDirRecursive(base);
-        FormatBuf(msg, msgCap, L"%ls", T(L"Entpacken fehlgeschlagen."));
-        return ERROR_INVALID_DATA;
-    }
-
-    // 4. Signatur, Programmidentitaet und Architektur vorpruefen (der Admin-Prozess prueft spaeter verbindlich).
-    if (VerifyPublisher(exe, WGAS_PUBLISHER_WSTR, signer, signerCap) != NO_ERROR ||
-        VerifyPublisher(gui, WGAS_PUBLISHER_WSTR, signer, signerCap) != NO_ERROR) {
-        DeleteDirRecursive(base);
-        return kUpdateUnsigned;
-    }
-    if (!VerifyPeIdentity(exe, L"wgas.exe") || !VerifyPeIdentity(gui, L"wgas-gui.exe") ||
-        !VerifyPeArch(exe, NativeArch()) || !VerifyPeArch(gui, NativeArch())) {
-        DeleteDirRecursive(base);
-        FormatBuf(msg, msgCap, L"%ls", T(L"Das Update-Paket passt nicht zu dieser Anwendung oder Architektur."));
-        return ERROR_INVALID_DATA;
-    }
-
-    if (!FormatExact(dir, dirCap, L"%ls", pkg)) {
+    if (!FormatExact(dir, dirCap, L"%ls", base)) {
         DeleteDirRecursive(base);
         return ERROR_FILENAME_EXCED_RANGE;
     }

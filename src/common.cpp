@@ -1,16 +1,13 @@
 // common.cpp - gemeinsamer Code von wgas.exe und wgas-gui.exe (siehe common.h).
 #include "common.h"
-#include <wintrust.h>
-#include <softpub.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
 #include <shlwapi.h>
+#include "release_key.h"
 
 #pragma comment(lib, "iphlpapi.lib")
-#pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "bcrypt.lib")
-#pragma comment(lib, "version.lib")
 #pragma comment(lib, "wlanapi.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shlwapi.lib")
@@ -1348,107 +1345,45 @@ void CurrentVersion(unsigned out[3]) {
     out[2] = WGAS_VERSION_PATCH;
 }
 
-bool ReadFileVersion(const wchar_t* path, unsigned out[3]) {
-    DWORD dummy = 0;
-    const DWORD size = GetFileVersionInfoSizeW(path, &dummy);
-    if (!size || size > 64 * 1024) return false;
-    HANDLE heap = GetProcessHeap();
-    void* buf = HeapAlloc(heap, 0, size);
-    bool ok = false;
-    VS_FIXEDFILEINFO* ffi = nullptr;
-    UINT len = 0;
-    if (buf && GetFileVersionInfoW(path, 0, size, buf) &&
-        VerQueryValueW(buf, L"\\", reinterpret_cast<LPVOID*>(&ffi), &len) && ffi && len >= sizeof(VS_FIXEDFILEINFO)) {
-        out[0] = HIWORD(ffi->dwFileVersionMS);
-        out[1] = LOWORD(ffi->dwFileVersionMS);
-        out[2] = HIWORD(ffi->dwFileVersionLS);
-        ok = true;
-    }
-    if (buf) HeapFree(heap, 0, buf);
+bool VerifyEcdsaP256(const unsigned char pub[64], const BYTE* data, DWORD size, const BYTE* sig, DWORD sigSize) {
+    if (!pub || (!data && size) || !sig || sigSize != 64) return false;
+    BYTE digest[32];
+    BCRYPT_ALG_HANDLE sha = nullptr, ecdsa = nullptr;
+    BCRYPT_KEY_HANDLE key = nullptr;
+    bool ok = BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&sha, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) &&
+              BCRYPT_SUCCESS(BCryptHash(sha, nullptr, 0, const_cast<BYTE*>(data), size, digest, sizeof digest));
+    // BCRYPT_ECCKEY_BLOB, dahinter X und Y
+    BYTE blob[sizeof(BCRYPT_ECCKEY_BLOB) + 64];
+    BCRYPT_ECCKEY_BLOB* hdr = reinterpret_cast<BCRYPT_ECCKEY_BLOB*>(blob);
+    hdr->dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
+    hdr->cbKey = 32;
+    memcpy(blob + sizeof(BCRYPT_ECCKEY_BLOB), pub, 64);
+    ok = ok && BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&ecdsa, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0)) &&
+         BCRYPT_SUCCESS(BCryptImportKeyPair(ecdsa, nullptr, BCRYPT_ECCPUBLIC_BLOB, &key, blob, static_cast<ULONG>(sizeof blob), 0)) &&
+         BCRYPT_SUCCESS(BCryptVerifySignature(key, nullptr, digest, sizeof digest, const_cast<BYTE*>(sig), sigSize, 0));
+    if (key) BCryptDestroyKey(key);
+    if (ecdsa) BCryptCloseAlgorithmProvider(ecdsa, 0);
+    if (sha) BCryptCloseAlgorithmProvider(sha, 0);
     return ok;
 }
 
-DWORD VerifyPublisher(const wchar_t* path, const wchar_t* expected, wchar_t* signer, size_t cap) {
-    if (signer && cap) signer[0] = 0;
-    // 1. Signatur und Zertifikatskette (inkl. Sperrpruefung) durch Windows pruefen lassen.
-    WINTRUST_FILE_INFO fi;
-    ZeroMemory(&fi, sizeof fi);
-    fi.cbStruct = sizeof fi;
-    fi.pcwszFilePath = path;
-    WINTRUST_DATA wd;
-    ZeroMemory(&wd, sizeof wd);
-    wd.cbStruct = sizeof wd;
-    wd.dwUIChoice = WTD_UI_NONE;
-    wd.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
-    wd.dwUnionChoice = WTD_CHOICE_FILE;
-    wd.pFile = &fi;
-    wd.dwStateAction = WTD_STATEACTION_VERIFY;
-    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    const LONG trust = WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
-
-    // 2. Herausgeber (Common Name) direkt aus den geprueften Daten lesen (kein TOCTOU).
-    wchar_t found[256] = L"";
-    if (wd.hWVTStateData) {
-        CRYPT_PROVIDER_DATA* pdata = WTHelperProvDataFromStateData(wd.hWVTStateData);
-        CRYPT_PROVIDER_SGNR* psgnr = pdata ? WTHelperGetProvSignerFromChain(pdata, 0, FALSE, 0) : nullptr;
-        CRYPT_PROVIDER_CERT* pcert = (psgnr && psgnr->csCertChain > 0) ? WTHelperGetProvCertFromChain(psgnr, 0) : nullptr;
-        if (pcert && pcert->pCert) {
-            CertGetNameStringW(pcert->pCert, CERT_NAME_ATTR_TYPE, 0, const_cast<LPSTR>(szOID_COMMON_NAME),
-                               found, static_cast<DWORD>(_countof(found)));
-        }
-    }
-    if (signer && cap) StrCopy(signer, cap, found);
-    wd.dwStateAction = WTD_STATEACTION_CLOSE;
-    WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
-
-    if (trust != ERROR_SUCCESS) return static_cast<DWORD>(trust);
-    return StrEq(found, expected) ? NO_ERROR : static_cast<DWORD>(TRUST_E_SUBJECT_NOT_TRUSTED);
+bool VerifyReleaseSignature(const BYTE* data, DWORD size, const BYTE* sig, DWORD sigSize) {
+    for (const auto& k : kReleaseKeys)
+        if (VerifyEcdsaP256(k, data, size, sig, sigSize)) return true;
+    return false;
 }
 
-bool VerifyPeArch(const wchar_t* path, const wchar_t* expectedArch) {
-    const WORD want = StrIEq(expectedArch, L"arm64") ? IMAGE_FILE_MACHINE_ARM64
-                    : StrIEq(expectedArch, L"x64")   ? IMAGE_FILE_MACHINE_AMD64 : 0;
-    if (!want) return false;
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    IMAGE_DOS_HEADER dos;
-    DWORD got = 0;
-    bool ok = false;
-    if (ReadFile(f, &dos, sizeof dos, &got, nullptr) && got == sizeof dos &&
-        dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0) {
-        LARGE_INTEGER pos;
-        pos.QuadPart = dos.e_lfanew;
-        DWORD sig = 0;
-        IMAGE_FILE_HEADER hdr;
-        if (SetFilePointerEx(f, pos, nullptr, FILE_BEGIN) &&
-            ReadFile(f, &sig, sizeof sig, &got, nullptr) && got == sizeof sig && sig == IMAGE_NT_SIGNATURE &&
-            ReadFile(f, &hdr, sizeof hdr, &got, nullptr) && got == sizeof hdr) {
-            ok = hdr.Machine == want;
-        }
-    }
-    CloseHandle(f);
-    return ok;
-}
-
-bool VerifyPeIdentity(const wchar_t* path, const wchar_t* expectedOriginalName) {
-    DWORD dummy = 0;
-    const DWORD size = GetFileVersionInfoSizeW(path, &dummy);
-    if (!size || size > 64 * 1024) return false;
-    HANDLE heap = GetProcessHeap();
-    void* buf = HeapAlloc(heap, 0, size);
-    bool ok = false;
-    if (buf && GetFileVersionInfoW(path, 0, size, buf)) {
-        wchar_t* prod = nullptr;
-        wchar_t* orig = nullptr;
-        UINT prodLen = 0, origLen = 0;
-        if (VerQueryValueW(buf, L"\\StringFileInfo\\040904b0\\ProductName", reinterpret_cast<LPVOID*>(&prod), &prodLen) &&
-            VerQueryValueW(buf, L"\\StringFileInfo\\040904b0\\OriginalFilename", reinterpret_cast<LPVOID*>(&orig), &origLen) &&
-            prod && orig && prodLen > 0 && origLen > 0) {
-            ok = StrEq(prod, L"WG-AutoSwitch") && StrIEq(orig, expectedOriginalName);
-        }
-    }
-    if (buf) HeapFree(heap, 0, buf);
-    return ok;
+bool ParseMsiPackageName(const wchar_t* name, const wchar_t* arch, unsigned ver[3]) {
+    static constexpr wchar_t kPrefix[] = L"wg-autoswitch-";
+    if (!name || !arch || !StartsWithI(name, kPrefix)) return false;
+    const wchar_t* v = name + _countof(kPrefix) - 1;
+    const wchar_t* dash = wcschr(v, L'-');
+    if (!dash || dash - v >= 24) return false;
+    wchar_t verText[24], tail[48];
+    StrCopy(verText, static_cast<size_t>(dash - v) + 1, v);
+    if (!ParseVersion(verText, ver) || verText[0] == L'v' || verText[0] == L'V') return false;
+    if (!FormatExact(tail, _countof(tail), L"-windows-%ls.msi", arch)) return false;
+    return StrEq(dash, tail);   // genau ein Paketname, keine weiteren Zeichen (Kleinschreibung wie im Release)
 }
 
 bool Sha256File(const wchar_t* path, wchar_t* hex, size_t cap) {
@@ -1479,6 +1414,49 @@ bool Sha256File(const wchar_t* path, wchar_t* hex, size_t cap) {
     if (!ok) return false;
     for (int i = 0; i < 32; ++i) FormatBuf(hex + i * 2, cap - static_cast<size_t>(i) * 2, L"%02x", static_cast<unsigned>(digest[i]));
     return true;
+}
+
+namespace {
+bool IsHexDigitA(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+} // namespace
+
+bool ParseSha256Sums(const char* text, const wchar_t* fileName, wchar_t* hexOut, size_t hexCap) {
+    if (!text || !fileName || !hexOut || hexCap < 65) return false;
+    hexOut[0] = 0;
+    // Optionales UTF-8-BOM am Dateianfang ueberspringen
+    const unsigned char* u = reinterpret_cast<const unsigned char*>(text);
+    if (u[0] == 0xEF && u[1] == 0xBB && u[2] == 0xBF) text += 3;
+
+    char nameA[128] = "";
+    WideCharToMultiByte(CP_UTF8, 0, fileName, -1, nameA, sizeof nameA, nullptr, nullptr);
+    const size_t nameLen = strlen(nameA);
+    if (!nameLen) return false;
+
+    for (const char* line = text; *line;) {
+        const char* end = line;
+        while (*end && *end != '\n') ++end;
+        const char* sp = line;
+        while (sp < end && *sp != ' ' && *sp != '\t') ++sp;
+        const char* name = sp;
+        while (name < end && (*name == ' ' || *name == '\t')) ++name;
+        if (name < end && *name == '*') ++name;   // sha256sum-Binaermodus
+        size_t nl = static_cast<size_t>(end - name);
+        while (nl && (name[nl - 1] == '\r' || name[nl - 1] == ' ')) --nl;
+        if (sp - line == 64 && nl == nameLen && memcmp(name, nameA, nl) == 0) {
+            bool allHex = true;
+            for (int i = 0; i < 64; ++i) {
+                if (!IsHexDigitA(line[i])) { allHex = false; break; }
+                hexOut[i] = static_cast<wchar_t>(line[i]);
+            }
+            if (allHex) {
+                hexOut[64] = 0;
+                return true;
+            }
+            hexOut[0] = 0;
+        }
+        line = *end ? end + 1 : end;
+    }
+    return false;
 }
 
 const wchar_t* NativeArch() {

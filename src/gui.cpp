@@ -63,7 +63,7 @@ int        g_trayTunN;
 
 // Ergebnisse der Hintergrund-Threads; der Hauptthread liest sie erst nach der Meldung.
 UpdateInfo g_updTmp;
-wchar_t    g_updDir[MAX_PATH], g_updMsg[512], g_updSigner[256];
+wchar_t    g_updDir[MAX_PATH], g_updMsg[512];
 
 struct CmdWork {
     wchar_t req[MAX_PATH + 32];   // "portal\tstart\t<Browser-Pfad>" ist der laengste Befehl
@@ -555,8 +555,7 @@ DWORD WINAPI CheckThread(LPVOID manual) {
 
 DWORD WINAPI DownloadThread(LPVOID param) {
     UpdateInfo* copy = static_cast<UpdateInfo*>(param);
-    const DWORD e = DownloadUpdate(*copy, g_updDir, _countof(g_updDir), g_updMsg, _countof(g_updMsg), g_updSigner,
-                                   _countof(g_updSigner));
+    const DWORD e = DownloadUpdate(*copy, g_updDir, _countof(g_updDir), g_updMsg, _countof(g_updMsg));
     HeapFree(GetProcessHeap(), 0, copy);
     // Wird das Ergebnis nicht mehr abgeholt (Programmende), den angelegten Update-Ordner selbst loeschen.
     if (Quitting() || !PostMessageW(g_main, WM_APP_UPDREADY, 0, static_cast<LPARAM>(e))) {
@@ -688,9 +687,8 @@ void OnUpdateDownloaded(DWORD e) {
     UpdateTray(NIM_MODIFY);
     wchar_t text[800];
     if (e == kUpdateUnsigned) {
-        FormatBuf(text, _countof(text),
-                  T(L"Dieses Release ist nicht signiert oder nicht von %ls signiert (gefunden: %ls).\n\nAutomatisch installiert werden nur signierte Releases. Release-Seite öffnen?"),
-                  WGAS_PUBLISHER_WSTR, g_updSigner[0] ? g_updSigner : L"–");
+        FormatBuf(text, _countof(text), L"%ls",
+                  T(L"Die Signatur dieses Releases fehlt oder ist ungültig.\n\nAutomatisch installiert werden nur Releases, deren Prüfsummen mit dem Schlüssel von WG-AutoSwitch signiert sind. Release-Seite öffnen?"));
         if (MessageBoxW(g_main, text, kTitle, MB_YESNO | MB_ICONWARNING) == IDYES) OpenReleasePage();
         return;
     }
