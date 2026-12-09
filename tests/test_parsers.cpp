@@ -453,6 +453,33 @@ static void TestSha256Sums() {
     CHECK(!ParseSha256Sums(sums, L"missing.zip", hex, _countof(hex)));
 }
 
+// 1.6.1: Browser fuer die Portal-Anmeldung - nur bekannte Browser, passende Schalter fuer das private Fenster.
+void TestPortalBrowser() {
+    CHECK(PortalBrowserKind(L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe") == PortalBrowser::Edge);
+    CHECK(PortalBrowserKind(L"C:\\Program Files\\Google\\Chrome\\Application\\CHROME.EXE") == PortalBrowser::Chromium);
+    CHECK(PortalBrowserKind(L"C:\\Program Files\\Mozilla Firefox\\firefox.exe") == PortalBrowser::Firefox);
+    CHECK(PortalBrowserKind(L"C:\\Program Files\\Opera\\launcher.exe") == PortalBrowser::Unknown);
+    CHECK(PortalBrowserKind(L"C:\\Windows\\System32\\curl.exe") == PortalBrowser::Unknown);
+    CHECK(PortalBrowserKind(L"C:\\x\\firefox.exe.bak") == PortalBrowser::Unknown);
+    CHECK(PortalBrowserKind(L"") == PortalBrowser::Unknown);
+    CHECK(PortalBrowserKind(nullptr) == PortalBrowser::Unknown);
+
+    wchar_t cmd[512];
+    CHECK(PortalBrowserCmdLine(L"C:\\E\\msedge.exe", cmd, 512) &&
+          StrEq(cmd, L"\"C:\\E\\msedge.exe\" --inprivate --new-window http://www.msftconnecttest.com/redirect"));
+    CHECK(PortalBrowserCmdLine(L"C:\\B\\brave.exe", cmd, 512) &&
+          StrEq(cmd, L"\"C:\\B\\brave.exe\" --incognito --new-window http://www.msftconnecttest.com/redirect"));
+    CHECK(PortalBrowserCmdLine(L"C:\\F\\firefox.exe", cmd, 512) &&
+          StrEq(cmd, L"\"C:\\F\\firefox.exe\" -private-window http://www.msftconnecttest.com/redirect"));
+    CHECK(!PortalBrowserCmdLine(L"C:\\O\\launcher.exe", cmd, 512));
+    CHECK(!PortalBrowserCmdLine(L"C:\\E\\msedge.exe", cmd, 20));   // zu klein -> false statt gekuerzt
+
+    DWORD e = 0;
+    CHECK(!LaunchPortalBrowser(L"\\\\server\\share\\firefox.exe", e) && e == ERROR_BAD_PATHNAME);
+    CHECK(!LaunchPortalBrowser(L"firefox.exe", e) && e == ERROR_BAD_PATHNAME);
+    CHECK(!LaunchPortalBrowser(L"C:\\does-not-exist\\firefox.exe", e) && e == ERROR_FILE_NOT_FOUND);
+}
+
 int main() {
     // Sprache bewusst NICHT aus Registry/System lesen (InitLanguage): die Tests laufen fest auf Englisch
     // (Voreinstellung in i18n.cpp) und haengen so nicht von der Rechnereinstellung ab.
@@ -470,6 +497,7 @@ int main() {
     TestReleaseJsonPathTricks();
     TestIsProjectUrl();
     TestSha256Sums();
+    TestPortalBrowser();
     std::printf("%d Parser-Pruefungen, %d Fehler\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }

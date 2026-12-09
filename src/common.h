@@ -212,6 +212,19 @@ struct StatusModel {
     ULONGLONG stateSeq;     // Ping-Pong-Zaehler fuer Global\WgAutoSwitchState[1]
 };
 
+// ------------------------------------------------------------------ Portal-Anmeldung: Browser
+// Nur diese Browser (Dateiname) werden fuer die Portal-Anmeldung freigegeben.
+enum class PortalBrowser { Unknown, Edge, Chromium, Firefox };
+inline constexpr wchar_t kPortalUrl[] = L"http://www.msftconnecttest.com/redirect";
+PortalBrowser PortalBrowserKind(const wchar_t* path);
+// Standardbrowser des aufrufenden Benutzers (Programm fuer https); false wenn unbekannt.
+bool DefaultBrowserPath(wchar_t* out, size_t cap);
+// Befehlszeile mit privatem Fenster und Anmeldeseite; false bei unbekanntem Browser oder zu langem Pfad.
+bool PortalBrowserCmdLine(const wchar_t* path, wchar_t* out, size_t cap);
+// Startet den Browser als aufrufender Benutzer. Prueft vorher: absoluter Pfad, bekannter Browser,
+// Datei vorhanden, kein Reparse-Point. err = Windows-Fehlercode bei false.
+bool LaunchPortalBrowser(const wchar_t* path, DWORD& err);
+
 // Zerlegt die Tab-getrennte "status"-Antwort des Dienstes in m (veraendert rsp in place).
 void ParseStatus(wchar_t* rsp, StatusModel& m);
 

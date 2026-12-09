@@ -1,4 +1,4 @@
-// portal_fw.cpp - Portal-Anmeldemodus (nur wgas.exe): WFP-Filter, Edge-Pfad, Internet-Probe.
+// portal_fw.cpp - Portal-Anmeldemodus (nur wgas.exe): WFP-Filter, Browser-Pfad, Internet-Probe.
 // Filterregeln nach dem Vorbild von wireguard-windows (tunnel/firewall/rules.go, blocker.go).
 #include "portal_fw.h"
 #include <fwpmu.h>
@@ -166,7 +166,7 @@ void AddRules(FilterAdder& fa, FWP_BYTE_BLOB* edgeId, FWP_BYTE_BLOB* wgId, FWP_B
         c.matchType = FWP_MATCH_FLAGS_ALL_SET;
         fa.AddAll4(&c, 1, kWeightLoopback, FWP_ACTION_PERMIT);
     }
-    // 2./3. Microsoft Edge und wireguard.exe: alle Protokolle und Ports
+    // 2./3. Browser der Portal-Anmeldung und wireguard.exe: alle Protokolle und Ports
     {
         FWPM_FILTER_CONDITION0 c = CondBlob(kCondAppId, edgeId);
         fa.AddAll4(&c, 1, kWeightApp, FWP_ACTION_PERMIT);
@@ -262,6 +262,22 @@ bool UnderDir(const wchar_t* path, const wchar_t* envName) {
 
 } // namespace
 
+namespace {
+// Freigabe nur fuer einen bekannten Browser, der fuer alle Benutzer unter Program Files liegt (dort schreiben
+// nur Administratoren): sonst koennte jedes Programm eine Datei mit Browsernamen ablegen und bekaeme Netz.
+bool ValidSystemBrowser(const wchar_t* path, wchar_t* out, size_t cap) {
+    if (!path || !path[0] || PortalBrowserKind(path) == PortalBrowser::Unknown) return false;
+    wchar_t full[MAX_PATH];
+    const DWORD n = GetFullPathNameW(path, MAX_PATH, full, nullptr);
+    if (n == 0 || n >= MAX_PATH || static_cast<size_t>(n) >= cap) return false;
+    if (PortalBrowserKind(full) == PortalBrowser::Unknown) return false;
+    if (!UnderDir(full, L"ProgramFiles") && !UnderDir(full, L"ProgramFiles(x86)")) return false;
+    const DWORD attr = GetFileAttributesW(full);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+    StrCopy(out, cap, full);
+    return true;
+}
+
 bool ResolveEdgePath(wchar_t* out, size_t cap) {
     out[0] = 0;
     static const wchar_t kKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\msedge.exe";
@@ -283,20 +299,18 @@ bool ResolveEdgePath(wchar_t* out, size_t cap) {
         wchar_t* q = wcschr(p, L'"');
         if (q) *q = 0;
     }
-    wchar_t full[MAX_PATH];
-    const DWORD n = GetFullPathNameW(p, MAX_PATH, full, nullptr);
-    if (n == 0 || n >= MAX_PATH) return false;
-    const wchar_t* base = wcsrchr(full, L'\\');
-    if (!base || !StrIEq(base + 1, L"msedge.exe")) return false;
-    if (!UnderDir(full, L"ProgramFiles") && !UnderDir(full, L"ProgramFiles(x86)")) return false;
-    const DWORD attr = GetFileAttributesW(full);
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
-    if (static_cast<size_t>(n) >= cap) return false;
-    StrCopy(out, cap, full);
-    return true;
+    return PortalBrowserKind(p) == PortalBrowser::Edge && ValidSystemBrowser(p, out, cap);
+}
+} // namespace
+
+bool ResolvePortalBrowser(const wchar_t* requested, wchar_t* out, size_t cap) {
+    out[0] = 0;
+    if (ValidSystemBrowser(requested, out, cap)) return true;
+    out[0] = 0;
+    return ResolveEdgePath(out, cap);
 }
 
-DWORD PortalFwStart(const wchar_t* edgePath, const wchar_t* wgExe) {
+DWORD PortalFwStart(const wchar_t* browserPath, const wchar_t* wgExe) {
     if (g_engine) return NO_ERROR;
     wchar_t self[MAX_PATH];
     const DWORD sn = GetModuleFileNameW(nullptr, self, MAX_PATH);
@@ -305,7 +319,7 @@ DWORD PortalFwStart(const wchar_t* edgePath, const wchar_t* wgExe) {
     FWP_BYTE_BLOB* edgeId = nullptr;
     FWP_BYTE_BLOB* wgId = nullptr;
     FWP_BYTE_BLOB* selfId = nullptr;
-    DWORD e = FwpmGetAppIdFromFileName0(edgePath, &edgeId);
+    DWORD e = FwpmGetAppIdFromFileName0(browserPath, &edgeId);
     if (e == NO_ERROR) e = FwpmGetAppIdFromFileName0(self, &selfId);
     if (e == NO_ERROR && wgExe && FileExists(wgExe) && FwpmGetAppIdFromFileName0(wgExe, &wgId) != NO_ERROR) wgId = nullptr;
 

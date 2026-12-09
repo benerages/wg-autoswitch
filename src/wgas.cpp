@@ -177,14 +177,14 @@ struct SvcState {
     Decision     lastDecision;
     wchar_t      lastTarget[kNameLen];
     wchar_t      lastWhy[768];
-    // Portal-Anmeldung: Tunnel aus, WFP-Filter lassen nur Edge & Co. ins Netz (portal_fw.cpp)
+    // Portal-Anmeldung: Tunnel aus, WFP-Filter lassen nur den Browser & Co. ins Netz (portal_fw.cpp)
     bool      portalActive;
     ULONGLONG portalUntil;               // GetTickCount64-Zeitpunkt des Zeitlimits
     unsigned long long portalFp;         // Netz beim Start; anderes Netz -> Ende (Grund 4)
     int       portalEndPending;          // Ende beschlossen, Filter noch aktiv (Grund 1..4)
     unsigned  portalEndSeq;              // PLEND: zaehlt jedes Ende
     int       portalEndReason;
-    wchar_t   edgePath[MAX_PATH];
+    wchar_t   browserPath[MAX_PATH];
 };
 enum PortalReason : int { kPortalEndInternet = 1, kPortalEndTimeout = 2, kPortalEndCancel = 3, kPortalEndNetwork = 4 };
 SvcState g_st;
@@ -469,12 +469,13 @@ void PortalEnd(SvcState& st, int reason) {
     Evaluate(st, false);
 }
 
-// Pipe "portal\tstart": Filter -> Zeitlimit -> Tunnel aus -> Antwort "OK\t<Edge-Pfad>".
-void PortalStart(SvcState& st, wchar_t* rsp, size_t cap) {
-    if (st.portalActive) { FormatBuf(rsp, cap, L"OK\t%ls", st.edgePath); return; }   // idempotent
+// Pipe "portal\tstart[\t<Browser>]": Filter -> Zeitlimit -> Tunnel aus -> Antwort "OK\t<Browser-Pfad>".
+// <Browser> ist der Standardbrowser des Benutzers; ResolvePortalBrowser prueft ihn und nimmt sonst Edge.
+void PortalStart(SvcState& st, const wchar_t* requested, wchar_t* rsp, size_t cap) {
+    if (st.portalActive) { FormatBuf(rsp, cap, L"OK\t%ls", st.browserPath); return; }   // idempotent
     wchar_t edge[MAX_PATH];
-    if (!ResolveEdgePath(edge, _countof(edge))) {
-        FormatBuf(rsp, cap, L"ERR\t%ls", T(L"Microsoft Edge wurde nicht gefunden. Fuer die Portal-Anmeldung wird Edge benoetigt."));
+    if (!ResolvePortalBrowser(requested, edge, _countof(edge))) {
+        FormatBuf(rsp, cap, L"ERR\t%ls", T(L"Kein geeigneter Browser gefunden. Fuer die Portal-Anmeldung wird Microsoft Edge oder ein fuer alle Benutzer installierter Browser (Chrome, Firefox, Brave, Vivaldi) benoetigt."));
         return;
     }
     if (!CollectInterfaces(&g_cfg, g_snap) || g_snap.n == 0) {
@@ -506,11 +507,11 @@ void PortalStart(SvcState& st, wchar_t* rsp, size_t cap) {
     st.portalEndPending = 0;
     st.portalFp = fp;
     st.portalUntil = GetTickCount64() + static_cast<ULONGLONG>(kCaptiveTimeoutMs);
-    StrCopy(st.edgePath, _countof(st.edgePath), edge);
-    Log(EVENTLOG_INFORMATION_TYPE, T(L"Portal-Anmeldung gestartet: Tunnel aus, nur Microsoft Edge erhaelt hoechstens 5 Minuten Netzzugang (%ls)."),
-        st.edgePath);
+    StrCopy(st.browserPath, _countof(st.browserPath), edge);
+    Log(EVENTLOG_INFORMATION_TYPE, T(L"Portal-Anmeldung gestartet: Tunnel aus, nur %ls erhaelt hoechstens 5 Minuten Netzzugang."),
+        st.browserPath);
     Evaluate(st, false);
-    FormatBuf(rsp, cap, L"OK\t%ls", st.edgePath);
+    FormatBuf(rsp, cap, L"OK\t%ls", st.browserPath);
 }
 
 // Zeitgeber der Portal-Anmeldung: Zeitlimit pruefen, sonst Internet testen und neu stellen.
@@ -669,7 +670,7 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
     if (StrEq(cmd, L"status")) { BuildStatus(st, rsp, cap); return; }
 
     if (StrEq(cmd, L"portal")) {
-        if (StrEq(arg, L"start")) { PortalStart(st, rsp, cap); return; }
+        if (StrEq(arg, L"start")) { PortalStart(st, NextField(p), rsp, cap); return; }
         if (StrEq(arg, L"stop")) {
             PortalEnd(st, kPortalEndCancel);   // nicht aktiv: nichts zu tun
             FormatBuf(rsp, cap, L"OK");
@@ -1166,7 +1167,7 @@ constexpr wchar_t kExampleConfig[] =
     L"debounce_ms = 2500            ; Ruhezeit nach dem letzten Netzereignis\r\n"
     L"no_network = off              ; off = ohne Netz Tunnel aus (spart Akku)\r\n"
     L"captive_portal = ignore       ; ignore = Tunnel bleibt auch bei Captive Portal an (empfohlen);\r\n"
-    L"                              ;   zum Anmelden: Tray > \"Im Portal anmelden\" (max. 5 Min. nur Edge im Netz)\r\n"
+    L"                              ;   zum Anmelden: Tray > \"Im Portal anmelden\" (max. 5 Min. nur der Browser im Netz)\r\n"
     L"                              ; wait = bei Hotel-/Zug-Anmeldeseite Tunnel aus, hoechstens 5 Minuten lang\r\n"
     L"\r\n"
     L"; Regeln: Die erste passende Regel gewinnt; alle angegebenen Merkmale muessen passen.\r\n"
@@ -2533,7 +2534,7 @@ int CmdStatus() {
             Out(T(L"Automatik       : aktiv\n"));
         }
         if (sm.portalLoginLeft > 0)
-            Out(T(L"Portal-Anmeldung: aktiv, noch %d:%02d Min. - Tunnel aus, nur Microsoft Edge im Netz (beenden: wgas portal stop)\n"),
+            Out(T(L"Portal-Anmeldung: aktiv, noch %d:%02d Min. - Tunnel aus, nur der Browser im Netz (beenden: wgas portal stop)\n"),
                 sm.portalLoginLeft / 60, sm.portalLoginLeft % 60);
         if (!sm.cfgValid && sm.cfgErr[0]) Out(T(L"Konfiguration   : %ls\n"), sm.cfgErr);
         for (int i = 0; i < sm.nTun; ++i) {
@@ -2557,7 +2558,7 @@ int CmdStatus() {
             : sm.conflict ? T(L" (Regelkonflikt -> Standard)")
             : sm.captiveExpired ? T(L" (Captive-Portal-Wartezeit abgelaufen)") : L"");
         if (sm.portal && !sm.captive && !sm.captiveExpired && sm.portalLoginLeft == 0)
-            Out(T(L"Hinweis: Captive Portal erkannt. Zum Anmelden: wgas portal (oeffnet Microsoft Edge, der Tunnel ist dabei kurz aus).\n"));
+            Out(T(L"Hinweis: Captive Portal erkannt. Zum Anmelden: wgas portal (oeffnet den Standardbrowser oder Edge, der Tunnel ist dabei kurz aus).\n"));
         return 0;
     }
 
@@ -2624,40 +2625,33 @@ int PipeCommand(const wchar_t* req) {
     return 0;
 }
 
-// "wgas portal": Dienst schaltet die Portal-Anmeldung ein, danach Edge als aufrufender Benutzer starten.
+// "wgas portal": Dienst schaltet die Portal-Anmeldung ein (mit dem Standardbrowser, sonst Edge), danach
+// startet der Browser als aufrufender Benutzer.
 int CmdPortal(bool stop) {
     if (stop) return PipeCommand(L"portal\tstop");
+    wchar_t browser[MAX_PATH] = L"", req[MAX_PATH + 32] = L"portal\tstart";
+    if (DefaultBrowserPath(browser, _countof(browser)))
+        FormatExact(req, _countof(req), L"portal\tstart\t%ls", browser);   // passt immer (MAX_PATH + 32)
     wchar_t rsp[1024];
-    const DWORD e = PipeTransact(L"portal\tstart", rsp, _countof(rsp));
+    const DWORD e = PipeTransact(req, rsp, _countof(rsp));
     if (e == ERROR_TIMEOUT) {
         Err(T(L"Fehler: Der Dienst hat nicht rechtzeitig geantwortet; die Umschaltung laeuft eventuell noch. Ergebnis mit \"wgas status\" pruefen.\n"));
         return 1;
     }
     if (e != NO_ERROR) { PrintError(T(L"Dienst nicht erreichbar"), e); return 1; }
     if (StartsWithI(rsp, L"ERR\t")) { Err(T(L"Fehler: %ls\n"), rsp + 4); return 1; }
-    // Pfad kommt vom Dienst; trotzdem pruefen, bevor er gestartet wird.
-    const wchar_t* edge = StartsWithI(rsp, L"OK\t") ? rsp + 3 : L"";
-    const size_t len = wcslen(edge);
-    const size_t tail = wcslen(L"\\msedge.exe");
-    wchar_t cmdLine[MAX_PATH + 96] = {};
-    const bool pathOk = len > tail && StrIEq(edge + len - tail, L"\\msedge.exe") && FileExists(edge) &&
-                        FormatExact(cmdLine, _countof(cmdLine),
-                                    L"\"%ls\" --inprivate --new-window http://www.msftconnecttest.com/redirect", edge);
-    STARTUPINFOW si;
-    ZeroMemory(&si, sizeof si);
-    si.cb = sizeof si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&pi, sizeof pi);
-    if (!pathOk || !CreateProcessW(edge, cmdLine, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        PrintError(T(L"Microsoft Edge starten"), pathOk ? GetLastError() : static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+    // Pfad kommt vom Dienst; LaunchPortalBrowser prueft ihn trotzdem, bevor er gestartet wird.
+    const wchar_t* path = StartsWithI(rsp, L"OK\t") ? rsp + 3 : L"";
+    DWORD le = NO_ERROR;
+    if (!LaunchPortalBrowser(path, le)) {
+        PrintError(T(L"Browser starten"), le);
         // Ohne Browser hat die Portal-Anmeldung keinen Zweck: sofort beenden, Tunnel zurueck.
         wchar_t r2[64];
         PipeTransact(L"portal\tstop", r2, _countof(r2));
         return 1;
     }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    Out(T(L"Portal-Anmeldung laeuft: Der Tunnel ist aus, nur Microsoft Edge erhaelt hoechstens 5 Minuten Netzzugang.\nNach erfolgreicher Anmeldung schaltet WG-AutoSwitch automatisch zurueck. Vorzeitig beenden: wgas portal stop\n"));
+    Out(T(L"Portal-Anmeldung laeuft: Der Tunnel ist aus, nur %ls erhaelt hoechstens 5 Minuten Netzzugang.\nNach erfolgreicher Anmeldung schaltet WG-AutoSwitch automatisch zurueck. Vorzeitig beenden: wgas portal stop\n"),
+        path);
     return 0;
 }
 
@@ -2686,7 +2680,7 @@ int CmdReload() {
 
 void Usage() {
     Out(L"WG-AutoSwitch %ls\n\n", WGAS_VERSION_WSTR);
-    Out(T(L"Oberflaeche: wgas-gui.exe (Tray). Kommandozeile:\n  wgas install                 Dienst installieren und starten (Admin)\n  wgas uninstall [/purge]      Dienst entfernen; /purge auch Tunnel und Konfiguration (Admin)\n  wgas import <a.conf> [...]   Tunnel importieren (.conf, oder gesicherte .conf.dpapi) (Admin)\n  wgas remove <tunnel>         Tunnel entfernen (Admin)\n  wgas status                  Zustand, Netze und Soll-Zustand anzeigen\n  wgas check                   config.ini pruefen, Merkmale des Netzes zeigen (Admin)\n  wgas reload                  config.ini neu laden (Admin)\n  wgas connect <tunnel>        manuell verbinden (bis zum naechsten Netzwechsel)\n  wgas disconnect              manuell trennen (bis zum naechsten Netzwechsel)\n  wgas auto                    manuelle Wahl aufheben\n  wgas pause <minuten>         Automatik anhalten (0 = fortsetzen)\n  wgas portal [stop]           Portal-Anmeldung: Tunnel aus, nur Edge kurz im Netz (max. 5 Min.)\n  wgas version                 Version anzeigen\n\nKonfiguration: %ls\n"), g_paths.cfg);
+    Out(T(L"Oberflaeche: wgas-gui.exe (Tray). Kommandozeile:\n  wgas install                 Dienst installieren und starten (Admin)\n  wgas uninstall [/purge]      Dienst entfernen; /purge auch Tunnel und Konfiguration (Admin)\n  wgas import <a.conf> [...]   Tunnel importieren (.conf, oder gesicherte .conf.dpapi) (Admin)\n  wgas remove <tunnel>         Tunnel entfernen (Admin)\n  wgas status                  Zustand, Netze und Soll-Zustand anzeigen\n  wgas check                   config.ini pruefen, Merkmale des Netzes zeigen (Admin)\n  wgas reload                  config.ini neu laden (Admin)\n  wgas connect <tunnel>        manuell verbinden (bis zum naechsten Netzwechsel)\n  wgas disconnect              manuell trennen (bis zum naechsten Netzwechsel)\n  wgas auto                    manuelle Wahl aufheben\n  wgas pause <minuten>         Automatik anhalten (0 = fortsetzen)\n  wgas portal [stop]           Portal-Anmeldung: Tunnel aus, nur der Browser kurz im Netz (max. 5 Min.)\n  wgas version                 Version anzeigen\n\nKonfiguration: %ls\n"), g_paths.cfg);
 }
 
 // Per Doppelklick gestartet? Dann gehoert die Konsole nur diesem Prozess.

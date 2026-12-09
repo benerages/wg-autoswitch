@@ -66,7 +66,7 @@ UpdateInfo g_updTmp;
 wchar_t    g_updDir[MAX_PATH], g_updMsg[512], g_updSigner[256];
 
 struct CmdWork {
-    wchar_t req[64];
+    wchar_t req[MAX_PATH + 32];   // "portal\tstart\t<Browser-Pfad>" ist der laengste Befehl
     wchar_t rsp[512];
 };
 
@@ -322,56 +322,34 @@ void CloseThread(HANDLE& h) {
 
 constexpr wchar_t kPortalStart[] = L"portal\tstart";
 
-bool EndsWithIgnoreCase(const wchar_t* s, const wchar_t* suffix) {
-    const int a = StrLen(s), b = StrLen(suffix);
-    return a >= b && StrIEq(s + a - b, suffix);
-}
-
-// Startet Microsoft Edge fuer die Portal-Anmeldung im Kontext des Benutzers. Der Pfad kommt vom Dienst
-// (nie aus Benutzereingaben) und wird trotzdem geprueft: absolut, endet auf \msedge.exe, Datei existiert.
-bool LaunchEdge(wchar_t* reply) {
+// Startet den Browser fuer die Portal-Anmeldung im Kontext des Benutzers. Der Pfad kommt vom Dienst
+// (dort geprueft) und wird von LaunchPortalBrowser trotzdem noch einmal geprueft.
+bool LaunchBrowser(wchar_t* reply) {
     // Antwort "OK\t<pfad>" ohne Zeilenende; weitere Felder (Tab) gehoeren nicht zum Pfad.
     for (wchar_t* q = reply; *q; ++q)
         if (*q == L'\r' || *q == L'\n' || *q == L'\t') { *q = 0; break; }
-    const wchar_t* path = reply;
-    const DWORD attr = path[0] ? GetFileAttributesW(path) : INVALID_FILE_ATTRIBUTES;
-    const bool absolute = ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) &&
-                          path[1] == L':' && path[2] == L'\\';
-    if (!absolute || !EndsWithIgnoreCase(path, L"\\msedge.exe") || attr == INVALID_FILE_ATTRIBUTES ||
-        (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
-        Msg(g_main, T(L"Microsoft Edge wurde nicht gefunden. Die Portal-Anmeldung wird beendet."), MB_ICONERROR);
-        return false;
-    }
-    wchar_t cmd[MAX_PATH + 96];
-    if (!FormatExact(cmd, _countof(cmd), L"\"%ls\" --inprivate --new-window http://www.msftconnecttest.com/redirect", path)) {
-        Msg(g_main, T(L"Microsoft Edge wurde nicht gefunden. Die Portal-Anmeldung wird beendet."), MB_ICONERROR);
-        return false;
-    }
-    STARTUPINFOW si;
-    ZeroMemory(&si, sizeof si);
-    si.cb = sizeof si;
-    PROCESS_INFORMATION pi;
-    if (!CreateProcessW(path, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+    DWORD e = NO_ERROR;
+    if (LaunchPortalBrowser(reply, e)) return true;
+    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_BAD_PATHNAME) {
+        Msg(g_main, T(L"Der Browser für die Portal-Anmeldung wurde nicht gefunden. Die Portal-Anmeldung wird beendet."), MB_ICONERROR);
+    } else {
         wchar_t why[300], msg[400];
-        ErrorText(GetLastError(), why, _countof(why));
-        FormatBuf(msg, _countof(msg), T(L"Microsoft Edge konnte nicht gestartet werden: %ls"), why);
+        ErrorText(e, why, _countof(why));
+        FormatBuf(msg, _countof(msg), T(L"Der Browser konnte nicht gestartet werden: %ls"), why);
         Msg(g_main, msg, MB_ICONERROR);
-        return false;
     }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
+    return false;
 }
 
 void OnCommandDone(DWORD e, CmdWork* w) {
     g_cmdBusy = false;
     CloseThread(g_cmdThread);
     wchar_t text[400];
-    bool launchEdge = false;
+    bool launchBrowser = false;
     switch (e) {
     case NO_ERROR:
         if (w && StartsWithI(w->rsp, L"ERR\t")) Msg(g_main, w->rsp + 4, MB_ICONERROR);
-        else if (w && StrEq(w->req, kPortalStart) && StartsWithI(w->rsp, L"OK\t")) launchEdge = true;
+        else if (w && StartsWithI(w->req, kPortalStart) && StartsWithI(w->rsp, L"OK\t")) launchBrowser = true;
         break;
     case ERROR_TIMEOUT:
         Msg(g_main, T(L"Der Dienst hat nicht rechtzeitig geantwortet. Die Umschaltung läuft womöglich noch – die Anzeige wird aktualisiert, sobald sie fertig ist."), MB_ICONWARNING);
@@ -395,9 +373,9 @@ void OnCommandDone(DWORD e, CmdWork* w) {
         break;
     }
     }
-    // Portal-Anmeldung gestartet: Edge mit dem vom Dienst ermittelten Pfad oeffnen. Scheitert das,
+    // Portal-Anmeldung gestartet: Browser mit dem vom Dienst ermittelten Pfad oeffnen. Scheitert das,
     // die Anmeldung gleich wieder beenden - sonst bliebe der Tunnel ohne Nutzen bis zu 5 Minuten aus.
-    if (launchEdge && !LaunchEdge(w->rsp + 3)) SendCommand(L"portal\tstop");
+    if (launchBrowser && !LaunchBrowser(w->rsp + 3)) SendCommand(L"portal\tstop");
     if (w) HeapFree(GetProcessHeap(), 0, w);
     UpdateButtons();
     FlyoutUpdate();
@@ -421,7 +399,7 @@ void UpdateTray(DWORD action) {
         const bool unprotected = !running && !special && g_m.target[0];
         icon = running ? 1 : (special || unprotected) ? 2 : 0;
         if (portalLogin) {
-            FormatBuf(tip, _countof(tip), L"%ls – %ls", kTitle, T(L"Portal-Anmeldung (nur Edge hat Netzzugang)"));
+            FormatBuf(tip, _countof(tip), L"%ls – %ls", kTitle, T(L"Portal-Anmeldung (nur der Browser hat Netzzugang)"));
         } else if (unprotected) {
             FormatBuf(tip, _countof(tip), T(L"%ls – nicht verbunden – %ls"), kTitle, g_m.target);
         } else {
@@ -2051,7 +2029,7 @@ void OnStatusResult(StatusResult* r) {
     FlyoutUpdate();
     if (g_m.connected) {   // Hinweise nur bei steigender Flanke (letzter bekannter Stand bleibt ueber Verbindungsabbrueche)
         if (g_m.portal && !g_lastPortal && !g_m.captive && g_m.portalLoginLeft <= 0)
-            ShowBalloon(2, kTitle, T(L"Captive Portal erkannt. Zum Anmelden «Im Portal anmelden» wählen – nur Edge erhält kurz Netzzugang."));
+            ShowBalloon(2, kTitle, T(L"Captive Portal erkannt. Zum Anmelden «Im Portal anmelden» wählen – nur dein Browser erhält kurz Netzzugang."));
         if (g_m.captiveExpired && !g_lastCaptiveTo)
             ShowBalloon(2, kTitle, T(L"Captive-Portal-Anmeldung nicht abgeschlossen – der Tunnel ist nach 5 Minuten wieder aktiv."));
         // Ende der Portal-Anmeldung (neues portalEndSeq); 3 = selbst beendet: kein Hinweis.
@@ -2545,7 +2523,12 @@ int PortalLoginLeft() {
 
 void StartPortalLogin() {
     if (!g_m.connected) { MessageBeep(MB_ICONWARNING); return; }
-    SendCommand(kPortalStart);   // Befehls-Thread; Edge startet in OnCommandDone
+    // Standardbrowser mitschicken; der Dienst prueft ihn und nimmt sonst Edge. Start in OnCommandDone.
+    wchar_t browser[MAX_PATH] = L"", req[MAX_PATH + 32];
+    if (!DefaultBrowserPath(browser, _countof(browser)) ||
+        !FormatExact(req, _countof(req), L"%ls\t%ls", kPortalStart, browser))
+        StrCopy(req, _countof(req), kPortalStart);
+    SendCommand(req);
 }
 
 void StopPortalLogin() { SendCommand(L"portal\tstop"); }
