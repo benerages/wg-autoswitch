@@ -2034,8 +2034,14 @@ void OnStatusResult(StatusResult* r) {
         KillTimer(g_main, TIMER_PORTAL);
     }
     if (!g_dirty) g_edit = g_m.cfg;
-    if (!g_stateEv[0]) g_stateEv[0] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent);
-    if (!g_stateEv[1]) g_stateEv[1] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent1);
+    if (!g_m.connected) {
+        // Dienst weg (z. B. Neustart, Update): Signale loslassen, damit der neue Dienst frische anlegt
+        // und die Oberflaeche nicht auf Objekte wartet, die niemand mehr setzt.
+        for (HANDLE& ev : g_stateEv) if (ev) { CloseHandle(ev); ev = nullptr; }
+    } else {
+        if (!g_stateEv[0]) g_stateEv[0] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent);
+        if (!g_stateEv[1]) g_stateEv[1] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent1);
+    }
     if (!g_m.connected || !g_stateEv[0] || !g_stateEv[1]) SetTimer(g_main, TIMER_RECONNECT, 30000, nullptr);
     else KillTimer(g_main, TIMER_RECONNECT);
     if (MainVisible()) UpdateUi();   // unsichtbar/minimiert: ShowMain bzw. Wiederherstellen holt es nach
