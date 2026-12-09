@@ -161,15 +161,17 @@ DWORD  ServiceProcessId();   // 0 = Dienst laeuft nicht
 
 // ------------------------------------------------------------------ Version, Signatur, Pruefsummen
 void CurrentVersion(unsigned out[3]);
-// Dateiversion aus der Versionsressource einer .exe.
-bool ReadFileVersion(const wchar_t* path, unsigned out[3]);
-// Authenticode-Signatur gueltig (inkl. Sperrpruefung) UND Herausgeber (CN) == expected.
-// 0 = in Ordnung, sonst Fehlercode (z. B. TRUST_E_NOSIGNATURE). signer: gefundener Herausgeber.
-DWORD VerifyPublisher(const wchar_t* path, const wchar_t* expected, wchar_t* signer, size_t cap);
-// Prueft die (mit-signierten) Versionsressourcen ProductName ("WG-AutoSwitch") und OriginalFilename.
-bool VerifyPeIdentity(const wchar_t* path, const wchar_t* expectedOriginalName);
-// Prueft, dass der PE-Header die erwartete Architektur ("arm64" oder "x64") hat.
-bool VerifyPeArch(const wchar_t* path, const wchar_t* expectedArch);
+// ECDSA P-256 mit SHA-256: pub = X||Y, sig = r||s (je 32 Byte, big endian).
+bool VerifyEcdsaP256(const unsigned char pub[64], const BYTE* data, DWORD size, const BYTE* sig, DWORD sigSize);
+// Signatur von SHA256SUMS.txt (SHA256SUMS.txt.sig) mit einem der eingebauten Release-Schluessel (release_key.h).
+bool VerifyReleaseSignature(const BYTE* data, DWORD size, const BYTE* sig, DWORD sigSize);
+// Installationspaket "wg-autoswitch-X.Y.Z-windows-<arch>.msi" -> Version. false bei jedem anderen Namen.
+bool ParseMsiPackageName(const wchar_t* name, const wchar_t* arch, unsigned ver[3]);
+// Sucht in SHA256SUMS.txt (Format von sha256sum) die Zeile fuer fileName; hexOut: 64 Hexziffern.
+bool ParseSha256Sums(const char* text, const wchar_t* fileName, wchar_t* hexOut, size_t hexCap);
+// Dateinamen im Release (Pruefsummen und deren Signatur).
+inline constexpr wchar_t kSumsName[] = L"SHA256SUMS.txt";
+inline constexpr wchar_t kSigName[]  = L"SHA256SUMS.txt.sig";
 // SHA-256 einer Datei als 64 Kleinbuchstaben-Hexziffern.
 bool Sha256File(const wchar_t* path, wchar_t* hex, size_t cap);
 // Native Architektur des Geraets ("arm64" oder "x64"), auch wenn ein x64-Build emuliert laeuft.

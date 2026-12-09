@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  WG-AutoSwitch - Windows-Installer-Paket (WiX Toolset 5).
+
+  Gebaut vom Release-Workflow (.github/workflows/build.yml), je Architektur:
+    wix build packaging\msi\WgAutoSwitch.wxs -arch arm64|x64 -d Version=1.7.0 -d BinDir=<ordner mit den exe>
+        -d RepoDir=<repo> -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext -o <paket>.msi
+
+  Was das Paket tut:
+    * legt wgas.exe und wgas-gui.exe nach %ProgramFiles%\WgAutoSwitch (derselbe Ordner wie "wgas install")
+      und eine Verknuepfung ins Startmenue;
+    * haelt den Dienst vor dem Dateitausch an und richtet ihn danach mit "wgas install" ein
+      (Dienstkonto, Rechte, Datenordner, Start) - Tunnel und Regeln bleiben erhalten;
+    * Deinstallation: "wgas uninstall /nofiles" entfernt Dienst und Firewall-Rechte; Tunnel und
+      Konfiguration in %ProgramData%\WgAutoSwitch bleiben (alles loeschen: vorher "wgas uninstall /purge").
+    * Eine aeltere Installation aus dem ZIP (gleicher Ordner) wird uebernommen.
+
+  WGAS_INAPP_UPDATE=1 setzt nur "wgas update" (Update aus der Oberflaeche): Die laufende Oberflaeche wird
+  dann nicht beendet, und "wgas install" laeuft mit /nolock, weil "wgas update" die Admin-Sperre haelt.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package Name="WG-AutoSwitch"
+           Manufacturer="benerages"
+           Version="$(var.Version)"
+           UpgradeCode="{FEBE0393-7E5F-42F5-8D1D-844FC6AE184D}"
+           Scope="perMachine"
+           Compressed="yes"
+           Language="1033">
+    <SummaryInformation Description="WG-AutoSwitch $(var.Version) - switches WireGuard tunnels by network" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of WG-AutoSwitch is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/benerages/wg-autoswitch" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/benerages/wg-autoswitch/issues" />
+
+    <Property Id="WGAS_INAPP_UPDATE" Value="0" Secure="yes" />
+
+    <!-- Gab es den Dienst schon (z. B. Installation aus dem ZIP)? Dann entfernt ein Abbruch ihn nicht. -->
+    <Property Id="WGAS_SVC_EXISTED" Secure="yes">
+      <RegistrySearch Id="SvcImagePath" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\WgAutoSwitch"
+                      Name="ImagePath" Type="raw" Bitness="always64" />
+    </Property>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="WgAutoSwitch" />
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="WG-AutoSwitch" Level="1">
+      <Component Id="WgasExe" Directory="INSTALLFOLDER">
+        <File Id="WgasExe" Source="$(var.BinDir)\wgas.exe" KeyPath="yes" />
+        <!-- Vor dem Ersetzen bzw. Entfernen der Dateien anhalten; eingerichtet wird der Dienst von "wgas install". -->
+        <ServiceControl Id="StopWgasService" Name="WgAutoSwitch" Stop="both" Wait="yes" />
+        <!-- Reste frueherer Updates aus der Oberflaeche (wgas.exe.old, wgas-gui.exe.old) -->
+        <RemoveFile Id="RemoveOldFiles" Name="*.old" On="uninstall" />
+      </Component>
+      <Component Id="WgasGuiExe" Directory="INSTALLFOLDER">
+        <File Id="WgasGuiExe" Source="$(var.BinDir)\wgas-gui.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseTxt" Directory="INSTALLFOLDER">
+        <File Id="LicenseTxt" Source="$(var.RepoDir)\LICENSE.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="InstallationTxt" Directory="INSTALLFOLDER">
+        <File Id="InstallationTxt" Source="$(var.RepoDir)\INSTALLATION.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="ConfigExample" Directory="INSTALLFOLDER">
+        <File Id="ConfigExample" Source="$(var.RepoDir)\config.example.ini" KeyPath="yes" />
+      </Component>
+      <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder">
+        <Shortcut Id="GuiShortcut" Name="WG-AutoSwitch" Description="Switches WireGuard tunnels by network"
+                  Target="[#WgasGuiExe]" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\WgAutoSwitchSetup" Name="StartMenuShortcut" Type="integer"
+                       Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <!-- Laufende Oberflaeche vor dem Dateitausch beenden (nicht beim Update aus der Oberflaeche selbst). -->
+    <util:CloseApplication Id="CloseGui" Target="wgas-gui.exe" CloseMessage="yes" RebootPrompt="no"
+                           TerminateProcess="0" Timeout="5" Condition="WGAS_INAPP_UPDATE &lt;&gt; &quot;1&quot;" />
+
+    <!-- Dienst einrichten (als SYSTEM, ohne Fenster; die Ausgabe landet im MSI-Protokoll). -->
+    <SetProperty Id="WgasLockArg" Value="/nolock" Before="SetWgasInstall" Sequence="execute"
+                 Condition="WGAS_INAPP_UPDATE = &quot;1&quot;" />
+    <SetProperty Id="WgasInstall" Value="&quot;[INSTALLFOLDER]wgas.exe&quot; --silent install [WgasLockArg]"
+                 Before="WgasInstall" Sequence="execute" />
+    <CustomAction Id="WgasInstall" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <!-- Abbruch einer Erstinstallation: den eben angelegten Dienst wieder entfernen. -->
+    <SetProperty Id="WgasInstallRollback" Value="&quot;[INSTALLFOLDER]wgas.exe&quot; --silent uninstall /nofiles"
+                 Before="WgasInstallRollback" Sequence="execute" />
+    <CustomAction Id="WgasInstallRollback" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+
+    <!-- Deinstallation (nicht beim Entfernen der alten Version waehrend eines Upgrades). -->
+    <SetProperty Id="WgasUninstall" Value="&quot;[INSTALLFOLDER]wgas.exe&quot; --silent uninstall /nofiles"
+                 Before="WgasUninstall" Sequence="execute" />
+    <CustomAction Id="WgasUninstall" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="WgasInstallRollback" Before="WgasInstall" Condition="NOT REMOVE AND NOT WGAS_SVC_EXISTED" />
+      <Custom Action="WgasInstall" Before="InstallFinalize" Condition="NOT REMOVE" />
+      <Custom Action="WgasUninstall" Before="RemoveFiles"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
+    <!-- Einfache Oberflaeche: Lizenz, Installieren, am Ende optional die App starten (als angemeldeter Benutzer). -->
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.RepoDir)\packaging\msi\License.rtf" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start WG-AutoSwitch" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#WgasGuiExe]" />
+    <CustomAction Id="LaunchGui" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixShellExec"
+                  Impersonate="yes" />
+    <UI>
+      <ui:WixUI Id="WixUI_Minimal" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchGui"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
+  </Package>
+</Wix>

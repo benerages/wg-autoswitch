@@ -1,13 +1,15 @@
 # Build, Test und Release fuer WG-AutoSwitch (Windows ARM64 + x64).
 #
-#  * Jeder Push / Pull Request: Unit-Tests, Build ARM64 + x64, Pakete als Workflow-Artefakt.
-#  * Tag "v*" (z. B. v1.2.0): zusaetzlich Signatur ueber SignPath (falls eingerichtet)
-#    und ein Release-ENTWURF mit beiden ZIPs und SHA256SUMS.txt.
+#  * Jeder Push / Pull Request: Unit-Tests, Build ARM64 + x64, ZIP- und MSI-Pakete als Workflow-Artefakt,
+#    Installationstest des x64-MSI auf dem Runner (Installieren, Dienst laeuft, Deinstallieren).
+#  * Tag "v*" (z. B. v1.7.0): zusaetzlich Signatur von SHA256SUMS.txt (SHA256SUMS.txt.sig) und ein
+#    Release-ENTWURF mit ZIPs, MSIs, Pruefsummen und Signatur.
 #
-# SignPath einrichten (Repository › Settings › Secrets and variables › Actions):
-#   Secret   SIGNPATH_API_TOKEN
-#   Variable SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_POLICY_SLUG
-# Ohne diese Werte laufen Releases unsigniert durch.
+# Die Programme selbst sind nicht Authenticode-signiert. Die In-App-Updates pruefen stattdessen die
+# Signatur von SHA256SUMS.txt mit dem in src/release_key.h eingebauten Schluessel
+# (packaging/sign_sums.py). Benoetigt fuer Tags:
+#   Secret WGAS_RELEASE_SIGNING_KEY  privater ECDSA-P-256-Schluessel (PEM), passend zu
+#                                    packaging/release-signing-key.pub.pem
 
 name: build
 
@@ -27,8 +29,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # Version steht nur in src/version.h; ein Release-Tag muss dazu passen (SignPath verlangt
-      # korrekte Versionsangaben in den signierten Programmen).
+      # Version steht nur in src/version.h; ein Release-Tag muss dazu passen (Paketnamen, MSI-Version,
+      # Update-Pruefung).
       - name: Read version
         id: version
         shell: pwsh
@@ -66,71 +68,101 @@ jobs:
         shell: cmd
         run: build.cmd x64
 
-      - name: Collect binaries
+      - name: Install WiX Toolset
         shell: pwsh
         run: |
-          foreach ($arch in 'arm64', 'x64') {
-            New-Item -ItemType Directory -Force "unsigned/$arch" | Out-Null
-            Copy-Item "build/$arch/wgas.exe", "build/$arch/wgas-gui.exe" "unsigned/$arch/"
-          }
-          Get-ChildItem -Recurse unsigned | Format-Table FullName, Length
-
-      # SignPath holt das Artefakt direkt von GitHub und prueft dabei, dass es aus diesem Workflow stammt.
-      - name: Upload unsigned binaries
-        id: upload-unsigned
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: unsigned-binaries
-          path: unsigned/
-          if-no-files-found: error
-
-      - name: Sign with SignPath
-        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
-        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
-        with:
-          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
-          organization-id: '${{ vars.SIGNPATH_ORGANIZATION_ID }}'
-          project-slug: '${{ vars.SIGNPATH_PROJECT_SLUG }}'
-          signing-policy-slug: '${{ vars.SIGNPATH_POLICY_SLUG }}'
-          github-artifact-id: '${{ steps.upload-unsigned.outputs.artifact-id }}'
-          wait-for-completion: true
-          output-artifact-directory: signed
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add --global WixToolset.Util.wixext/5.0.2
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add --global WixToolset.UI.wixext/5.0.2
 
       - name: Package
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = '${{ steps.version.outputs.version }}'
+          $msiVersion = '${{ steps.version.outputs.version }}'
+          $version = $msiVersion
           if ($env:GITHUB_REF_TYPE -ne 'tag') { $version = "$version-dev-$($env:GITHUB_SHA.Substring(0,7))" }
-          $src = 'unsigned'
-          if (Test-Path signed) {
-            # Falls SignPath ein ZIP liefert: entpacken
-            Get-ChildItem signed -Filter *.zip | ForEach-Object { Expand-Archive $_.FullName signed -Force }
-            $src = 'signed'
-          }
           New-Item -ItemType Directory -Force dist | Out-Null
           foreach ($arch in 'arm64', 'x64') {
-            $bin = Get-ChildItem -Recurse $src -Filter wgas.exe | Where-Object { $_.Directory.Name -eq $arch } | Select-Object -First 1
-            if (-not $bin) { throw "wgas.exe fuer $arch fehlt in $src" }
-            if ($src -eq 'signed') {
-              foreach ($exe in 'wgas.exe', 'wgas-gui.exe') {
-                $sig = Get-AuthenticodeSignature (Join-Path $bin.DirectoryName $exe)
-                if ($sig.Status -ne 'Valid') { throw "$arch/$exe ist nicht gueltig signiert: $($sig.Status)" }
-              }
-            }
+            $bin = "build/$arch"
             $dir = "dist/wg-autoswitch-$version-$arch"
             New-Item -ItemType Directory -Force $dir | Out-Null
-            Copy-Item (Join-Path $bin.DirectoryName 'wgas.exe'), (Join-Path $bin.DirectoryName 'wgas-gui.exe') $dir
-            Copy-Item INSTALLATION.txt, README.md, config.example.ini $dir
+            Copy-Item "$bin/wgas.exe", "$bin/wgas-gui.exe", INSTALLATION.txt, README.md, config.example.ini $dir
             Get-ChildItem -Filter 'LICENSE*' | Copy-Item -Destination $dir
             Compress-Archive "$dir/*" "dist/wg-autoswitch-$version-windows-$arch.zip" -Force
             Remove-Item -Recurse $dir
+            wix build packaging/msi/WgAutoSwitch.wxs -arch $arch -d "Version=$msiVersion" -d "BinDir=$((Resolve-Path $bin).Path)" `
+              -d "RepoDir=$((Get-Location).Path)" -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext `
+              -o "dist/wg-autoswitch-$version-windows-$arch.msi"
+            if ($LASTEXITCODE -ne 0) { throw "wix build $arch fehlgeschlagen ($LASTEXITCODE)" }
           }
-          Get-FileHash dist/*.zip -Algorithm SHA256 |
+          Remove-Item dist/*.wixpdb -ErrorAction SilentlyContinue
+          Get-FileHash dist/*.zip, dist/*.msi -Algorithm SHA256 |
             ForEach-Object { '{0}  {1}' -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } |
             Set-Content -Encoding ascii dist/SHA256SUMS.txt
           Get-Content dist/SHA256SUMS.txt
-          "Signiert: $($src -eq 'signed')" | Out-Host
+          Get-ChildItem dist | Format-Table Name, Length
+
+      # Ende-zu-Ende auf dem (x64-)Runner: Neuinstallation, Deinstallation, Uebernahme einer ZIP-Installation.
+      - name: Test MSI install (x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = (Get-ChildItem dist/*-windows-x64.msi).FullName
+          $prog = "$env:ProgramFiles\WgAutoSwitch"
+          function Invoke-Msi([string] $op, [string] $log) {
+            $p = Start-Process msiexec.exe -ArgumentList "$op `"$msi`" /qn /norestart /l*v `"$PWD\$log`"" -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "msiexec $($op) - Exitcode $($p.ExitCode) (siehe $log)" }
+          }
+          function Assert-Installed {
+            $svc = Get-Service WgAutoSwitch
+            if ($svc.Status -ne 'Running') { throw "Dienst laeuft nicht: $($svc.Status)" }
+            foreach ($f in 'wgas.exe', 'wgas-gui.exe') { if (-not (Test-Path "$prog\$f")) { throw "$f fehlt" } }
+            $lnk = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\WG-AutoSwitch.lnk"
+            if (-not (Test-Path $lnk)) { throw 'Startmenue-Verknuepfung fehlt' }
+            & "$prog\wgas.exe" --silent version
+            if ($LASTEXITCODE -ne 0) { throw 'wgas version fehlgeschlagen' }
+          }
+          function Assert-Removed {
+            if (Get-Service WgAutoSwitch -ErrorAction SilentlyContinue) { throw 'Dienst ist noch registriert' }
+            if (Test-Path "$prog\wgas.exe") { throw 'wgas.exe ist noch vorhanden' }
+            if (-not (Test-Path "$env:ProgramData\WgAutoSwitch\config.ini")) { throw 'config.ini wurde geloescht' }
+          }
+          'Neuinstallation'; Invoke-Msi '/i' 'msi-install.log'; Assert-Installed
+          'Reparatur';       Invoke-Msi '/fa' 'msi-repair.log'; Assert-Installed
+          'Deinstallation';  Invoke-Msi '/x' 'msi-uninstall.log'; Assert-Removed
+          'ZIP-Installation uebernehmen'
+          & build/x64/wgas.exe --silent install
+          if ($LASTEXITCODE -ne 0) { throw "wgas install: Exitcode $LASTEXITCODE" }
+          Invoke-Msi '/i' 'msi-takeover.log'; Assert-Installed
+          Invoke-Msi '/x' 'msi-uninstall2.log'; Assert-Removed
+          'OK'
+
+      - name: Upload MSI logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: msi-logs
+          path: '*.log'
+          if-no-files-found: ignore
+
+      # Nur Hilfsdateien fuer die winget-Einreichung: ein Fehler hier haelt das Release nicht auf.
+      - name: winget manifests
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        shell: pwsh
+        run: pwsh packaging/winget/New-WingetManifests.ps1 -Version '${{ steps.version.outputs.version }}' -DistDir dist -OutDir winget
+
+      - name: Upload winget manifests
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: winget-manifests
+          path: winget/
+          if-no-files-found: error
 
       - name: Upload packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -146,10 +178,28 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: packages
           path: dist
+
+      # Ohne Signatur lehnen die In-App-Updates das Release ab: ein fehlendes Secret bricht hier ab.
+      - name: Sign SHA256SUMS.txt
+        env:
+          WGAS_RELEASE_SIGNING_KEY: ${{ secrets.WGAS_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WGAS_RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::error::Secret WGAS_RELEASE_SIGNING_KEY fehlt"; exit 1
+          fi
+          key="$RUNNER_TEMP/release-signing-key.pem"
+          umask 077
+          printf '%s\n' "$WGAS_RELEASE_SIGNING_KEY" > "$key"
+          python3 packaging/sign_sums.py "$key" dist/SHA256SUMS.txt
+          rm -f "$key"
+          ls -l dist
 
       # Nur ein Entwurf: Beschreibung pruefen und auf GitHub von Hand veroeffentlichen.
       - name: Create draft release

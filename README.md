@@ -57,31 +57,51 @@ Names of networks and tunnels, the DNS suffix and the gateway MAC are blurred.
 
 ## Download and install
 
-1. Install [WireGuard for Windows](https://www.wireguard.com/install/) (the ARM64 MSI on ARM devices). Do **not** add tunnels in the WireGuard app itself.
-2. Download the package for your device from the [latest release](https://github.com/benerages/wg-autoswitch/releases/latest):
-   - `wg-autoswitch-<version>-windows-arm64.zip` for Surface and other Snapdragon devices
-   - `wg-autoswitch-<version>-windows-x64.zip` for Intel and AMD devices
+You need [WireGuard for Windows](https://www.wireguard.com/install/). Do **not** add tunnels in the WireGuard app itself; WG-AutoSwitch manages them.
 
-   Optionally compare the file with `SHA256SUMS.txt` (`Get-FileHash <file>.zip` in PowerShell).
-3. Unzip it, start `wgas-gui.exe` and click **Install service …** (UAC prompt). This copies both programs to `%ProgramFiles%\WgAutoSwitch\` and sets up the service, which then starts with Windows before sign-in. Exit the tray app once and start it again from `%ProgramFiles%\WgAutoSwitch\wgas-gui.exe`; the sign-in entry already points there. The unzipped folder can be deleted afterwards.
-4. In the window (tray flyout › *Manage rules and tunnels*), page **Tunnels**: choose **Import** (a `.conf` file, e.g. from the OPNsense *Peer generator*) or **From clipboard**.
-5. At home: tray flyout › **Save as trusted** (or page **Rules** › **From current network**), then **Apply**.
+**With winget** (installs WireGuard for Windows as well if it is missing):
 
-Until releases are code-signed, Windows SmartScreen may warn on first start (*More info › Run anyway*); see [Code signing](#code-signing). Each ZIP also contains `INSTALLATION.txt` with these steps in English and German.
+```powershell
+winget install benerages.WgAutoSwitch
+```
+
+> The winget package is waiting for review by Microsoft. Until it is listed, use the installer below.
+
+**With the installer**
+
+1. Install [WireGuard for Windows](https://www.wireguard.com/install/) (the ARM64 MSI on ARM devices).
+2. Download the installer for your device from the [latest release](https://github.com/benerages/wg-autoswitch/releases/latest):
+   - `wg-autoswitch-<version>-windows-arm64.msi` for Surface and other Snapdragon devices
+   - `wg-autoswitch-<version>-windows-x64.msi` for Intel and AMD devices
+3. Run it. The installer is not code-signed, so Windows SmartScreen shows *Windows protected your PC*: click **More info › Run anyway** (see [Release signing](#release-signing)). Setup asks once for administrator rights, installs to `%ProgramFiles%\WgAutoSwitch\`, sets up the service (it starts with Windows, before sign-in), adds *WG-AutoSwitch* to the Start menu and starts the tray app.
+
+**Then**
+
+1. In the window (tray flyout › *Manage rules and tunnels*), page **Tunnels**: choose **Import** (a `.conf` file, e.g. from the OPNsense *Peer generator*) or **From clipboard**.
+2. At home: tray flyout › **Save as trusted** (or page **Rules** › **From current network**), then **Apply**.
+
+**Without installer (ZIP):** the `…-windows-<arch>.zip` packages contain the same programs. Unzip, start `wgas-gui.exe` and click **Install service …**; this copies both programs to `%ProgramFiles%\WgAutoSwitch\`. Each package contains `INSTALLATION.txt` with all steps in English and German.
+
+**Smart App Control:** on PCs where Smart App Control is switched on (Windows 11, *Windows Security › App & browser control*), Windows blocks programs that are not code-signed, and WG-AutoSwitch cannot run there.
 
 ### Update
 
-Signed releases can be installed from the tray menu (**Install update …**). Otherwise: exit the tray app, unzip the new release and run in an elevated PowerShell inside that folder:
-
-```powershell
-.\wgas.exe install
-```
+- Tray menu › **Install update …**: downloads the installer for your device, checks its signature and checksum (see [Release signing](#release-signing)) and installs it after one UAC prompt. The tray app restarts by itself.
+- Or `winget upgrade benerages.WgAutoSwitch`, or run the new installer.
 
 Configuration, rules and tunnels in `%ProgramData%\WgAutoSwitch` are kept.
 
+**Coming from 1.6.x or older:** these versions only accept updates signed by the SignPath Foundation, which never happened, so their *Install update …* cannot install 1.7.0. Install 1.7.0 once by hand with the installer (or winget); it takes over the existing installation, including tunnels and rules. Later updates then work from the tray menu.
+
 ### Uninstall
 
-In an elevated PowerShell: `& "$env:ProgramFiles\WgAutoSwitch\wgas.exe" uninstall` removes the service and programs (files in use are removed at the next restart) and keeps your tunnels and rules. Add `/purge` to delete those as well. WireGuard for Windows itself stays installed.
+*Settings › Apps › Installed apps › WG-AutoSwitch › Uninstall* (or `winget uninstall benerages.WgAutoSwitch`). This removes the service and the programs and keeps your tunnels and rules in `%ProgramData%\WgAutoSwitch`. To delete those as well, run this first in an elevated PowerShell, then uninstall:
+
+```powershell
+& "$env:ProgramFiles\WgAutoSwitch\wgas.exe" uninstall /purge /nofiles
+```
+
+Installed from the ZIP without the installer: `& "$env:ProgramFiles\WgAutoSwitch\wgas.exe" uninstall` (add `/purge` to delete tunnels and rules). WireGuard for Windows itself stays installed either way.
 
 ### Reinstalling WireGuard
 
@@ -117,7 +137,7 @@ Updating WireGuard needs no action.
 
 **Updates**
 - The tray app checks GitHub once a day for a newer release and shows a notification (can be turned off in the tray menu; see [PRIVACY.md](PRIVACY.md)).
-- **Install update …** downloads the package for your architecture (ARM64 or x64), verifies the SHA-256 checksum and the Authenticode signature (publisher *SignPath Foundation*), and installs it after one UAC prompt. The elevated installer re-checks the signature, publisher and version in a protected folder and refuses downgrades. Unsigned releases are never installed automatically; for those the release page opens instead.
+- **Install update …** downloads `SHA256SUMS.txt` and its signature, checks the signature with the release key built into the app, then downloads the installer (MSI) for your architecture (ARM64 or x64) and checks its SHA-256 checksum against the signed list. After one UAC prompt, the elevated `wgas update` copies everything into a folder only administrators can write to, checks signature, checksum and version there again, refuses downgrades and installs the MSI silently. If installing fails, the previous version is restored. Releases without a valid signature are never installed automatically; for those the release page opens instead.
 - The version is shown in the window title, under **About WG-AutoSwitch …** in the tray menu, and with `wgas version`.
 
 **Tray**
@@ -176,16 +196,18 @@ The option *Wait for captive portal* (off by default) is the older, coarser alte
 Configuration file: `%ProgramData%\WgAutoSwitch\config.ini` (normally edited through the GUI; see `config.example.ini`).
 Event log: *Windows Logs › Application*, source `WgAutoSwitch`. Only state changes and errors are logged.
 
-## Code signing
+## Release signing
 
-See [CODE_SIGNING.md](CODE_SIGNING.md). Windows release binaries will be signed via the SignPath Foundation once the project is accepted: *Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).* Until then, Windows SmartScreen warns on first start (*More info › Run anyway*).
+The programs and installers are **not** Authenticode-signed: the SignPath Foundation did not accept the project, and a paid certificate is not planned. That is why SmartScreen warns when you run a downloaded installer, and why Smart App Control blocks it.
+
+Updates are protected differently: for every release, the build signs `SHA256SUMS.txt` with the project's own ECDSA P-256 key (`SHA256SUMS.txt.sig`). The matching public key is built into the app ([`src/release_key.h`](src/release_key.h), also as [`packaging/release-signing-key.pub.pem`](packaging/release-signing-key.pub.pem)); the private key exists only as a GitHub Actions secret. The in-app update installs a package only if that signature is valid and the package's checksum is in the signed list. See [CODE_SIGNING.md](CODE_SIGNING.md).
 
 ## Security
 
 - The service runs as the virtual account `NT SERVICE\WgAutoSwitch` with only `SeChangeNotifyPrivilege` and `SeCreateGlobalPrivilege` (for the state signal to the GUI). On the WireGuard tunnel services it may only start, stop and query status, granted by service ACL.
 - Named pipe `\\.\pipe\WgAutoSwitch`: local only, network logons denied; accessible to SYSTEM, Administrators and interactively signed-in users. It accepts only status, connect, disconnect and pause. Configuration and keys can only be changed by Administrators.
 - The GUI checks that the pipe server really is the service (process ID) and connects at identification level only.
-- No listening ports, no telemetry. The only network access is the update check described in [PRIVACY.md](PRIVACY.md) and, during portal sign-in only, the connectivity check to `www.msftconnecttest.com`; updates are installed only after confirmation and only if correctly signed.
+- No listening ports, no telemetry. The only network access is the update check described in [PRIVACY.md](PRIVACY.md) and, during portal sign-in only, the connectivity check to `www.msftconnecttest.com`; updates are installed only after confirmation and only if their checksum list carries a valid release signature.
 - `config.ini` is owned by Administrators; the service can only read it. If the file permissions are unsafe, the fail-safe applies.
 - Tunnel keys are stored DPAPI-encrypted (machine scope) as `<name>.conf.dpapi`, like WireGuard for Windows does; plaintext exists only briefly while a tunnel is imported or edited. A copy of the tunnel files alone (e.g. a file backup) does not reveal the keys. Administrators of this PC, or anyone with a full copy of the unencrypted system disk, can still decrypt them, so use BitLocker as well.
 - Kill switch: use `AllowedIPs = 0.0.0.0/0, ::/0` in the `.conf`. WireGuard for Windows then blocks untunneled traffic while the tunnel is up.
@@ -222,7 +244,7 @@ Each binary is about 140–160 KB. If `wgas-gui.exe` is still running, the linke
 
 ### Continuous integration and releases
 
-[`.github/workflows/build.yml`](.github/workflows/build.yml) runs the tests (also with AddressSanitizer) and builds ARM64 and x64 on every push. Pushing a version tag creates a draft release with both ZIP packages and `SHA256SUMS.txt`:
+[`.github/workflows/build.yml`](.github/workflows/build.yml) runs the tests (also with AddressSanitizer), builds ARM64 and x64, builds the ZIP and MSI packages and installs, repairs and uninstalls the x64 MSI on the runner, on every push. Pushing a version tag creates a draft release with the ZIP and MSI packages, `SHA256SUMS.txt` and its signature `SHA256SUMS.txt.sig` (needs the secret `WGAS_RELEASE_SIGNING_KEY`):
 
 ```bat
 git tag v1.3.1
@@ -231,7 +253,7 @@ git push origin v1.3.1
 
 To release, raise the version in [`src/version.h`](src/version.h) (the only place it is defined), commit, then push the tag `v<version>`. The workflow refuses tags that do not match `version.h`.
 
-Each release ZIP contains `wgas.exe`, `wgas-gui.exe`, `INSTALLATION.txt` (English/German), `README.md`, `config.example.ini` and the license. Release binaries are signed via SignPath once the project is accepted; see [CODE_SIGNING.md](CODE_SIGNING.md).
+Each release ZIP contains `wgas.exe`, `wgas-gui.exe`, `INSTALLATION.txt` (English/German), `README.md`, `config.example.ini` and the license. The MSI ([`packaging/msi/WgAutoSwitch.wxs`](packaging/msi/WgAutoSwitch.wxs), WiX Toolset 5) installs the same files. The workflow also writes the winget manifests as a build artifact; [`.github/workflows/winget.yml`](.github/workflows/winget.yml) submits each published release to winget once the secret `WINGET_TOKEN` is set.
 
 ## Layout
 
@@ -242,9 +264,11 @@ src/common.*     paths, config read/write, network features, tunnel services, pi
 src/wgas.cpp     service (event loop, pipe server) and command line
 src/portal_fw.*  firewall rules for portal sign-in (Windows Filtering Platform, service only)
 src/gui.cpp      tray, main window, rule editor, tunnel editor (elevated mode)
-src/update.*     update check and download (WinHTTP, SHA-256, signature pre-check)
+src/update.*     update check and download (WinHTTP, release signature, SHA-256)
+src/release_key.h  public key for the release signature
 src/version.h    version number and repository (single source for code, resources and CI)
 build.cmd        reproducible build (MSVC, ARM64/x64)
+packaging/       MSI (WiX), winget manifests, signing of SHA256SUMS.txt
 ```
 
 ## License and trademarks

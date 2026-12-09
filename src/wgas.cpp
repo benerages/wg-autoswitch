@@ -1926,7 +1926,9 @@ bool PurgeData(SC_HANDLE scm) {
     return ok;
 }
 
-int CmdUninstall(bool purge) {
+// keepFiles (/nofiles): Programmdateien nicht anfassen - das MSI-Paket entfernt sie selbst. Sonst wuerde
+// ein verzoegertes Loeschen beim Neustart eine bis dahin neu installierte wgas.exe treffen.
+int CmdUninstall(bool purge, bool keepFiles) {
     if (!RequireAdmin()) return 1;
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
     if (!scm) { PrintError(T(L"Dienststeuerung oeffnen"), GetLastError()); return 1; }
@@ -1973,6 +1975,7 @@ int CmdUninstall(bool purge) {
         Out(T(L"Konfiguration und Tunnel bleiben erhalten (%ls). Alles entfernen: wgas uninstall /purge\n"), g_paths.dataDir);
     }
     CloseServiceHandle(scm);
+    if (keepFiles) return hadFail ? 1 : 0;
 
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
@@ -2313,9 +2316,10 @@ int CmdSetConfig(const wchar_t* src, bool force) {
 }
 
 // Installiert ein heruntergeladenes Update (von wgas-gui.exe per UAC gestartet).
-// Sicherheit: laeuft nur als installierte wgas.exe (Admin-geschuetzter Ordner). Die Dateien werden
-// zuerst in einen nur fuer Admins/SYSTEM beschreibbaren Ordner kopiert und DORT geprueft:
-// gueltige Signatur des erwarteten Herausgebers, passende PE-Identitaet, gleiche Version, neuer als jetzt.
+// Sicherheit: laeuft nur als installierte wgas.exe (Admin-geschuetzter Ordner). SHA256SUMS.txt, die
+// Signatur und das MSI-Paket werden zuerst in einen nur fuer Admins/SYSTEM beschreibbaren Ordner kopiert
+// und DORT geprueft: Signatur mit dem eingebauten Release-Schluessel (release_key.h), Pruefsumme des
+// Pakets, Paketname mit dieser Architektur und neuerer Version. Danach installiert msiexec das Paket.
 int CmdUpdate(const wchar_t* srcDir) {
     if (!RequireAdmin()) return 1;
     wchar_t self[MAX_PATH];
@@ -2324,7 +2328,36 @@ int CmdUpdate(const wchar_t* srcDir) {
         Err(T(L"Update nur über die installierte wgas.exe möglich (%ls).\n"), g_paths.exe);
         return 1;
     }
-    static const wchar_t* const kFiles[] = { L"wgas.exe", L"wgas-gui.exe" };
+    // Paket im Quellordner: genau eine Datei mit gueltigem Paketnamen fuer diese Architektur.
+    wchar_t pkgName[MAX_PATH] = L"", pattern[MAX_PATH];
+    unsigned ver[3] = {};
+    int found = 0;
+    if (FormatExact(pattern, _countof(pattern), L"%ls\\*.msi", srcDir)) {
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileW(pattern, &fd);
+        if (f != INVALID_HANDLE_VALUE) {
+            do {
+                unsigned v[3];
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && ParseMsiPackageName(fd.cFileName, NativeArch(), v)) {
+                    ++found;
+                    StrCopy(pkgName, _countof(pkgName), fd.cFileName);
+                    for (int i = 0; i < 3; ++i) ver[i] = v[i];
+                }
+            } while (FindNextFileW(f, &fd));
+            FindClose(f);
+        }
+    }
+    if (found != 1) {
+        Err(T(L"Fehler: Im Update-Ordner fehlt das Installationspaket für diese Architektur (%ls).\n"), NativeArch());
+        return 1;
+    }
+    unsigned cur[3];
+    CurrentVersion(cur);
+    if (CompareVersion(ver, cur) <= 0) {
+        Err(T(L"Fehler: Update-Version %u.%u.%u ist nicht neuer als %ls.\n"), ver[0], ver[1], ver[2], WGAS_VERSION_WSTR);
+        return 1;
+    }
+
     wchar_t staging[MAX_PATH];
     if (!FormatExact(staging, _countof(staging), L"%ls\\update", g_paths.dataDir)) {
         PrintError(T(L"Update-Ordner"), ERROR_FILENAME_EXCED_RANGE);
@@ -2341,64 +2374,66 @@ int CmdUpdate(const wchar_t* srcDir) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
         return 1;
     }
-    auto cleanStaging = [&]() {
-        for (const wchar_t* f : kFiles) {
-            wchar_t p[MAX_PATH];
-            if (FormatExact(p, _countof(p), L"%ls\\%ls", staging, f)) DeleteFileW(p);
+    const wchar_t* const files[3] = { kSumsName, kSigName, pkgName };
+    wchar_t staged[3][MAX_PATH] = {};
+    for (int i = 0; i < 3; ++i) {
+        if (!FormatExact(staged[i], _countof(staged[i]), L"%ls\\%ls", staging, files[i])) {
+            PrintError(T(L"Update-Ordner"), ERROR_FILENAME_EXCED_RANGE);
+            return 1;
         }
+    }
+    auto cleanStaging = [&]() {
+        for (const auto& p : staged) DeleteFileW(p);
         RemoveDirectoryW(staging);
     };
-    for (const wchar_t* f : kFiles) {
-        wchar_t p[MAX_PATH];
-        if (FormatExact(p, _countof(p), L"%ls\\%ls", staging, f)) DeleteFileW(p);
+    for (const auto& p : staged) DeleteFileW(p);
+    for (int i = 0; i < 3; ++i) {
+        wchar_t src[MAX_PATH];
+        if (!FormatExact(src, _countof(src), L"%ls\\%ls", srcDir, files[i]) || !CopyFileW(src, staged[i], FALSE)) {
+            cleanStaging();
+            Err(T(L"Fehler: %ls fehlt im Update-Paket.\n"), files[i]);
+            return 1;
+        }
     }
 
-    unsigned versions[2][3] = {};
-    for (int i = 0; i < 2; ++i) {
-        wchar_t src[MAX_PATH], dst[MAX_PATH], signer[256];
-        if (!FormatExact(src, _countof(src), L"%ls\\%ls", srcDir, kFiles[i]) ||
-            !FormatExact(dst, _countof(dst), L"%ls\\%ls", staging, kFiles[i]) ||
-            !CopyFileW(src, dst, FALSE)) {
-            cleanStaging();
-            Err(T(L"Fehler: %ls fehlt im Update-Paket.\n"), kFiles[i]);
-            return 1;
-        }
-        const DWORD v = VerifyPublisher(dst, WGAS_PUBLISHER_WSTR, signer, _countof(signer));
-        if (v != NO_ERROR || !VerifyPeIdentity(dst, kFiles[i]) || !VerifyPeArch(dst, NativeArch())) {
-            cleanStaging();
-            Err(T(L"Fehler: %ls ist nicht gültig signiert (Herausgeber: %ls, Fehler 0x%08lx).\n"), kFiles[i],
-                signer[0] ? signer : L"-", static_cast<unsigned long>(v != NO_ERROR ? v : TRUST_E_SUBJECT_NOT_TRUSTED));
-            return 1;
-        }
-        if (!ReadFileVersion(dst, versions[i])) {
-            cleanStaging();
-            Err(T(L"Fehler: Programmversionen im Paket passen nicht zusammen.\n"));
-            return 1;
+    // Pruefung im geschuetzten Ordner: Signatur der Pruefsummen, dann Pruefsumme des Pakets.
+    BYTE* sums = nullptr;
+    BYTE* sig = nullptr;
+    DWORD sumsLen = 0, sigLen = 0;
+    bool verified = ReadSmallFile(staged[0], 64 * 1024, true, sums, sumsLen) &&
+                    ReadSmallFile(staged[1], 1024, true, sig, sigLen) &&
+                    VerifyReleaseSignature(sums, sumsLen, sig, sigLen);
+    wchar_t want[80] = L"", actual[80] = L"";
+    if (verified) {
+        char* text = static_cast<char*>(HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(sumsLen) + 1));
+        if (text) {
+            memcpy(text, sums, sumsLen);
+            text[sumsLen] = 0;
+            verified = ParseSha256Sums(text, pkgName, want, _countof(want)) &&
+                       Sha256File(staged[2], actual, _countof(actual)) && StrIEq(actual, want);
+            HeapFree(GetProcessHeap(), 0, text);
+        } else {
+            verified = false;
         }
     }
-    unsigned cur[3];
-    CurrentVersion(cur);
-    if (CompareVersion(versions[0], versions[1]) != 0) {
+    if (sums) LocalFree(sums);
+    if (sig) LocalFree(sig);
+    if (!verified) {
         cleanStaging();
-        Err(T(L"Fehler: Programmversionen im Paket passen nicht zusammen.\n"));
-        return 1;
-    }
-    if (CompareVersion(versions[0], cur) <= 0) {
-        cleanStaging();
-        Err(T(L"Fehler: Update-Version %u.%u.%u ist nicht neuer als %ls.\n"), versions[0][0], versions[0][1], versions[0][2],
-            WGAS_VERSION_WSTR);
+        Err(T(L"Fehler: Das Update-Paket ist nicht gültig signiert oder beschädigt.\n"));
         return 1;
     }
 
-    // Dienst anhalten, Dateien tauschen. Laufende Programme (dieser Prozess, die Oberflaeche)
-    // lassen sich nicht ueberschreiben, aber umbenennen: alt -> *.old, neu an den Originalnamen.
+    // Dienst anhalten; laufende Programme (dieser Prozess, die Oberflaeche) lassen sich nicht
+    // ueberschreiben, aber umbenennen: alt -> *.old. msiexec legt die neuen Dateien dann an den
+    // freien Originalnamen ab, ohne einen Neustart zu verlangen.
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     SC_HANDLE svc = scm ? OpenServiceW(scm, kSvcName, SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS) : nullptr;
     auto closeScm = [&]() {
         if (svc) CloseServiceHandle(svc);
         if (scm) CloseServiceHandle(scm);
     };
-    // M25/M29: Steht der Dienst nicht sicher, keine Dateien tauschen.
+    // M25/M29: Steht der Dienst nicht sicher, keine Dateien anfassen.
     if (svc && !StopAndWait(svc, 15000)) {
         const DWORD e = GetLastError();
         cleanStaging();
@@ -2406,15 +2441,15 @@ int CmdUpdate(const wchar_t* srcDir) {
         PrintError(T(L"Dienst anhalten"), e);
         return 1;
     }
+    static const wchar_t* const kFiles[] = { L"wgas.exe", L"wgas-gui.exe" };
     bool ok = true;
     bool moved[2] = { false, false };
     DWORD replaceErr = NO_ERROR;
     wchar_t oldPaths[2][MAX_PATH] = {};
     for (int i = 0; i < 2 && ok; ++i) {
-        wchar_t target[MAX_PATH], staged[MAX_PATH];
+        wchar_t target[MAX_PATH];
         if (!FormatExact(target, _countof(target), L"%ls\\%ls", g_paths.progDir, kFiles[i]) ||
-            !FormatExact(oldPaths[i], _countof(oldPaths[i]), L"%ls.old", target) ||
-            !FormatExact(staged, _countof(staged), L"%ls\\%ls", staging, kFiles[i])) {
+            !FormatExact(oldPaths[i], _countof(oldPaths[i]), L"%ls.old", target)) {
             replaceErr = ERROR_FILENAME_EXCED_RANGE;
             ok = false;
             break;
@@ -2434,10 +2469,6 @@ int CmdUpdate(const wchar_t* srcDir) {
                 break;
             }
             moved[i] = true;
-        }
-        if (!CopyFileW(staged, target, FALSE)) {
-            replaceErr = GetLastError();
-            ok = false;
         }
     }
     // M25: Jeden Schritt der Rueckabwicklung pruefen; "wiederhergestellt" nur, wenn alles zurueck ist und der Dienst laeuft.
@@ -2478,15 +2509,30 @@ int CmdUpdate(const wchar_t* srcDir) {
         return 1;
     }
 
-    // Die NEUE wgas.exe richtet den Dienst ein (ohne modale Dialoge -> --silent) und startet ihn.
-    // Diese Admin-Aktion haelt die Sperre (M26) bereits -> /nolock.
-    wchar_t cmd[MAX_PATH + 48];
+    // msiexec installiert das Paket still. WGAS_INAPP_UPDATE=1: Das Paket beendet die laufende
+    // Oberflaeche nicht und richtet den Dienst mit "install /nolock" ein (diese Admin-Aktion haelt die
+    // Sperre M26 bereits). Das Protokoll bleibt im Datenordner (nur Admins/SYSTEM).
+    wchar_t sysDir[MAX_PATH], msiexec[MAX_PATH], log[MAX_PATH], cmd[MAX_PATH * 3 + 128];
+    const UINT sn = GetSystemDirectoryW(sysDir, MAX_PATH);
     DWORD code = ERROR_FILENAME_EXCED_RANGE;
-    if (FormatExact(cmd, _countof(cmd), L"\"%ls\" --silent install /nolock", g_paths.exe))
-        code = RunProcessWait(g_paths.exe, cmd, 120000, true);
+    if (sn && sn < MAX_PATH &&
+        FormatExact(msiexec, _countof(msiexec), L"%ls\\msiexec.exe", sysDir) &&
+        FormatExact(log, _countof(log), L"%ls\\update-msi.log", g_paths.dataDir) &&
+        FormatExact(cmd, _countof(cmd),
+                    L"\"%ls\" /i \"%ls\" /qn /norestart MSIRESTARTMANAGERCONTROL=Disable WGAS_INAPP_UPDATE=1 /l*v \"%ls\"",
+                    msiexec, staged[2], log))
+        code = RunProcessWait(msiexec, cmd, 15 * 60 * 1000, false);
+    if (code == ERROR_TIMEOUT) {
+        // msiexec laeuft noch: nichts zurueckdrehen, sonst arbeiten beide gegeneinander.
+        closeScm();
+        Err(T(L"Fehler: Die Installation des Updates dauert ungewöhnlich lange. Bitte später den Zustand prüfen (Protokoll: %ls).\n"), log);
+        return 1;
+    }
     cleanStaging();
-    if (code != 0) {
-        PrintError(L"wgas install", code);
+    const bool installed = (code == ERROR_SUCCESS || code == ERROR_SUCCESS_REBOOT_REQUIRED || code == ERROR_SUCCESS_REBOOT_INITIATED) &&
+                           FileExists(g_paths.exe) && FileExists(g_paths.guiExe);
+    if (!installed) {
+        Err(T(L"Fehler: Die Installation des Updates ist fehlgeschlagen (msiexec-Fehler %lu). Protokoll: %ls\n"), code, log);
         const bool restored = rollback();
         closeScm();
         if (restored) Err(T(L"Alte Version wiederhergestellt.\n"));
@@ -2497,7 +2543,7 @@ int CmdUpdate(const wchar_t* srcDir) {
     closeScm();
     for (int i = 0; i < 2; ++i)
         if (moved[i]) MoveFileExW(oldPaths[i], nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);   // alte Datei beim Neustart loeschen
-    Out(T(L"Update auf %u.%u.%u installiert.\n"), versions[0][0], versions[0][1], versions[0][2]);
+    Out(T(L"Update auf %u.%u.%u installiert.\n"), ver[0], ver[1], ver[2]);
     return 0;
 }
 
@@ -2693,7 +2739,14 @@ bool OwnsConsole() {
 int DispatchAdmin(int argc, wchar_t** argv) {
     const wchar_t* cmd = argv[0];
     if (StrIEq(cmd, L"install"))   return CmdInstall();
-    if (StrIEq(cmd, L"uninstall")) return CmdUninstall(argc >= 2 && (StrIEq(argv[1], L"/purge") || StrIEq(argv[1], L"--purge")));
+    if (StrIEq(cmd, L"uninstall")) {
+        bool purge = false, keepFiles = false;
+        for (int i = 1; i < argc; ++i) {
+            if (StrIEq(argv[i], L"/purge") || StrIEq(argv[i], L"--purge")) purge = true;
+            else if (StrIEq(argv[i], L"/nofiles") || StrIEq(argv[i], L"--nofiles")) keepFiles = true;
+        }
+        return CmdUninstall(purge, keepFiles);
+    }
     if (StrIEq(cmd, L"import"))    return CmdImport(argc - 1, argv + 1);
     if (StrIEq(cmd, L"remove"))    return CmdRemove(argv[1]);
     if (StrIEq(cmd, L"setconfig")) return CmdSetConfig(argv[1], argc == 3);

@@ -10,12 +10,24 @@ WG-AutoSwitch turns your WireGuard tunnels on or off automatically depending
 on the network you are connected to: off at home, on everywhere else.
 
 Requirements
-  - Windows 11, ARM64 or x64 (use the ZIP that matches your device)
+  - Windows 11, ARM64 or x64 (use the package that matches your device)
   - The official WireGuard for Windows: https://www.wireguard.com/install/
+    Do NOT add tunnels in the WireGuard app itself - WG-AutoSwitch manages
+    them.
 
-Install
-  1. Install WireGuard for Windows. Do NOT add tunnels in the WireGuard app
-     itself - WG-AutoSwitch manages them.
+Install with winget (also installs WireGuard for Windows if missing)
+      winget install benerages.WgAutoSwitch
+
+Install with the installer (.msi)
+  1. Install WireGuard for Windows.
+  2. Run wg-autoswitch-<version>-windows-arm64.msi (Surface, Snapdragon) or
+     ...-windows-x64.msi (Intel, AMD). SmartScreen warns because the file is
+     not code-signed: "More info" > "Run anyway". Setup installs to
+     C:\Program Files\WgAutoSwitch\, sets up the service (starts with
+     Windows) and starts the tray app. Continue with step 5 below.
+
+Install from the ZIP
+  1. Install WireGuard for Windows.
   2. Unzip this package to any folder.
   3. Start wgas-gui.exe and click "Install service ..." (UAC prompt).
      This copies both programs to C:\Program Files\WgAutoSwitch\ and sets up
@@ -23,6 +35,8 @@ Install
   4. Exit the tray app once (tray menu > Exit) and start it again from
      C:\Program Files\WgAutoSwitch\wgas-gui.exe. From now on it starts
      automatically at sign-in. You can delete the unzipped folder.
+
+Then
   5. Open the window (tray flyout > "Manage rules and tunnels"), page
      "Tunnels": "Import" (a .conf file, e.g. from the OPNsense peer
      generator) or "From clipboard".
@@ -59,25 +73,30 @@ Hotel and train Wi-Fi (captive portal)
   keeps the tunnel off for all programs while the login page is shown - for
   at most 5 minutes, then the tunnel comes back on.
 
-Windows SmartScreen
-  As long as this release is not code-signed, Windows may warn on the first
-  start: click "More info" > "Run anyway".
+Windows SmartScreen and Smart App Control
+  WG-AutoSwitch is not code-signed. SmartScreen may warn when you run a
+  downloaded file: click "More info" > "Run anyway". On PCs with Smart App
+  Control switched on, Windows blocks unsigned programs entirely.
 
 Update
-  Signed releases: tray menu > "Install update ...".
-  Otherwise: exit the tray app, unzip the new release, then run in an
-  administrator PowerShell inside that folder:
-      .\wgas.exe install
-  Your tunnels and rules are kept.
+  Tray menu > "Install update ...": checks the release signature and the
+  checksum, then installs the new version after one UAC prompt.
+  Or: winget upgrade benerages.WgAutoSwitch, or run the new .msi.
+  From version 1.6.x or older: install 1.7.0 once with the .msi (or winget);
+  it takes over the existing installation. Your tunnels and rules are kept.
 
 Uninstall
-  In an administrator PowerShell:
+  Installed with the .msi or winget: Settings > Apps > Installed apps >
+  WG-AutoSwitch > Uninstall. Tunnels and rules are kept. To delete them as
+  well, first run in an administrator PowerShell:
+      & "$env:ProgramFiles\WgAutoSwitch\wgas.exe" uninstall /purge /nofiles
+  Installed from the ZIP: in an administrator PowerShell
       & "$env:ProgramFiles\WgAutoSwitch\wgas.exe" uninstall
   Add /purge to also delete tunnels and rules.
 
 Check the download (optional)
   Compare the output of
-      Get-FileHash <file>.zip
+      Get-FileHash <file>
   with SHA256SUMS.txt on the release page.
 
 More information, source code and help:
@@ -94,12 +113,25 @@ WG-AutoSwitch schaltet deine WireGuard-Tunnel automatisch je nach
 verbundenem Netz ein oder aus: zuhause aus, überall sonst an.
 
 Voraussetzungen
-  - Windows 11, ARM64 oder x64 (das passende ZIP für dein Gerät)
+  - Windows 11, ARM64 oder x64 (das passende Paket für dein Gerät)
   - Das offizielle WireGuard für Windows: https://www.wireguard.com/install/
+    Tunnel NICHT in der WireGuard-App selbst anlegen - das übernimmt
+    WG-AutoSwitch.
 
-Installation
-  1. WireGuard für Windows installieren. Tunnel NICHT in der WireGuard-App
-     selbst anlegen - das übernimmt WG-AutoSwitch.
+Installation mit winget (installiert bei Bedarf auch WireGuard für Windows)
+      winget install benerages.WgAutoSwitch
+
+Installation mit dem Installer (.msi)
+  1. WireGuard für Windows installieren.
+  2. wg-autoswitch-<Version>-windows-arm64.msi (Surface, Snapdragon) oder
+     ...-windows-x64.msi (Intel, AMD) ausführen. SmartScreen warnt, weil die
+     Datei nicht signiert ist: "Weitere Informationen" > "Trotzdem
+     ausführen". Das Setup installiert nach C:\Program Files\WgAutoSwitch\,
+     richtet den Dienst ein (startet mit Windows) und startet die Tray-App.
+     Weiter mit Schritt 5 unten.
+
+Installation aus dem ZIP
+  1. WireGuard für Windows installieren.
   2. Dieses Paket in einen beliebigen Ordner entpacken.
   3. wgas-gui.exe starten und auf "Dienst installieren ..." klicken
      (UAC-Abfrage). Damit werden beide Programme nach
@@ -109,6 +141,8 @@ Installation
      C:\Program Files\WgAutoSwitch\wgas-gui.exe neu starten. Ab jetzt startet
      sie automatisch bei der Anmeldung. Der entpackte Ordner kann gelöscht
      werden.
+
+Danach
   5. Das Fenster öffnen (Tray-Flyout > "Regeln und Tunnel verwalten"),
      Seite "Tunnel": "Importieren" (eine .conf-Datei, z. B. aus dem
      Peer-Generator von OPNsense) oder "Aus Zwischenablage".
@@ -147,25 +181,33 @@ WLAN im Hotel oder Zug (Captive Portal)
   den Tunnel für alle Programme aus, solange die Anmeldeseite angezeigt
   wird - höchstens 5 Minuten, danach ist der Tunnel wieder an.
 
-Windows SmartScreen
-  Solange dieses Release nicht signiert ist, kann Windows beim ersten Start
-  warnen: "Weitere Informationen" > "Trotzdem ausführen".
+Windows SmartScreen und Smart App Control
+  WG-AutoSwitch ist nicht signiert. SmartScreen kann beim Ausführen einer
+  heruntergeladenen Datei warnen: "Weitere Informationen" > "Trotzdem
+  ausführen". Ist Smart App Control eingeschaltet, blockiert Windows nicht
+  signierte Programme vollständig.
 
 Update
-  Signierte Releases: Tray-Menü > "Update auf ... installieren".
-  Sonst: Tray-App beenden, neues Release entpacken und in einer
-  Admin-PowerShell in diesem Ordner ausführen:
-      .\wgas.exe install
-  Tunnel und Regeln bleiben erhalten.
+  Tray-Menü > "Update auf ... installieren": prüft die Signatur des Releases
+  und die Prüfsumme und installiert die neue Version nach einer
+  UAC-Abfrage. Oder: winget upgrade benerages.WgAutoSwitch, oder die neue
+  .msi ausführen.
+  Ab Version 1.6.x oder älter: 1.7.0 einmal mit der .msi (oder winget)
+  installieren; sie übernimmt die bestehende Installation. Tunnel und
+  Regeln bleiben erhalten.
 
 Deinstallation
-  In einer Admin-PowerShell:
+  Mit der .msi oder winget installiert: Einstellungen > Apps > Installierte
+  Apps > WG-AutoSwitch > Deinstallieren. Tunnel und Regeln bleiben
+  erhalten. Um sie ebenfalls zu löschen, vorher in einer Admin-PowerShell:
+      & "$env:ProgramFiles\WgAutoSwitch\wgas.exe" uninstall /purge /nofiles
+  Aus dem ZIP installiert: in einer Admin-PowerShell
       & "$env:ProgramFiles\WgAutoSwitch\wgas.exe" uninstall
   Mit /purge werden auch Tunnel und Regeln gelöscht.
 
 Download prüfen (optional)
   Die Ausgabe von
-      Get-FileHash <datei>.zip
+      Get-FileHash <datei>
   mit SHA256SUMS.txt auf der Release-Seite vergleichen.
 
 Weitere Informationen, Quellcode und Hilfe:

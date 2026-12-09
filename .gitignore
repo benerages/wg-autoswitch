@@ -21,3 +21,8 @@ CMakeSettings.json
 
 # Release-Pakete
 dist/
+
+# Python (packaging/sign_sums.py)
+__pycache__/
+*.pem
+!packaging/release-signing-key.pub.pem

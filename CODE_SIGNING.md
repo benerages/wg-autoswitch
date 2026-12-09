@@ -1,16 +1,25 @@
-# Code signing policy
+# Release signing
 
-**Status:** application to the [SignPath Foundation](https://signpath.org) open-source program pending. Until it is approved, release binaries are unsigned.
+**Status:** the programs (`wgas.exe`, `wgas-gui.exe`) and installers (`.msi`) are **not** Authenticode-signed. The project's application to the SignPath Foundation was not accepted, and a paid code-signing certificate is not planned. Windows SmartScreen therefore warns when a downloaded installer is run (*More info › Run anyway*), and Smart App Control blocks it.
 
-Once approved, Windows release binaries (`wgas.exe`, `wgas-gui.exe`, ARM64 and x64) will be signed with:
+## What is signed instead
 
-> Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+Every release contains `SHA256SUMS.txt` (SHA-256 of each ZIP and MSI) and `SHA256SUMS.txt.sig`, an ECDSA P-256 / SHA-256 signature over that file (64 bytes, `r || s`).
+
+- Public key: [`packaging/release-signing-key.pub.pem`](packaging/release-signing-key.pub.pem), built into the app as [`src/release_key.h`](src/release_key.h).
+- Private key: stored only as the GitHub Actions secret `WGAS_RELEASE_SIGNING_KEY` (and in the maintainer's offline backup). It is never committed.
+- The in-app update (tray menu › *Install update …*) checks the signature before it downloads the installer, checks the installer's SHA-256 against the signed list, and the elevated `wgas update` repeats both checks in a folder only administrators can write to before it runs `msiexec`. Packages for another architecture, older or equal versions and releases without a valid signature are refused.
 
 ## How releases are built
 
-- Every release is built from this repository by the GitHub Actions workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) on GitHub-hosted runners. No locally built binaries are signed.
-- A signing request is only submitted for version tags (`v*`) and must be approved in SignPath before anything is signed.
-- Only this project's own binaries are signed. WireGuard for Windows is not bundled and is not signed by this project.
+- Every release is built from this repository by the GitHub Actions workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) on GitHub-hosted runners. Nothing built locally is published.
+- The signature is created in the `release` job for version tags (`v*`) only, by [`packaging/sign_sums.py`](packaging/sign_sums.py). The script checks that the signing key matches the published public key and the key built into the app, and verifies the signature before it is uploaded.
+- Each release is first created as a draft and published by hand.
+- WireGuard for Windows is not bundled.
+
+## Key rotation
+
+A new key is added to `src/release_key.h` next to the old one and shipped in at least one release signed with the old key; only then is the secret replaced and, later, the old key removed. Installations that skip that release have to install the next version by hand once.
 
 ## Team roles
 
@@ -19,7 +28,7 @@ Once approved, Windows release binaries (`wgas.exe`, `wgas-gui.exe`, ARM64 and x
 | Committers and reviewers | [benerages](https://github.com/benerages) |
 | Approvers | [benerages](https://github.com/benerages) |
 
-All members use multi-factor authentication for GitHub and SignPath.
+All members use multi-factor authentication for GitHub.
 
 ## Privacy
 
