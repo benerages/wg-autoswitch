@@ -143,6 +143,8 @@ void DrawShield(HDC dc, int x, int y, int size, COLORREF c);
 void DrawNavIcon(HDC dc, int page, int cx, int cy, COLORREF c, COLORREF bg);
 
 LRESULT CALLBACK HoverSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR);
+// Einzeiliges Eingabefeld: Text senkrecht mittig (SetWindowSubclass mit ID 3, danach SWP_FRAMECHANGED).
+LRESULT CALLBACK CenterEditSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR);
 LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR);
 bool IsHot(HWND h);
 bool IsHotItem(HWND list, int i);

@@ -177,6 +177,28 @@ bool Sha256File(const wchar_t* path, wchar_t* hex, size_t cap);
 // Native Architektur des Geraets ("arm64" oder "x64"), auch wenn ein x64-Build emuliert laeuft.
 const wchar_t* NativeArch();
 
+// ------------------------------------------------------------------ Tunnel-Editor: Schluessel verbergen
+// Schluessel, die der Editor nicht anzeigt (wie WireGuard fuer Android): Im Textfeld steht "(hidden)",
+// die echten Werte bleiben nur in HiddenKeys und werden beim Speichern wieder eingesetzt.
+inline constexpr wchar_t kHiddenKey[] = L"(hidden)";
+inline constexpr int kHiddenKeyChars = 64;   // Base64 eines 32-Byte-Schluessels: 44 Zeichen
+inline constexpr int kHiddenMaxPeers = 32;
+
+struct HiddenKeys {
+    wchar_t priv[kHiddenKeyChars];                       // [Interface] PrivateKey
+    int     nPeers;
+    wchar_t peerPub[kHiddenMaxPeers][kHiddenKeyChars];   // [Peer] PublicKey ...
+    wchar_t peerPsk[kHiddenMaxPeers][kHiddenKeyChars];   // ... und sein PresharedKey
+};
+
+// Ersetzt PrivateKey und die PresharedKeys (nur bei Peers mit PublicKey) durch "(hidden)" und merkt sich die
+// Werte in k. Rueckgabe: neuer Text (HeapAlloc) oder nullptr.
+wchar_t* HideTunnelKeys(const wchar_t* text, HiddenKeys& k);
+// Setzt fuer jedes "(hidden)" den gemerkten Schluessel wieder ein; PresharedKeys werden ueber den PublicKey
+// ihres Peers zugeordnet. Rueckgabe: neuer Text (HeapAlloc) oder nullptr bei Speichermangel;
+// unknown = true, wenn ein "(hidden)" keinem gemerkten Schluessel zuzuordnen ist.
+wchar_t* RestoreTunnelKeys(const wchar_t* text, const HiddenKeys& k, bool& unknown);
+
 // ------------------------------------------------------------------ Named Pipe (Client + Statusmodell)
 struct TunInfo {
     wchar_t name[kNameLen];

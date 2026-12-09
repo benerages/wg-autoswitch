@@ -457,6 +457,77 @@ static void TestSha256Sums() {
     CHECK(!ParseSha256Sums(sums, L"missing.zip", hex, _countof(hex)));
 }
 
+// 1.7.1: Tunnel-Editor zeigt private Schluessel und PresharedKeys als "(hidden)" und setzt sie beim Speichern ein.
+static void TestHiddenKeys() {
+    static HiddenKeys k;
+    const wchar_t conf[] =
+        L"[Interface]\r\n"
+        L"privatekey=PRIVPRIVPRIVPRIVPRIVPRIVPRIVPRIVPRIVPRIVPRI=  # Kommentar\r\n"
+        L"Address = 10.0.0.2/32\r\n"
+        L"\r\n"
+        L"[Peer]\r\n"
+        L"PresharedKey = PSKAPSKAPSKAPSKAPSKAPSKAPSKAPSKAPSKAPSKAPSK=\r\n"
+        L"PublicKey = PUBAPUBAPUBAPUBAPUBAPUBAPUBAPUBAPUBAPUBAPUB=\r\n"
+        L"[Peer]\r\n"
+        L"PublicKey = PUBBPUBBPUBBPUBBPUBBPUBBPUBBPUBBPUBBPUBBPUB=\r\n"
+        L"PresharedKey = PSKBPSKBPSKBPSKBPSKBPSKBPSKBPSKBPSKBPSKBPSK=\r\n"
+        L"[Peer]\r\n"
+        L"PresharedKey = PSKCPSKCPSKCPSKCPSKCPSKCPSKCPSKCPSKCPSKCPSK=\r\n";   // ohne PublicKey: nicht verbergen
+    wchar_t* shown = HideTunnelKeys(conf, k);
+    CHECK(shown != nullptr);
+    if (!shown) return;
+    CHECK(!ContainsI(shown, L"PRIVPRIV"));
+    CHECK(!ContainsI(shown, L"PSKAPSKA"));
+    CHECK(!ContainsI(shown, L"PSKBPSKB"));
+    CHECK(ContainsI(shown, L"PSKCPSKC"));
+    CHECK(ContainsI(shown, L"privatekey=(hidden)  # Kommentar\r\n"));
+    CHECK(ContainsI(shown, L"PublicKey = PUBAPUBA"));
+
+    // Unveraendert speichern: exakt der urspruengliche Text
+    bool unknown = true;
+    wchar_t* back = RestoreTunnelKeys(shown, k, unknown);
+    CHECK(back && !unknown && StrEq(back, conf));
+    if (back) HeapFree(GetProcessHeap(), 0, back);
+
+    // Peers vertauscht: PSKs folgen ihrem PublicKey
+    const wchar_t swapped[] =
+        L"[Interface]\nPrivateKey = (hidden)\n"
+        L"[Peer]\nPublicKey = PUBBPUBBPUBBPUBBPUBBPUBBPUBBPUBBPUBBPUBBPUB=\nPresharedKey = (hidden)\n"
+        L"[Peer]\nPresharedKey = (hidden)\nPublicKey = PUBAPUBAPUBAPUBAPUBAPUBAPUBAPUBAPUBAPUBAPUB=\n";
+    back = RestoreTunnelKeys(swapped, k, unknown);
+    CHECK(back && !unknown);
+    if (back) {
+        const wchar_t* b = wcsstr(back, L"PSKBPSKB");
+        const wchar_t* a = wcsstr(back, L"PSKAPSKA");
+        CHECK(b && a && b < a);
+        CHECK(ContainsI(back, L"PrivateKey = PRIVPRIV"));
+        HeapFree(GetProcessHeap(), 0, back);
+    }
+
+    // Neuer Schluessel eingetragen: bleibt, wie er ist
+    back = RestoreTunnelKeys(L"[Interface]\nPrivateKey = NEWKEY=\n", k, unknown);
+    CHECK(back && !unknown && StrEq(back, L"[Interface]\nPrivateKey = NEWKEY=\n"));
+    if (back) HeapFree(GetProcessHeap(), 0, back);
+
+    // PublicKey geaendert: PSK nicht zuzuordnen
+    back = RestoreTunnelKeys(L"[Peer]\nPublicKey = OTHER=\nPresharedKey = (hidden)\n", k, unknown);
+    CHECK(back && unknown);
+    if (back) HeapFree(GetProcessHeap(), 0, back);
+
+    // Neue Konfiguration ohne gemerkten Schluessel
+    static HiddenKeys empty;
+    ZeroBytes(&empty, sizeof empty);
+    back = RestoreTunnelKeys(L"[Interface]\nPrivateKey = (hidden)\n", empty, unknown);
+    CHECK(back && unknown);
+    if (back) HeapFree(GetProcessHeap(), 0, back);
+
+    // Leerer Schluessel und "(hidden)" in der Quelle werden nicht gemerkt
+    wchar_t* s2 = HideTunnelKeys(L"[Interface]\nPrivateKey = \n", empty);
+    CHECK(s2 && StrEq(s2, L"[Interface]\nPrivateKey = \n") && empty.priv[0] == 0);
+    if (s2) HeapFree(GetProcessHeap(), 0, s2);
+    HeapFree(GetProcessHeap(), 0, shown);
+}
+
 // 1.7.0: Paketname des MSI - nur exakt "wg-autoswitch-X.Y.Z-windows-<arch>.msi".
 static void TestMsiPackageName() {
     unsigned v[3] = {};
@@ -556,6 +627,7 @@ int main() {
     TestPortalBrowser();
     TestMsiPackageName();
     TestEcdsaSignature();
+    TestHiddenKeys();
     std::printf("%d Parser-Pruefungen, %d Fehler\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }

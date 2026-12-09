@@ -478,6 +478,86 @@ void InvalidateListItem(HWND list, int i) {
 }
 } // namespace
 
+// Einzeiliges Eingabefeld, das hoeher als eine Textzeile ist: Edit-Steuerelemente zeichnen den Text immer
+// oben. Der Client-Bereich wird deshalb auf eine Zeilenhoehe verkleinert und senkrecht mittig gesetzt;
+// die Streifen darueber und darunter fuellt WM_NCPAINT in der Hintergrundfarbe des Feldes, und Klicks
+// dorthin gelten als Klicks ins Feld.
+namespace {
+constexpr wchar_t kPadProp[] = L"WgasEditPad";   // LOWORD = Rand oben, HIWORD = Rand unten (Pixel)
+
+int EditLineHeight(HWND h) {
+    HDC dc = GetDC(h);
+    if (!dc) return 0;
+    HFONT font = reinterpret_cast<HFONT>(SendMessageW(h, WM_GETFONT, 0, 0));
+    HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
+    TEXTMETRICW tm;
+    const int lh = GetTextMetricsW(dc, &tm) ? tm.tmHeight : 0;
+    if (old) SelectObject(dc, old);
+    ReleaseDC(h, dc);
+    return lh;
+}
+} // namespace
+
+LRESULT CALLBACK CenterEditSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    switch (msg) {
+    case WM_NCCALCSIZE: {
+        const LRESULT r = DefSubclassProc(h, msg, wp, lp);
+        RECT* rc = wp ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0] : reinterpret_cast<RECT*>(lp);
+        const int lh = EditLineHeight(h);
+        const int avail = rc->bottom - rc->top;
+        int top = 0, bottom = 0;
+        if (lh > 0 && avail > lh) {
+            top = (avail - lh) / 2;
+            bottom = avail - lh - top;
+            rc->top += top;
+            rc->bottom -= bottom;
+        }
+        SetPropW(h, kPadProp, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(MAKELONG(top, bottom))));
+        return r;
+    }
+    case WM_NCPAINT: {
+        const LRESULT r = DefSubclassProc(h, msg, wp, lp);   // Rahmen (auch im dunklen Design)
+        const ULONG_PTR pad = reinterpret_cast<ULONG_PTR>(GetPropW(h, kPadProp));
+        const int top = LOWORD(pad), bottom = HIWORD(pad);
+        if (!top && !bottom) return r;
+        RECT wr, cr;
+        GetWindowRect(h, &wr);
+        GetClientRect(h, &cr);
+        MapWindowPoints(h, nullptr, reinterpret_cast<POINT*>(&cr), 2);
+        OffsetRect(&cr, -wr.left, -wr.top);   // Client-Bereich in Fensterkoordinaten
+        HDC dc = GetWindowDC(h);
+        if (!dc) return r;
+        const bool editable = IsWindowEnabled(h) && !(GetWindowLongPtrW(h, GWL_STYLE) & ES_READONLY);
+        HBRUSH br = reinterpret_cast<HBRUSH>(SendMessageW(GetParent(h), editable ? WM_CTLCOLOREDIT : WM_CTLCOLORSTATIC,
+                                                          reinterpret_cast<WPARAM>(dc), reinterpret_cast<LPARAM>(h)));
+        if (!br) br = GetSysColorBrush(editable ? COLOR_WINDOW : COLOR_BTNFACE);
+        const RECT above = { cr.left, cr.top - top, cr.right, cr.top };
+        const RECT below = { cr.left, cr.bottom, cr.right, cr.bottom + bottom };
+        FillRect(dc, &above, br);
+        FillRect(dc, &below, br);
+        ReleaseDC(h, dc);
+        return r;
+    }
+    case WM_NCHITTEST: {
+        const LRESULT r = DefSubclassProc(h, msg, wp, lp);
+        return r == HTBORDER || r == HTNOWHERE ? HTCLIENT : r;
+    }
+    case WM_SETFONT:
+    case WM_ENABLE: {
+        const LRESULT r = DefSubclassProc(h, msg, wp, lp);
+        SetWindowPos(h, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        return r;
+    }
+    case WM_NCDESTROY:
+        RemovePropW(h, kPadProp);
+        RemoveWindowSubclass(h, CenterEditSubclass, 3);
+        break;
+    default:
+        break;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
 LRESULT CALLBACK HoverSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR subId, DWORD_PTR) {
     if (msg == WM_MOUSEMOVE && g_hot != h) {
         HWND old = g_hot;

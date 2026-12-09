@@ -1655,6 +1655,16 @@ void CreateMainControls() {
 
     const int hover[] = { IDC_NAV_TUN, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG, IDC_IMPORT, IDC_CONNECT, IDC_REMOVE, IDC_RDEL, IDC_APPLY };
     for (int id : hover) SetWindowSubclass(Item(id), HoverSubclass, 1, 0);
+    // Einzeilige Felder sind hoeher als eine Textzeile: Text senkrecht mittig.
+    const int centered[] = { IDC_F_NAME, IDC_F_SSID, IDC_F_BSSID, IDC_F_MAC, IDC_F_DNS, IDC_DEBOUNCE };
+    for (int id : centered) {
+        HWND e = Item(id);
+        if (!e) continue;
+        wchar_t cls[16];
+        if (!GetClassNameW(e, cls, _countof(cls)) || !StrIEq(cls, WC_EDITW)) continue;
+        SetWindowSubclass(e, CenterEditSubclass, 3, 0);
+        SetWindowPos(e, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
     SetWindowSubclass(Item(IDC_TUNLIST), ListSubclass, 2, 0);
     SetWindowSubclass(Item(IDC_RULES), ListSubclass, 2, 0);
     g_built = true;
