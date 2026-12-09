@@ -35,7 +35,6 @@
 
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/benerages/wg-autoswitch" />
     <Property Id="ARPHELPLINK" Value="https://github.com/benerages/wg-autoswitch/issues" />
-    <Property Id="ARPNOMODIFY" Value="1" />
 
     <Property Id="WGAS_INAPP_UPDATE" Value="0" Secure="yes" />
 

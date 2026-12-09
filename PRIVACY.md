@@ -14,7 +14,7 @@ Your tunnel configurations (including the private keys) are stored only on this 
 - **When:** about one minute after the tray app starts, then at most once every 20 hours, and whenever you choose **Check for updates**.
 - **What is transmitted:** only what any HTTPS request contains – your IP address and the user agent `WG-AutoSwitch/<version>`. No identifiers, no network names, no configuration.
 - **Who receives it:** GitHub, Inc. ([GitHub Privacy Statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement)).
-- **Downloads:** an update is only downloaded after you confirm it. The package comes from this project's GitHub releases; its SHA-256 checksum and Authenticode signature (publisher *SignPath Foundation*) are verified before installation.
+- **Downloads:** an update is only downloaded after you confirm it. The installer comes from this project's GitHub releases; the signature of `SHA256SUMS.txt` (project release key, see [CODE_SIGNING.md](CODE_SIGNING.md)) and the installer's SHA-256 checksum are verified before installation.
 - **Turn it off:** tray menu › **Check for updates automatically** (uncheck). Manual checks still work.
 
 ## Portal sign-in (only while you use it)
