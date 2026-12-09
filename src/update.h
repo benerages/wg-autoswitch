@@ -34,6 +34,11 @@ DWORD CheckLatest(UpdateInfo& u);
 DWORD DownloadUpdate(const UpdateInfo& u, wchar_t* dir, size_t dirCap, wchar_t* msg, size_t msgCap,
                      wchar_t* signer, size_t signerCap);
 
+// Ereignis (manuell zurueckgesetzt), das laufende Abfragen und Downloads abbricht (z. B. beim Beenden der
+// Oberflaeche). CheckLatest/DownloadUpdate liefern dann ERROR_CANCELLED. nullptr = nicht abbrechbar.
+// Das Ereignis muss gueltig bleiben, solange ein Abruf laufen kann.
+void SetUpdateCancelEvent(HANDLE ev);
+
 // true, wenn url zur Release-Seite dieses Projekts gehoert (vor dem Oeffnen im Browser pruefen).
 bool IsProjectUrl(const wchar_t* url);
 

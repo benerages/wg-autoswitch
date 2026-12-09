@@ -41,10 +41,20 @@ inline constexpr wchar_t kTunnelPrefix[] = L"WireGuardTunnel$";
 inline constexpr wchar_t kPipeName[]     = L"\\\\.\\pipe\\WgAutoSwitch";
 inline constexpr wchar_t kStateEvent[]   = L"Global\\WgAutoSwitchState";   // Ping-Pong-Signal 0
 inline constexpr wchar_t kStateEvent1[]  = L"Global\\WgAutoSwitchState1";  // Ping-Pong-Signal 1
+inline constexpr wchar_t kAdminMutex[]   = L"Global\\WgAutoSwitchAdmin";   // serialisiert Admin-Aenderungen
+inline constexpr wchar_t kDpapiSuffix[]  = L".conf.dpapi";   // verschluesselte Tunneldatei (WireGuard-kompatibel)
+inline constexpr wchar_t kPlainSuffix[]  = L".conf";         // Klartext (nur Altbestand <= 1.5.2)
 
-constexpr int   kMaxKnown     = 32;      // Tunnel-Dienste insgesamt (Konfiguration + installiert)
-constexpr DWORD kPipeReqChars = 512;     // Anfrage an den Dienst (Zeichen)
-constexpr DWORD kPipeRspChars = 32768;   // Antwort des Dienstes (Zeichen)
+constexpr int      kMaxKnown         = 32;            // Tunnel-Dienste insgesamt (Konfiguration + installiert)
+constexpr DWORD    kPipeReqChars     = 512;           // Anfrage an den Dienst (Zeichen)
+constexpr DWORD    kPipeRspChars     = 32768;         // Antwort des Dienstes (Zeichen)
+constexpr LONGLONG kCaptiveTimeoutMs = 5LL * 60 * 1000; // max. Wartezeit auf Captive-Portal-Anmeldung (5 Min.)
+// M40: Zeitbudgets aufeinander abgestimmt. Ein Schaltvorgang des Dienstes: alle Stopps parallel mit
+// gemeinsamer Frist (kTunnelWaitMs) + Start (Rest-Stopp kTunnelWaitMs + Start kTunnelWaitMs) + Netzabfrage.
+// Eine Pipe-Anfrage kann hinter einem laufenden Schaltvorgang warten -> Client-Zeitlimit > 2 Budgets.
+constexpr DWORD    kTunnelWaitMs     = 10000;         // Warten auf STOPPED bzw. RUNNING je Phase
+constexpr DWORD    kSwitchBudgetMs   = 3 * kTunnelWaitMs + 10000;      // ein Schaltvorgang, schlimmster Fall
+constexpr DWORD    kPipeClientTimeoutMs = 2 * kSwitchBudgetMs + 10000; // 90 s: Warten auf Antwort bzw. freie Pipe
 
 // ------------------------------------------------------------------ Pfade
 struct Paths {
@@ -79,11 +89,12 @@ void FormatBytes(ULONG64 v, wchar_t* out, size_t cap);
 // ------------------------------------------------------------------ Registry
 bool RegWrite(const wchar_t* name, DWORD type, const void* data, DWORD bytes);
 bool RegReadFailsafe(wchar_t* out, DWORD cap);
-void RegWriteFailsafe(const wchar_t* name);
+bool RegWriteFailsafe(const wchar_t* name);
 
 // ------------------------------------------------------------------ Konfiguration
 bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap);
-void BuildFailsafeConfig(Config& c);
+// Fail-safe-Konfiguration: Vorgaben + Tunnel aus der Registry. false = kein Fail-safe-Tunnel gespeichert.
+bool BuildFailsafeConfig(Config& c);
 int  AddTunnel(Config& c, const wchar_t* name);
 // Serialisiert c als config.ini-Text. false, wenn ein Wert nicht darstellbar ist.
 bool WriteConfigText(const Config& c, wchar_t* out, size_t cap);
@@ -98,8 +109,25 @@ bool CreateSecureDir(const wchar_t* path, const wchar_t* sddl);
 bool GetServiceSidString(wchar_t* out, size_t cap);
 bool SecureDataDir(const Paths& p, const wchar_t* svcSid);
 bool IsElevatedAdmin();
-void WipeFile(const wchar_t* path);
-DWORD RunProcessWait(const wchar_t* exe, wchar_t* cmd, DWORD timeoutMs, bool terminateOnTimeout);
+bool WipeFile(const wchar_t* path);
+// DPAPI-Schutz kompatibel zu WireGuard fuer Windows (.conf.dpapi, Maschinen-Schluessel).
+// Ausgabe gehoert dem Aufrufer (nach SecureZeroMemory mit LocalFree freigeben).
+bool ProtectTunnelData(const BYTE* plain, DWORD plainLen, const wchar_t* tunnelName, BYTE*& out, DWORD& outLen);
+bool UnprotectTunnelData(const BYTE* enc, DWORD encLen, const wchar_t* tunnelName, BYTE*& out, DWORD& outLen);
+DWORD RunProcessWait(const wchar_t* exe, wchar_t* cmd, DWORD timeoutMs, bool terminateOnTimeout, bool* started = nullptr);
+// Liest eine kleine Datei (1..maxBytes) vollstaendig. strict: Reparse-Points und Dateien mit
+// mehreren harten Links ablehnen (fuer Dateien aus fremd beschreibbaren Ordnern).
+// out ist LocalAlloc'd: nach SecureZeroMemory mit LocalFree freigeben.
+bool ReadSmallFile(const wchar_t* path, DWORD maxBytes, bool strict, BYTE*& out, DWORD& outLen);
+
+// ------------------------------------------------------------------ Tunneldateien (tunDir)
+// <tunDir>\<name>.conf.dpapi (dpapi = true) bzw. <tunDir>\<name>.conf (Altbestand).
+bool TunnelFilePath(const Paths& p, const wchar_t* name, bool dpapi, wchar_t* out, size_t cap);
+// Entschluesselter Inhalt der Tunneldatei: bevorzugt .conf.dpapi, sonst Altbestand .conf.
+// out ist LocalAlloc'd: SecureZeroMemory(out, outLen) + LocalFree(out). Bei false liefert
+// GetLastError() ERROR_FILE_NOT_FOUND, wenn keine der beiden Dateien existiert.
+bool ReadTunnelConfig(const Paths& p, const wchar_t* name, BYTE*& out, DWORD& outLen);
+bool TunnelConfigExists(const Paths& p, const wchar_t* name);
 
 // ------------------------------------------------------------------ Netz
 struct Snapshot {
@@ -120,11 +148,12 @@ struct KnownTunnels {
 
 void   TunnelSvcName(const wchar_t* tunnel, wchar_t* out, size_t cap);
 TState QueryTunnel(SC_HANDLE scm, const wchar_t* tunnel);
-DWORD  StopTunnel(SC_HANDLE scm, const wchar_t* tunnel);
+// waitMs: Frist fuer STOPPED (0 = nur Stopp anfordern und Zustand pruefen; dann ERROR_TIMEOUT, solange er laeuft).
+DWORD  StopTunnel(SC_HANDLE scm, const wchar_t* tunnel, DWORD waitMs = kTunnelWaitMs);
 DWORD  StartTunnel(SC_HANDLE scm, const wchar_t* tunnel);
-void   WaitWhile(SC_HANDLE h, DWORD pendingState, DWORD timeoutMs);
+bool   WaitWhile(SC_HANDLE h, DWORD pendingState, DWORD timeoutMs);
 // Tunnel aus der Konfiguration plus alle installierten WireGuardTunnel$*-Dienste.
-void   EnumTunnels(SC_HANDLE scm, const Config* cfg, KnownTunnels& k);
+bool   EnumTunnels(SC_HANDLE scm, const Config* cfg, KnownTunnels& k);
 int    FindKnown(const KnownTunnels& k, const wchar_t* name);
 // Empfangene/gesendete Bytes des WireGuard-Adapters (Alias = Tunnelname).
 bool   TunnelTraffic(const wchar_t* tunnel, ULONG64& rx, ULONG64& tx);
@@ -164,6 +193,13 @@ struct StatusModel {
     wchar_t   cfgErr[512];
     wchar_t   target[kNameLen];
     bool      captive, failsafe, conflict;
+    bool      snapOk;       // Netzabfrage des Dienstes gelungen (SNAP)
+    bool      portal;       // Windows meldet ein Captive Portal im aktuellen Netz (PORTAL)
+    bool      captiveExpired; // Wartezeit auf die Portal-Anmeldung in dieser Episode abgelaufen (CAPTIVETO)
+    bool      tunListOk;    // Liste der Tunnel-Dienste vollstaendig (TUNOK)
+    int       portalLoginLeft;  // Portal-Anmeldung: Restsekunden, 0 = nicht aktiv (PLOGIN)
+    unsigned  portalEndSeq;     // zaehlt jedes Ende der Portal-Anmeldung (PLEND)
+    int       portalEndReason;  // 1 Internet erreicht, 2 Zeitlimit, 3 abgebrochen, 4 Netzwechsel; 0 solange seq == 0
     int       conn;
     wchar_t   why[768];
     int       nIf;

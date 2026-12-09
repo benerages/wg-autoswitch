@@ -145,10 +145,15 @@ void FormatLocalTime(ULONGLONG t, wchar_t* out, size_t cap) {
     ft.dwLowDateTime  = static_cast<DWORD>(t & 0xFFFFFFFFull);
     ft.dwHighDateTime = static_cast<DWORD>(t >> 32);
     SYSTEMTIME utc, loc;
-    if (FileTimeToSystemTime(&ft, &utc) && SystemTimeToTzSpecificLocalTime(nullptr, &utc, &loc))
-        FormatBuf(out, cap, L"%02d:%02d", static_cast<int>(loc.wHour), static_cast<int>(loc.wMinute));
-    else
+    if (!FileTimeToSystemTime(&ft, &utc) || !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &loc)) {
         FormatBuf(out, cap, L"?");
+        return;
+    }
+    // L14: Uhrzeit nach dem Gebietsschema (12/24 h); Ersatz HH:MM.
+    if (cap > 0 && cap <= 0x7FFFFFFF &&
+        GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &loc, nullptr, out, static_cast<int>(cap)) > 0)
+        return;
+    FormatBuf(out, cap, L"%02d:%02d", static_cast<int>(loc.wHour), static_cast<int>(loc.wMinute));
 }
 
 void FormatBytes(ULONG64 v, wchar_t* out, size_t cap) {
@@ -164,11 +169,13 @@ void FormatBytes(ULONG64 v, wchar_t* out, size_t cap) {
 
 bool RegWrite(const wchar_t* name, DWORD type, const void* data, DWORD bytes) {
     HKEY k;
-    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, kRegKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
-        return false;
-    const bool ok = RegSetValueExW(k, name, 0, type, static_cast<const BYTE*>(data), bytes) == ERROR_SUCCESS;
-    RegCloseKey(k);
-    return ok;
+    LSTATUS rc = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kRegKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr);
+    if (rc == ERROR_SUCCESS) {
+        rc = RegSetValueExW(k, name, 0, type, static_cast<const BYTE*>(data), bytes);
+        RegCloseKey(k);
+    }
+    if (rc != ERROR_SUCCESS) { SetLastError(static_cast<DWORD>(rc)); return false; }
+    return true;
 }
 
 bool RegReadFailsafe(wchar_t* out, DWORD cap) {
@@ -178,8 +185,8 @@ bool RegReadFailsafe(wchar_t* out, DWORD cap) {
     return IsValidTunnelName(out);
 }
 
-void RegWriteFailsafe(const wchar_t* name) {
-    RegWrite(L"FailsafeTunnel", REG_SZ, name, static_cast<DWORD>((wcslen(name) + 1) * sizeof(wchar_t)));
+bool RegWriteFailsafe(const wchar_t* name) {
+    return RegWrite(L"FailsafeTunnel", REG_SZ, name, static_cast<DWORD>((wcslen(name) + 1) * sizeof(wchar_t)));
 }
 
 // =====================================================================================
@@ -316,7 +323,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
     const BOOL gotBom = ReadFile(f, bom, sizeof bom, &bomRead, nullptr);
     CloseHandle(f);
     if (gotBom && bomRead >= 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF) {
-        FormatBuf(err, errCap, T(L"config.ini ist als UTF-8 mit BOM gespeichert. Bitte als UTF-16 LE oder UTF-8 ohne BOM speichern."));
+        FormatBuf(err, errCap, T(L"config.ini ist als UTF-8 mit BOM gespeichert. Bitte als UTF-16 LE speichern."));
         return false;
     }
 
@@ -362,7 +369,8 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
     }
     if ((r = ReadKey(secBuf, L"captive_portal", v, 8)) != 0) {
         if (r > 0 && StrIEq(v, L"ignore")) c.captiveWait = false;
-        else if (r < 0 || !StrIEq(v, L"wait")) { FormatBuf(err, errCap, T(L"[general] captive_portal: wait oder ignore.")); return done(false); }
+        else if (r > 0 && StrIEq(v, L"wait")) c.captiveWait = true;
+        else { FormatBuf(err, errCap, T(L"[general] captive_portal: wait oder ignore.")); return done(false); }
     }
 
     const DWORD n = GetPrivateProfileSectionNamesW(names, kNamesBufChars, fullPath);
@@ -451,10 +459,12 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
     return done(true);
 }
 
-void BuildFailsafeConfig(Config& c) {
+bool BuildFailsafeConfig(Config& c) {
     ResetConfig(c);
     wchar_t name[kNameLen];
-    if (RegReadFailsafe(name, kNameLen)) c.defaultTunnel = AddTunnel(c, name);
+    if (!RegReadFailsafe(name, kNameLen)) return false;
+    c.defaultTunnel = AddTunnel(c, name);
+    return c.defaultTunnel >= 0;
 }
 
 namespace {
@@ -503,7 +513,8 @@ bool WriteUtf16File(const wchar_t* path, const wchar_t* text, bool createNew) {
     const DWORD bytes = static_cast<DWORD>(wcslen(text) * sizeof(wchar_t));
     DWORD w1 = 0, w2 = 0;
     const bool ok = WriteFile(f, &bom, sizeof bom, &w1, nullptr) && w1 == sizeof bom &&
-                    (bytes == 0 || (WriteFile(f, text, bytes, &w2, nullptr) && w2 == bytes));
+                    (bytes == 0 || (WriteFile(f, text, bytes, &w2, nullptr) && w2 == bytes)) &&
+                    FlushFileBuffers(f) != FALSE;
     CloseHandle(f);
     return ok;
 }
@@ -532,23 +543,33 @@ bool IsReparsePoint(const wchar_t* path) {
 
 // Sicher = kein Reparse-Point, Besitzer ist SYSTEM/Administratoren/TrustedInstaller und nur diese duerfen schreiben.
 bool IsSecureObject(const wchar_t* path) {
-    if (IsReparsePoint(path)) return false;
+    HANDLE h = CreateFileW(path, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FILE_BASIC_INFO bi;
+    ZeroMemory(&bi, sizeof bi);
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof bi) ||
+        (bi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        CloseHandle(h);
+        return false;
+    }
     PSID owner = nullptr;
     PACL dacl = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
-    if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                              &owner, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS)
-        return false;
+    const DWORD se = GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                     &owner, nullptr, &dacl, nullptr, &sd);
+    CloseHandle(h);
+    if (se != ERROR_SUCCESS) return false;
     bool ok = owner && dacl && IsTrustedSid(owner);
     const ACCESS_MASK kWrite = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
                                FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
     for (DWORD i = 0; ok && i < dacl->AceCount; ++i) {
-        ACE_HEADER* h = nullptr;
-        if (!GetAce(dacl, i, reinterpret_cast<LPVOID*>(&h))) { ok = false; break; }
-        if (h->AceFlags & INHERIT_ONLY_ACE) continue;
-        if (h->AceType == ACCESS_DENIED_ACE_TYPE) continue;
-        if (h->AceType != ACCESS_ALLOWED_ACE_TYPE) { ok = false; break; }
-        ACCESS_ALLOWED_ACE* a = reinterpret_cast<ACCESS_ALLOWED_ACE*>(h);
+        ACE_HEADER* ah = nullptr;
+        if (!GetAce(dacl, i, reinterpret_cast<LPVOID*>(&ah))) { ok = false; break; }
+        if (ah->AceFlags & INHERIT_ONLY_ACE) continue;
+        if (ah->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+        if (ah->AceType != ACCESS_ALLOWED_ACE_TYPE) { ok = false; break; }
+        ACCESS_ALLOWED_ACE* a = reinterpret_cast<ACCESS_ALLOWED_ACE*>(ah);
         if ((a->Mask & kWrite) && !IsTrustedSid(reinterpret_cast<PSID>(&a->SidStart))) ok = false;
     }
     LocalFree(sd);
@@ -557,26 +578,50 @@ bool IsSecureObject(const wchar_t* path) {
 
 bool ConfigIsSecure(const Paths& p, wchar_t* err, size_t errCap) {
     if (!IsSecureObject(p.dataDir) || !IsSecureObject(p.cfg)) {
-        FormatBuf(err, errCap, T(L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren duerfen schreiben). \"wgas reload\" korrigiert das."), p.cfg);
+        FormatBuf(err, errCap, T(L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren duerfen schreiben). Bitte Datei pruefen und ueber die Oberflaeche oder \"wgas setconfig\" neu uebernehmen."), p.cfg);
         return false;
     }
     return true;
 }
 
-bool ApplySddl(const wchar_t* path, const wchar_t* sddl) {
-    if (IsReparsePoint(path)) { SetLastError(ERROR_ACCESS_DENIED); return false; }
+namespace {
+bool ApplySddlHandle(HANDLE h, const wchar_t* sddl) {
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) return false;
     BOOL present = FALSE, defaulted = FALSE;
     PACL dacl = nullptr;
     PSID owner = nullptr;
-    const bool ok = GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) &&
-                    GetSecurityDescriptorOwner(sd, &owner, &defaulted) &&
-                    SetNamedSecurityInfoW(const_cast<LPWSTR>(path), SE_FILE_OBJECT,
-                                          OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
-                                              PROTECTED_DACL_SECURITY_INFORMATION,
-                                          owner, nullptr, dacl, nullptr) == ERROR_SUCCESS;
+    DWORD err = ERROR_INVALID_PARAMETER;
+    if (GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) &&
+        GetSecurityDescriptorOwner(sd, &owner, &defaulted)) {
+        err = SetSecurityInfo(h, SE_FILE_OBJECT,
+                              OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                                  PROTECTED_DACL_SECURITY_INFORMATION,
+                              owner, nullptr, dacl, nullptr);
+    }
     LocalFree(sd);
+    if (err != ERROR_SUCCESS) { SetLastError(err); return false; }
+    return true;
+}
+} // namespace
+
+bool ApplySddl(const wchar_t* path, const wchar_t* sddl) {
+    HANDLE h = CreateFileW(path, READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FILE_BASIC_INFO bi;
+    ZeroMemory(&bi, sizeof bi);
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof bi) ||
+        (bi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        CloseHandle(h);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    const bool ok = ApplySddlHandle(h, sddl);
+    const DWORD e = ok ? NO_ERROR : GetLastError();
+    CloseHandle(h);
+    if (!ok) SetLastError(e);
     return ok;
 }
 
@@ -591,12 +636,38 @@ bool CreateSecureDir(const wchar_t* path, const wchar_t* sddl) {
     const DWORD ce = created ? NO_ERROR : GetLastError();
     LocalFree(sd);
     if (!created && ce != ERROR_ALREADY_EXISTS) { SetLastError(ce); return false; }
-    const DWORD attr = GetFileAttributesW(path);
-    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    HANDLE h = CreateFileW(path, READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FILE_BASIC_INFO bi;
+    ZeroMemory(&bi, sizeof bi);
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof bi) ||
+        !(bi.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (bi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        CloseHandle(h);
         SetLastError(ERROR_ACCESS_DENIED);
         return false;
     }
-    return ApplySddl(path, sddl);
+    // Bereits vorhandener Ordner darf keinem unpriviligierten Konto gehoeren (Schutz vor Vorab-Anlage).
+    if (!created) {
+        PSID owner = nullptr;
+        PSECURITY_DESCRIPTOR curSd = nullptr;
+        const DWORD se = GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                                         &owner, nullptr, nullptr, nullptr, &curSd);
+        const bool trusted = se == ERROR_SUCCESS && owner && IsTrustedSid(owner);
+        if (curSd) LocalFree(curSd);
+        if (!trusted) {
+            CloseHandle(h);
+            SetLastError(ERROR_ACCESS_DENIED);
+            return false;
+        }
+    }
+    const bool ok = ApplySddlHandle(h, sddl);
+    const DWORD e = ok ? NO_ERROR : GetLastError();
+    CloseHandle(h);
+    if (!ok) SetLastError(e);
+    return ok;
 }
 
 bool IsElevatedAdmin() {
@@ -607,10 +678,13 @@ bool IsElevatedAdmin() {
     return CheckTokenMembership(nullptr, sid, &member) && member;
 }
 
-void WipeFile(const wchar_t* path) {
-    if (!IsReparsePoint(path)) {
-        HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (f != INVALID_HANDLE_VALUE) {
+bool WipeFile(const wchar_t* path) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        FILE_BASIC_INFO bi;
+        ZeroMemory(&bi, sizeof bi);
+        if (GetFileInformationByHandleEx(f, FileBasicInfo, &bi, sizeof bi) &&
+            !(bi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
             LARGE_INTEGER size;
             if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < 1024 * 1024) {
                 static const BYTE zero[4096] = {};
@@ -618,18 +692,58 @@ void WipeFile(const wchar_t* path) {
                 DWORD w = 0;
                 while (left > 0) {
                     const DWORD chunk = static_cast<DWORD>(left > 4096 ? 4096 : left);
-                    if (!WriteFile(f, zero, chunk, &w, nullptr)) break;
+                    if (!WriteFile(f, zero, chunk, &w, nullptr) || w != chunk) break;
                     left -= chunk;
                 }
                 FlushFileBuffers(f);
             }
-            CloseHandle(f);
         }
+        CloseHandle(f);
     }
-    DeleteFileW(path);
+    if (DeleteFileW(path)) return true;
+    const DWORD e = GetLastError();
+    return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
 }
 
-DWORD RunProcessWait(const wchar_t* exe, wchar_t* cmd, DWORD timeoutMs, bool terminateOnTimeout) {
+bool ProtectTunnelData(const BYTE* plain, DWORD plainLen, const wchar_t* tunnelName, BYTE*& out, DWORD& outLen) {
+    out = nullptr;
+    outLen = 0;
+    if (!plain || plainLen == 0 || !tunnelName || !tunnelName[0]) { SetLastError(ERROR_INVALID_PARAMETER); return false; }
+    DATA_BLOB in = { plainLen, const_cast<BYTE*>(plain) };
+    DATA_BLOB blob = {};
+    // CRYPTPROTECT_LOCAL_MACHINE: wgas import laeuft als Admin, WireGuardTunnel$* liest als LocalSystem.
+    // szDataDescr = tunnelName: WireGuard fuer Windows prueft diesen Namen beim Entschluesseln.
+    if (!CryptProtectData(&in, tunnelName, nullptr, nullptr, nullptr,
+                          CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &blob))
+        return false;
+    out = blob.pbData;
+    outLen = blob.cbData;
+    return true;
+}
+
+bool UnprotectTunnelData(const BYTE* enc, DWORD encLen, const wchar_t* tunnelName, BYTE*& out, DWORD& outLen) {
+    out = nullptr;
+    outLen = 0;
+    if (!enc || encLen == 0 || !tunnelName || !tunnelName[0]) { SetLastError(ERROR_INVALID_PARAMETER); return false; }
+    DATA_BLOB in = { encLen, const_cast<BYTE*>(enc) };
+    DATA_BLOB blob = {};
+    LPWSTR descr = nullptr;
+    if (!CryptUnprotectData(&in, &descr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &blob))
+        return false;
+    const bool nameOk = descr && wcscmp(descr, tunnelName) == 0;
+    if (descr) LocalFree(descr);
+    if (!nameOk) {
+        if (blob.pbData) { SecureZeroMemory(blob.pbData, blob.cbData); LocalFree(blob.pbData); }
+        SetLastError(ERROR_INVALID_DATA);
+        return false;
+    }
+    out = blob.pbData;
+    outLen = blob.cbData;
+    return true;
+}
+
+DWORD RunProcessWait(const wchar_t* exe, wchar_t* cmd, DWORD timeoutMs, bool terminateOnTimeout, bool* started) {
+    if (started) *started = false;
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof si);
     si.cb = sizeof si;
@@ -638,12 +752,97 @@ DWORD RunProcessWait(const wchar_t* exe, wchar_t* cmd, DWORD timeoutMs, bool ter
     PROCESS_INFORMATION pi;
     if (!CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
         return GetLastError();
+    if (started) *started = true;
     DWORD code = ERROR_TIMEOUT;
-    if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
-    else if (terminateOnTimeout) TerminateProcess(pi.hProcess, 1);
+    if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_OBJECT_0) {
+        if (!GetExitCodeProcess(pi.hProcess, &code)) code = GetLastError();
+    } else if (terminateOnTimeout) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+    }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return code;
+}
+
+bool ReadSmallFile(const wchar_t* path, DWORD maxBytes, bool strict, BYTE*& out, DWORD& outLen) {
+    out = nullptr;
+    outLen = 0;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           strict ? FILE_FLAG_OPEN_REPARSE_POINT : 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION fi;
+    ZeroMemory(&fi, sizeof fi);
+    DWORD err = NO_ERROR;
+    if (!GetFileInformationByHandle(f, &fi)) err = GetLastError();
+    else if ((fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+             (strict && ((fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || fi.nNumberOfLinks != 1)))
+        err = ERROR_ACCESS_DENIED;
+    else if (fi.nFileSizeHigh != 0 || fi.nFileSizeLow == 0 || fi.nFileSizeLow > maxBytes)
+        err = ERROR_INVALID_DATA;
+    BYTE* buf = nullptr;
+    if (err == NO_ERROR) {
+        buf = static_cast<BYTE*>(LocalAlloc(LMEM_FIXED, fi.nFileSizeLow));
+        if (!buf) err = ERROR_NOT_ENOUGH_MEMORY;
+    }
+    DWORD got = 0;
+    if (err == NO_ERROR) {
+        if (!ReadFile(f, buf, fi.nFileSizeLow, &got, nullptr)) err = GetLastError();
+        else if (got != fi.nFileSizeLow) err = ERROR_READ_FAULT;
+    }
+    CloseHandle(f);
+    if (err != NO_ERROR) {
+        if (buf) {
+            SecureZeroMemory(buf, fi.nFileSizeLow);
+            LocalFree(buf);
+        }
+        SetLastError(err);
+        return false;
+    }
+    out = buf;
+    outLen = got;
+    return true;
+}
+
+bool TunnelFilePath(const Paths& p, const wchar_t* name, bool dpapi, wchar_t* out, size_t cap) {
+    if (!name || !IsValidTunnelName(name)) { SetLastError(ERROR_INVALID_NAME); return false; }
+    if (!FormatExact(out, cap, L"%ls\\%ls%ls", p.tunDir, name, dpapi ? kDpapiSuffix : kPlainSuffix)) {
+        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        return false;
+    }
+    return true;
+}
+
+bool ReadTunnelConfig(const Paths& p, const wchar_t* name, BYTE*& out, DWORD& outLen) {
+    out = nullptr;
+    outLen = 0;
+    constexpr DWORD kMaxTunnelFile = 256 * 1024;
+    wchar_t path[MAX_PATH];
+    if (!TunnelFilePath(p, name, true, path, MAX_PATH)) return false;
+    BYTE* enc = nullptr;
+    DWORD encLen = 0;
+    if (ReadSmallFile(path, kMaxTunnelFile, true, enc, encLen)) {
+        const bool ok = UnprotectTunnelData(enc, encLen, name, out, outLen);
+        const DWORD e = ok ? NO_ERROR : GetLastError();
+        SecureZeroMemory(enc, encLen);
+        LocalFree(enc);
+        if (!ok) SetLastError(e != NO_ERROR ? e : ERROR_INVALID_DATA);
+        return ok;
+    }
+    DWORD e = GetLastError();
+    if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) { SetLastError(e); return false; }
+    // Altbestand (<= 1.5.2): Klartext
+    if (!TunnelFilePath(p, name, false, path, MAX_PATH)) return false;
+    if (ReadSmallFile(path, kMaxTunnelFile, true, out, outLen)) return true;
+    e = GetLastError();
+    SetLastError(e == ERROR_PATH_NOT_FOUND ? ERROR_FILE_NOT_FOUND : e);
+    return false;
+}
+
+bool TunnelConfigExists(const Paths& p, const wchar_t* name) {
+    wchar_t path[MAX_PATH];
+    return (TunnelFilePath(p, name, true, path, MAX_PATH) && FileExists(path)) ||
+           (TunnelFilePath(p, name, false, path, MAX_PATH) && FileExists(path));
 }
 
 bool GetServiceSidString(wchar_t* out, size_t cap) {
@@ -833,26 +1032,39 @@ TState QueryTunnel(SC_HANDLE scm, const wchar_t* tunnel) {
 }
 
 // Kurzes, begrenztes Warten nur waehrend eines Umschaltvorgangs (nie im Leerlauf).
-void WaitWhile(SC_HANDLE h, DWORD pendingState, DWORD timeoutMs) {
+bool WaitWhile(SC_HANDLE h, DWORD pendingState, DWORD timeoutMs) {
     SERVICE_STATUS ss;
     for (DWORD waited = 0; waited < timeoutMs; waited += 100) {
-        if (!QueryServiceStatus(h, &ss) || ss.dwCurrentState != pendingState) return;
+        if (!QueryServiceStatus(h, &ss)) return false;
+        if (ss.dwCurrentState != pendingState) return true;
         Sleep(100);
     }
+    return QueryServiceStatus(h, &ss) && ss.dwCurrentState != pendingState;
 }
 
-DWORD StopTunnel(SC_HANDLE scm, const wchar_t* tunnel) {
+DWORD StopTunnel(SC_HANDLE scm, const wchar_t* tunnel, DWORD waitMs) {
     wchar_t name[64];
     TunnelSvcName(tunnel, name, _countof(name));
     SC_HANDLE h = OpenServiceW(scm, name, SERVICE_STOP | SERVICE_QUERY_STATUS);
     if (!h) return GetLastError();
     SERVICE_STATUS ss;
+    ZeroMemory(&ss, sizeof ss);
     DWORD e = NO_ERROR;
     if (!ControlService(h, SERVICE_CONTROL_STOP, &ss)) {
         e = GetLastError();
-        if (e == ERROR_SERVICE_NOT_ACTIVE) e = NO_ERROR;
+        if (e == ERROR_SERVICE_NOT_ACTIVE) {
+            e = NO_ERROR;
+        } else if (e == ERROR_SERVICE_CANNOT_ACCEPT_CTRL && QueryServiceStatus(h, &ss) &&
+                   ss.dwCurrentState == SERVICE_STOP_PENDING) {
+            e = WaitWhile(h, SERVICE_STOP_PENDING, waitMs) && QueryServiceStatus(h, &ss) &&
+                        ss.dwCurrentState == SERVICE_STOPPED
+                    ? NO_ERROR
+                    : ERROR_TIMEOUT;
+        }
     } else {
-        WaitWhile(h, SERVICE_STOP_PENDING, 10000);
+        if (!WaitWhile(h, SERVICE_STOP_PENDING, waitMs) || !QueryServiceStatus(h, &ss) ||
+            ss.dwCurrentState != SERVICE_STOPPED)
+            e = ERROR_TIMEOUT;
     }
     CloseServiceHandle(h);
     return e;
@@ -863,11 +1075,23 @@ DWORD StartTunnel(SC_HANDLE scm, const wchar_t* tunnel) {
     TunnelSvcName(tunnel, name, _countof(name));
     SC_HANDLE h = OpenServiceW(scm, name, SERVICE_START | SERVICE_QUERY_STATUS);
     if (!h) return GetLastError();
-    WaitWhile(h, SERVICE_STOP_PENDING, 10000);
+    if (!WaitWhile(h, SERVICE_STOP_PENDING, kTunnelWaitMs)) {
+        CloseServiceHandle(h);
+        return ERROR_TIMEOUT;
+    }
     DWORD e = NO_ERROR;
     if (!StartServiceW(h, 0, nullptr)) {
         e = GetLastError();
         if (e == ERROR_SERVICE_ALREADY_RUNNING) e = NO_ERROR;
+    }
+    if (e == NO_ERROR) {
+        SERVICE_STATUS ss;
+        ZeroMemory(&ss, sizeof ss);
+        if (!WaitWhile(h, SERVICE_START_PENDING, kTunnelWaitMs) || !QueryServiceStatus(h, &ss)) {
+            e = ERROR_SERVICE_REQUEST_TIMEOUT;
+        } else if (ss.dwCurrentState != SERVICE_RUNNING) {
+            e = ss.dwWin32ExitCode != NO_ERROR ? ss.dwWin32ExitCode : ERROR_SERVICE_REQUEST_TIMEOUT;
+        }
     }
     CloseServiceHandle(h);
     return e;
@@ -886,24 +1110,25 @@ void AddKnown(KnownTunnels& k, const wchar_t* name) {
 }
 } // namespace
 
-void EnumTunnels(SC_HANDLE scm, const Config* cfg, KnownTunnels& k) {
+bool EnumTunnels(SC_HANDLE scm, const Config* cfg, KnownTunnels& k) {
     k.n = 0;
     if (cfg)
         for (int i = 0; i < cfg->tunnelCount; ++i) AddKnown(k, cfg->tunnels[i]);
-    if (!scm) return;
+    if (!scm) return false;
     HANDLE heap = GetProcessHeap();
     DWORD need = 0, count = 0, resume = 0;
     BYTE probe[8];
-    EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, probe, 0, &need, &count,
-                          &resume, nullptr);
-    if (!need) return;
+    if (EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, probe, 0, &need, &count,
+                              &resume, nullptr))
+        return true;
+    if (GetLastError() != ERROR_MORE_DATA || !need) return false;
     DWORD cap = need + 4096;
     BYTE* buf = nullptr;
     BOOL ok = FALSE;
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (buf) HeapFree(heap, 0, buf);
         buf = static_cast<BYTE*>(HeapAlloc(heap, 0, cap));
-        if (!buf) return;
+        if (!buf) return false;
         resume = 0;
         count = 0;
         need = 0;
@@ -919,6 +1144,7 @@ void EnumTunnels(SC_HANDLE scm, const Config* cfg, KnownTunnels& k) {
             if (StartsWithI(e[i].lpServiceName, kTunnelPrefix)) AddKnown(k, e[i].lpServiceName + plen);
     }
     if (buf) HeapFree(heap, 0, buf);
+    return ok != FALSE;
 }
 
 bool TunnelTraffic(const wchar_t* tunnel, ULONG64& rx, ULONG64& tx) {
@@ -960,6 +1186,10 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
     m.mode[0] = m.manualTunnel[0] = m.cfgErr[0] = m.target[0] = m.why[0] = m.svcVersion[0] = 0;
     m.pausedUntil = 0;
     m.cfgValid = m.captive = m.failsafe = m.conflict = false;
+    m.portal = m.captiveExpired = false;
+    m.portalLoginLeft = m.portalEndReason = 0;   // aeltere Dienste senden PLOGIN/PLEND nicht
+    m.portalEndSeq = 0;
+    m.snapOk = m.tunListOk = true;   // aeltere Dienste senden SNAP/TUNOK nicht
     m.conn = 0;
     ResetConfig(m.cfg);
 
@@ -993,8 +1223,22 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
             m.captive = _wtoi(NextField(p)) == 1;
             m.failsafe = _wtoi(NextField(p)) == 1;
             m.conflict = _wtoi(NextField(p)) == 1;
+        } else if (StrEq(tag, L"PLOGIN")) {
+            m.portalLoginLeft = _wtoi(NextField(p));
+            if (m.portalLoginLeft < 0) m.portalLoginLeft = 0;
+        } else if (StrEq(tag, L"PLEND")) {
+            m.portalEndSeq = static_cast<unsigned>(wcstoul(NextField(p), nullptr, 10));
+            m.portalEndReason = _wtoi(NextField(p));
         } else if (StrEq(tag, L"CONN")) {
             m.conn = _wtoi(NextField(p));
+        } else if (StrEq(tag, L"SNAP")) {
+            m.snapOk = _wtoi(NextField(p)) == 1;
+        } else if (StrEq(tag, L"PORTAL")) {
+            m.portal = _wtoi(NextField(p)) == 1;
+        } else if (StrEq(tag, L"CAPTIVETO")) {
+            m.captiveExpired = _wtoi(NextField(p)) == 1;
+        } else if (StrEq(tag, L"TUNOK")) {
+            m.tunListOk = _wtoi(NextField(p)) == 1;
         } else if (StrEq(tag, L"WHY")) {
             StrCopy(m.why, _countof(m.why), NextField(p));
         } else if (StrEq(tag, L"IF") && m.nIf < kMaxIfs) {
@@ -1043,13 +1287,19 @@ DWORD PipeTransact(const wchar_t* req, wchar_t* resp, DWORD respChars) {
     if (!pid) return ERROR_SERVICE_NOT_ACTIVE;
 
     HANDLE h = INVALID_HANDLE_VALUE;
+    const ULONGLONG busyDeadline = GetTickCount64() + kPipeClientTimeoutMs;   // M40: eine Frist fuer alle Versuche
     for (int attempt = 0; attempt < 2; ++attempt) {
         // SECURITY_IDENTIFICATION: ein fremder Server koennte uns hoechstens identifizieren, nicht imitieren.
         h = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                         FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
         if (h != INVALID_HANDLE_VALUE) break;
         const DWORD e = GetLastError();
-        if (e != ERROR_PIPE_BUSY || !WaitNamedPipeW(kPipeName, 2000)) return e;
+        const ULONGLONG nowMs = GetTickCount64();
+        if (e != ERROR_PIPE_BUSY || nowMs >= busyDeadline) return e;
+        if (!WaitNamedPipeW(kPipeName, static_cast<DWORD>(busyDeadline - nowMs))) {
+            const DWORD we = GetLastError();
+            return we == ERROR_SEM_TIMEOUT ? ERROR_TIMEOUT : we;
+        }
     }
     if (h == INVALID_HANDLE_VALUE) return ERROR_PIPE_BUSY;
 
@@ -1070,7 +1320,7 @@ DWORD PipeTransact(const wchar_t* req, wchar_t* resp, DWORD respChars) {
     if (!TransactNamedPipe(h, const_cast<wchar_t*>(req), reqBytes, resp, static_cast<DWORD>((respChars - 1) * sizeof(wchar_t)), &n, &ov)) {
         e = GetLastError();
         if (e == ERROR_IO_PENDING) {
-            if (WaitForSingleObject(ov.hEvent, 15000) == WAIT_OBJECT_0) {
+            if (WaitForSingleObject(ov.hEvent, kPipeClientTimeoutMs) == WAIT_OBJECT_0) {   // M40
                 e = GetOverlappedResult(h, &ov, &n, FALSE) ? NO_ERROR : GetLastError();
             } else {
                 CancelIo(h);

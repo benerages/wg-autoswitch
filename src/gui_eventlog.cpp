@@ -15,39 +15,46 @@ LogEntry* g_log;            // erst beim ersten Oeffnen der Seite angelegt
 int       g_logN;
 DWORD     g_logStamp = 0xFFFFFFFF;   // neueste Satznummer beim letzten Lesen
 DWORD     g_logLastRec;              // hoechste gelesene RecordNumber fuer inkrementelle Updates
+DWORD     g_logErr;                  // Fehler beim letzten Lesen (0 = keiner)
 
-DWORD LogNewestRecord() {
+// Rueckgabe: Kennzahl fuer "neue Eintraege vorhanden"; bei Fehler 0 und err gesetzt.
+DWORD LogNewestRecord(DWORD& err) {
+    err = NO_ERROR;
     HANDLE h = OpenEventLogW(nullptr, L"Application");
-    if (!h) return 0;
+    if (!h) { err = GetLastError(); return 0; }
     DWORD oldest = 0, count = 0;
-    GetOldestEventLogRecord(h, &oldest);
-    GetNumberOfEventLogRecords(h, &count);
+    if (!GetOldestEventLogRecord(h, &oldest) || !GetNumberOfEventLogRecords(h, &count)) err = GetLastError();
     CloseEventLog(h);
-    return oldest + count;
+    return err == NO_ERROR ? oldest + count : 0;
 }
 
 // Liest neue Eintraege der Quelle WgAutoSwitch rueckwaerts bis g_logLastRec (oder komplett bei fullScan).
-void ReadServiceLog(bool fullScan) {
+// Rueckgabe: NO_ERROR oder Fehlercode (das Ende des Protokolls, ERROR_HANDLE_EOF, ist kein Fehler).
+DWORD ReadServiceLog(bool fullScan) {
     HANDLE heap = GetProcessHeap();
     if (!g_log) g_log = static_cast<LogEntry*>(HeapAlloc(heap, HEAP_ZERO_MEMORY, sizeof(LogEntry) * kLogMax));
-    if (!g_log) return;
+    if (!g_log) return ERROR_NOT_ENOUGH_MEMORY;
 
     HANDLE h = OpenEventLogW(nullptr, L"Application");
-    if (!h) return;
+    if (!h) return GetLastError();
 
     DWORD oldest = 0, count = 0;
-    GetOldestEventLogRecord(h, &oldest);
-    GetNumberOfEventLogRecords(h, &count);
+    if (!GetOldestEventLogRecord(h, &oldest) || !GetNumberOfEventLogRecords(h, &count)) {
+        const DWORD e = GetLastError();
+        CloseEventLog(h);
+        return e != NO_ERROR ? e : ERROR_READ_FAULT;
+    }
     const DWORD newest = count ? (oldest + count - 1) : 0;
     if (newest < g_logLastRec || g_logLastRec == 0) fullScan = true;
     const DWORD stopAt = fullScan ? 0 : g_logLastRec;
 
     LogEntry* fresh = fullScan ? g_log : static_cast<LogEntry*>(HeapAlloc(heap, HEAP_ZERO_MEMORY, sizeof(LogEntry) * kLogMax));
-    if (!fresh) { CloseEventLog(h); return; }
+    if (!fresh) { CloseEventLog(h); return ERROR_NOT_ENOUGH_MEMORY; }
     int freshN = 0;
 
     DWORD cap = 64 * 1024;
     BYTE* buf = static_cast<BYTE*>(HeapAlloc(heap, 0, cap));
+    DWORD err = buf ? NO_ERROR : ERROR_NOT_ENOUGH_MEMORY;
     int scanned = 0;
     DWORD highestSeen = 0;
     bool hitStop = false;
@@ -55,9 +62,12 @@ void ReadServiceLog(bool fullScan) {
     while (buf && freshN < kLogMax && scanned < 20000 && !hitStop) {
         DWORD read = 0, needed = 0;
         if (!ReadEventLogW(h, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_BACKWARDS_READ, 0, buf, cap, &read, &needed)) {
-            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed > 1024 * 1024) break;
+            const DWORD e = GetLastError();
+            if (e == ERROR_HANDLE_EOF) break;   // Ende des Protokolls erreicht
+            if (e != ERROR_INSUFFICIENT_BUFFER) { err = e; break; }
+            if (needed > 1024 * 1024) { err = ERROR_INVALID_DATA; break; }
             BYTE* bigger = static_cast<BYTE*>(HeapReAlloc(heap, 0, buf, needed));
-            if (!bigger) break;
+            if (!bigger) { err = ERROR_NOT_ENOUGH_MEMORY; break; }
             buf = bigger;
             cap = needed;
             continue;
@@ -90,10 +100,14 @@ void ReadServiceLog(bool fullScan) {
     if (buf) HeapFree(heap, 0, buf);
     CloseEventLog(h);
 
-    if (highestSeen) g_logLastRec = highestSeen;
     if (fullScan) {
+        if (highestSeen) g_logLastRec = highestSeen;
         g_logN = freshN;
+    } else if (err != NO_ERROR) {
+        // Unvollstaendig gelesen: nichts uebernehmen, beim naechsten Mal ab demselben Stand erneut versuchen.
+        HeapFree(heap, 0, fresh);
     } else {
+        if (highestSeen) g_logLastRec = highestSeen;
         if (freshN > 0) {
             const int keep = (g_logN + freshN > kLogMax) ? (kLogMax - freshN) : g_logN;
             if (keep > 0) memmove(g_log + freshN, g_log, static_cast<size_t>(keep) * sizeof(LogEntry));
@@ -102,6 +116,7 @@ void ReadServiceLog(bool fullScan) {
         }
         HeapFree(heap, 0, fresh);
     }
+    return err;
 }
 
 void FormatLogTime(const FILETIME& ft, wchar_t* out, int cap) {
@@ -129,6 +144,10 @@ void ShowLogDetail() {
         wchar_t when[64];
         FormatLogTime(g_log[i].time, when, _countof(when));
         FormatBuf(text, _countof(text), L"%ls  ·  %ls\r\n%ls", when, LogTypeName(g_log[i].type), g_log[i].text);
+    } else if (g_logErr != NO_ERROR) {
+        wchar_t why[300];
+        ErrorText(g_logErr, why, _countof(why));
+        FormatBuf(text, _countof(text), T(L"Protokoll konnte nicht gelesen werden: %ls"), why);
     } else {
         StrCopy(text, _countof(text), g_logN ? T(L"Eintrag auswählen, um den ganzen Text zu sehen.")
                                              : T(L"Noch keine Einträge. Der Dienst schreibt nur Zustandswechsel ins Protokoll."));
@@ -137,10 +156,12 @@ void ShowLogDetail() {
 }
 
 void FillLog(bool force) {
-    const DWORD stamp = LogNewestRecord();
-    if (!force && stamp == g_logStamp) return;
+    DWORD stampErr = NO_ERROR;
+    const DWORD stamp = LogNewestRecord(stampErr);
+    // Unveraenderter Stand (oder derselbe Fehler wie zuletzt): nichts neu lesen; neue Eintraege aendern stamp.
+    if (!force && (stampErr == NO_ERROR ? stamp == g_logStamp : stampErr == g_logErr)) return;
     g_logStamp = stamp;
-    ReadServiceLog(force || g_logLastRec == 0);
+    g_logErr = stampErr != NO_ERROR ? stampErr : ReadServiceLog(force || g_logLastRec == 0);
     HWND lv = Item(IDC_LOG);
     SendMessageW(lv, WM_SETREDRAW, FALSE, 0);
     EnsureRows(lv, g_logN);
@@ -162,6 +183,7 @@ void FreeEventLog() {
         g_log = nullptr;
         g_logN = 0;
         g_logLastRec = 0;
+        g_logErr = NO_ERROR;
     }
 }
 
