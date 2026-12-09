@@ -554,4 +554,137 @@ inline bool GuardBeginSwitch(LeakMode mode, bool wantTunnel, bool untrusted, boo
     return mode == LeakMode::Switching && wantTunnel && untrusted && !tunnelUp && !paused && !portal && !cappedHere;
 }
 
+// ------------------------------------------------------------ Hinweis bei Tunnelwechsel (B4, nur Oberflaeche)
+//
+// Die Oberflaeche meldet per Sprechblase, wenn die Automatik den Soll-Tunnel (Statuszeile TARGET) wechselt.
+// Kein Hinweis fuer den ersten Stand nach dem Start bzw. nach dem (Wieder-)Verbinden mit dem Dienst, fuer
+// Wechsel von Hand, Pause, Portal-Anmeldung und Captive-Warten (auch nicht beim Uebergang zurueck in die
+// Automatik) und fuer das Umschalten auf den Ersatztunnel (dafuer gibt es den Hinweis der Ueberwachung).
+// Entprellt: Eine Aenderung wartet kSwitchNoteSettleMs und mindestens bis kSwitchNoteGapMs nach dem letzten
+// Hinweis; gemeldet wird nur der Endstand, und nichts, wenn er wieder dem zuletzt gemeldeten entspricht.
+
+constexpr unsigned long long kSwitchNoteGapMs    = 10000;   // hoechstens ein Hinweis je 10 s
+constexpr unsigned long long kSwitchNoteSettleMs = 3000;    // kurz warten, damit Zwischenstaende entfallen
+
+struct SwitchView {
+    bool               connected;   // Dienst erreichbar, Stand gueltig
+    bool               automatic;   // Modus auto, keine Portal-Anmeldung, kein Captive-Warten
+    bool               fallback;    // Ersatztunnel aktiv (FALLBACK)
+    unsigned long long seq;         // SEQ des Dienstes; kleiner als zuletzt = Dienst neu gestartet
+    const wchar_t*     target;      // Soll-Tunnel, leer = kein Tunnel
+};
+
+struct SwitchNotifier {
+    bool               have;            // Vergleichsstand bekannt
+    bool               prevAutomatic;   // letzter Stand war automatisch
+    bool               prevFallback;    // letzter Stand mit Ersatztunnel
+    bool               pending;         // Aenderung wartet bis dueMs
+    bool               shownAny;        // schon ein Hinweis gezeigt (lastShownMs gueltig)
+    unsigned long long seq, dueMs, lastShownMs;
+    wchar_t            base[kNameLen];  // zuletzt gemeldeter bzw. Ausgangs-Soll-Tunnel
+};
+
+// Neuer Statusstand. true = Zeitgeber auf dueMs stellen (neu wartende Aenderung). Ist danach pending == false,
+// kann ein laufender Zeitgeber entfallen.
+inline bool SwitchNoteOnStatus(SwitchNotifier& n, const SwitchView& v, unsigned long long nowMs) {
+    if (!v.connected) {   // Dienst weg: beim Wiederverbinden neuer Ausgangsstand
+        n.have = n.pending = false;
+        return false;
+    }
+    const bool restarted = n.have && v.seq < n.seq;
+    const bool intoFallback = v.fallback && !(n.have && n.prevFallback);
+    const bool rebase = !n.have || restarted || !v.automatic || !n.prevAutomatic || intoFallback;
+    n.seq = v.seq;
+    n.prevAutomatic = v.automatic;
+    n.prevFallback = v.fallback;
+    if (rebase) {
+        n.have = true;
+        n.pending = false;
+        StrCopy(n.base, kNameLen, v.target);
+        return false;
+    }
+    if (StrIEq(v.target, n.base)) {   // zurueck beim gemeldeten Stand: nichts melden
+        n.pending = false;
+        return false;
+    }
+    if (n.pending) return false;      // Zeitgeber laeuft schon; gemeldet wird der Stand bei Ablauf
+    n.pending = true;
+    n.dueMs = nowMs + kSwitchNoteSettleMs;
+    if (n.shownAny && n.lastShownMs + kSwitchNoteGapMs > n.dueMs) n.dueMs = n.lastShownMs + kSwitchNoteGapMs;
+    return true;
+}
+
+// Zeitgeber abgelaufen (v = aktueller Stand). true = Hinweis fuer v.target zeigen.
+inline bool SwitchNoteOnTimer(SwitchNotifier& n, const SwitchView& v, unsigned long long nowMs) {
+    if (!n.pending) return false;
+    n.pending = false;
+    if (!n.have || !v.connected || !v.automatic || StrIEq(v.target, n.base)) return false;
+    StrCopy(n.base, kNameLen, v.target);
+    n.shownAny = true;
+    n.lastShownMs = nowMs;
+    return true;
+}
+
+enum class SwitchReason : unsigned char {
+    TunnelOn,       // "Tunnel X an – <Regel>" bzw. "unbekanntes Netz" (ifIdx < 0)
+    OffTrusted,     // "Tunnel aus – <Regel> (vertrautes Netz)"
+    OffNoNetwork,   // "Tunnel aus – kein Netz"
+    OffUnknown,     // "Tunnel aus – unbekanntes Netz" (kein Standardtunnel)
+};
+
+// Grund des Stands: Regel (Name in ifRule[ifIdx], wie der Dienst sie je Schnittstelle meldet), deren Tunnel
+// dem Soll entspricht bzw. die "none" verlangt. ifIdx = -1, wenn keine Regel ihn erklaert.
+inline SwitchReason SwitchNoteReason(const Config& c, const wchar_t (*ifRule)[kRuleLen], int nIf, const wchar_t* target,
+                                     int& ifIdx) {
+    ifIdx = -1;
+    const bool on = target[0] != 0;
+    if (!on && nIf <= 0) return SwitchReason::OffNoNetwork;
+    for (int k = 0; k < nIf && ifIdx < 0; ++k) {
+        if (!ifRule[k][0]) continue;
+        for (int ri = 0; ri < c.ruleCount; ++ri) {
+            const Rule& r = c.rules[ri];
+            if (!StrIEq(r.name, ifRule[k])) continue;
+            const bool match = on ? (r.tunnel >= 0 && r.tunnel < c.tunnelCount && StrIEq(c.tunnels[r.tunnel], target))
+                                  : r.tunnel == kNoTunnel;
+            if (match) ifIdx = k;
+            break;
+        }
+    }
+    if (on) return SwitchReason::TunnelOn;
+    return ifIdx >= 0 ? SwitchReason::OffTrusted : SwitchReason::OffUnknown;
+}
+
+// ------------------------------------------------------------ Standorthinweis (B5, nur Oberflaeche)
+//
+// Ohne Standortzugriff liefert Windows 11 24H2+ fuer WLAN weder SSID noch BSSID. Die Statusliste enthaelt nur
+// Schnittstellen, die verbunden sind (Betriebszustand "up" mit Standard-Gateway). Eine WLAN-Schnittstelle dort
+// ohne SSID und ohne BSSID gilt als Anzeichen; kurz beim Verbinden oder Roaming kann das auch so aussehen,
+// deshalb muss der Zustand kLocationHintMs lang bestehen, bevor der Hinweis erscheint.
+
+constexpr unsigned long long kLocationHintMs = 10000;
+
+inline bool WifiNameMissing(const IfInfo* ifs, int n) {
+    for (int i = 0; i < n; ++i)
+        if (ifs[i].kind == IfKind::Wifi && !ifs[i].hasSsid && !ifs[i].hasBssid) return true;
+    return false;
+}
+
+struct LocationHint {
+    bool               seen;       // Anzeichen im letzten Stand
+    unsigned long long sinceMs;    // erstes Auftreten (ununterbrochen seitdem)
+};
+
+// valid = Dienst erreichbar. true = Hinweis zeigen.
+inline bool LocationHintUpdate(LocationHint& h, bool valid, bool missing, unsigned long long nowMs) {
+    if (!valid || !missing) {
+        h.seen = false;
+        return false;
+    }
+    if (!h.seen) {
+        h.seen = true;
+        h.sinceMs = nowMs;
+    }
+    return nowMs - h.sinceMs >= kLocationHintMs;
+}
+
 } // namespace wgas

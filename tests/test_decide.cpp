@@ -500,6 +500,131 @@ int main() {
         CHECK(kGuardSwitchMs == 30000ull);
     }
 
+    // Hinweis bei Tunnelwechsel (B4): Ausgangsstand, Entprellung, Endstand
+    {
+        auto view = [](const wchar_t* target, unsigned long long seq = 5, bool automatic = true, bool fallback = false) {
+            SwitchView v{ true, automatic, fallback, seq, target };
+            return v;
+        };
+        SwitchNotifier n;
+        ZeroBytes(&n, sizeof n);
+        // erster Stand nach dem Start: kein Hinweis
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home"), 1000));
+        CHECK(!n.pending);
+        CHECK(!SwitchNoteOnTimer(n, view(L"wg-home"), 1000));
+        // gleicher Stand: nichts
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home"), 2000));
+        CHECK(!n.pending);
+        // automatischer Wechsel: Zeitgeber, danach Hinweis
+        CHECK(SwitchNoteOnStatus(n, view(L""), 3000));
+        CHECK(n.pending && n.dueMs == 3000 + kSwitchNoteSettleMs);
+        CHECK(SwitchNoteOnTimer(n, view(L""), 6000));
+        CHECK(!n.pending && n.base[0] == 0);
+        // naechster Wechsel innerhalb von 10 s: wartet bis 10 s nach dem letzten Hinweis
+        CHECK(SwitchNoteOnStatus(n, view(L"wg-home"), 7000));
+        CHECK(n.dueMs == 6000 + kSwitchNoteGapMs);
+        // weitere Aenderungen waehrend des Wartens: kein neuer Zeitgeber, gemeldet wird der Endstand
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-office"), 8000));
+        CHECK(n.pending && n.dueMs == 16000);
+        CHECK(SwitchNoteOnTimer(n, view(L"wg-office"), 16000));
+        CHECK(StrEq(n.base, L"wg-office"));
+        // Wechsel und zurueck vor Ablauf: nichts (auch nicht, wenn der Zeitgeber noch kommt)
+        CHECK(SwitchNoteOnStatus(n, view(L"wg-home"), 30000));
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-office"), 31000));
+        CHECK(!n.pending);
+        CHECK(!SwitchNoteOnTimer(n, view(L"wg-office"), 33000));
+        // Zeitgeber laeuft ab, Stand inzwischen wieder wie gemeldet: nichts
+        CHECK(SwitchNoteOnStatus(n, view(L"wg-home"), 40000));
+        CHECK(!SwitchNoteOnTimer(n, view(L"WG-OFFICE"), 43000));   // Gross-/Kleinschreibung egal
+        // von Hand geschaltet: kein Hinweis, auch nicht beim Zurueck zur Automatik
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home", 6, false), 50000));
+        CHECK(!n.pending);
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-backup", 7, true), 51000));
+        CHECK(!n.pending && StrEq(n.base, L"wg-backup"));
+        // Wechsel wartet, dann manuell: verworfen
+        CHECK(SwitchNoteOnStatus(n, view(L"", 8), 60000));
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home", 9, false), 61000));
+        CHECK(!n.pending);
+        CHECK(!SwitchNoteOnTimer(n, view(L"wg-home", 9, false), 63000));
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home", 10), 64000));
+        // Ersatztunnel: Umschalten darauf ohne Hinweis; Netzwechsel danach (Ersatz aufgehoben) mit Hinweis
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-backup", 11, true, true), 70000));
+        CHECK(!n.pending && StrEq(n.base, L"wg-backup"));
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-backup", 12, true, true), 71000));
+        CHECK(SwitchNoteOnStatus(n, view(L"", 13), 80000));
+        CHECK(SwitchNoteOnTimer(n, view(L"", 13), 83000));
+        // Dienst getrennt und wieder verbunden: neuer Ausgangsstand, kein Hinweis
+        SwitchView off = view(L"");
+        off.connected = false;
+        CHECK(!SwitchNoteOnStatus(n, off, 90000));
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home", 1), 91000));
+        CHECK(!n.pending && StrEq(n.base, L"wg-home"));
+        // Wechsel wartet, Dienst bricht weg: verworfen
+        CHECK(SwitchNoteOnStatus(n, view(L"", 2), 100000));
+        CHECK(!SwitchNoteOnStatus(n, off, 101000));
+        CHECK(!SwitchNoteOnTimer(n, view(L"", 2), 103000));
+        CHECK(!SwitchNoteOnStatus(n, view(L"", 3), 104000));
+        // Dienst neu gestartet ohne beobachtete Trennung (SEQ kleiner): neuer Ausgangsstand
+        CHECK(!SwitchNoteOnStatus(n, view(L"wg-home", 1), 110000));
+        CHECK(!n.pending && StrEq(n.base, L"wg-home"));
+        CHECK(SwitchNoteOnStatus(n, view(L"", 2), 120000));
+    }
+
+    // Hinweis bei Tunnelwechsel (B4): Grund aus den Regeln je Schnittstelle
+    {
+        wchar_t ifRule[3][kRuleLen] = {};
+        int idx = 99;
+        // Tunnel an: Regel, deren Tunnel dem Soll entspricht
+        StrCopy(ifRule[0], kRuleLen, L"office");
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"wg-office", idx) == SwitchReason::TunnelOn && idx == 0);
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"WG-Office", idx) == SwitchReason::TunnelOn && idx == 0);
+        // Tunnel an, Regel verlangt einen anderen Tunnel (z. B. Konflikt -> Standardtunnel): unbekanntes Netz
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"wg-home", idx) == SwitchReason::TunnelOn && idx == -1);
+        // Tunnel an ohne Regel
+        ifRule[0][0] = 0;
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"wg-home", idx) == SwitchReason::TunnelOn && idx == -1);
+        // Tunnel aus: vertrautes Netz (zweite Schnittstelle)
+        StrCopy(ifRule[1], kRuleLen, L"home-lan");
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 2, L"", idx) == SwitchReason::OffTrusted && idx == 1);
+        // Tunnel aus ohne Netz
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 0, L"", idx) == SwitchReason::OffNoNetwork && idx == -1);
+        // Tunnel aus, Regel "none" fehlt (kein Standardtunnel): unbekanntes Netz
+        ifRule[1][0] = 0;
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 2, L"", idx) == SwitchReason::OffUnknown && idx == -1);
+        // Regelname, den die Konfiguration nicht kennt (Status unvollstaendig)
+        StrCopy(ifRule[0], kRuleLen, L"gibt-es-nicht");
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"", idx) == SwitchReason::OffUnknown && idx == -1);
+        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"wg-office", idx) == SwitchReason::TunnelOn && idx == -1);
+    }
+
+    // Standorthinweis (B5): WLAN ohne SSID und BSSID, erst nach 10 s ununterbrochen
+    {
+        IfInfo f[2] = { MakeIf(IfKind::Ethernet, kHomeMac, L"home.lan", nullptr), MakeIf(IfKind::Wifi, kOtherMac, L"", nullptr) };
+        CHECK(WifiNameMissing(f, 2));
+        CHECK(!WifiNameMissing(f, 1));                  // nur LAN
+        CHECK(!WifiNameMissing(nullptr, 0));            // kein Netz
+        f[1].hasBssid = true;                           // BSSID lesbar: Standortzugriff ist es nicht
+        CHECK(!WifiNameMissing(f, 2));
+        f[1].hasBssid = false;
+        StrCopy(f[1].ssid, kSsidLen, L"MeinWLAN"); f[1].hasSsid = true;
+        CHECK(!WifiNameMissing(f, 2));
+        IfInfo m = MakeIf(IfKind::Mobile, nullptr, L"", nullptr);
+        CHECK(!WifiNameMissing(&m, 1));                 // Mobilfunk hat keine SSID
+
+        LocationHint h;
+        ZeroBytes(&h, sizeof h);
+        CHECK(!LocationHintUpdate(h, true, true, 1000));          // erstes Auftreten
+        CHECK(!LocationHintUpdate(h, true, true, 1000 + kLocationHintMs - 1));
+        CHECK(LocationHintUpdate(h, true, true, 1000 + kLocationHintMs));
+        CHECK(LocationHintUpdate(h, true, true, 60000));
+        CHECK(!LocationHintUpdate(h, true, false, 61000));        // SSID wieder lesbar
+        CHECK(!LocationHintUpdate(h, true, true, 62000));         // neu: Frist beginnt von vorn
+        CHECK(!LocationHintUpdate(h, true, true, 70000));
+        CHECK(LocationHintUpdate(h, true, true, 72000));
+        CHECK(!LocationHintUpdate(h, false, true, 73000));        // Dienst weg: kein Hinweis, Frist von vorn
+        CHECK(!LocationHintUpdate(h, true, true, 74000));
+    }
+
     std::printf("%d Pruefungen, %d Fehler\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }

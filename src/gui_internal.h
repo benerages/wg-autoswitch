@@ -37,7 +37,8 @@ enum : UINT {
     WM_APP_STATUS,        // lParam: StatusResult* aus dem Status-Thread (Empfaenger gibt frei), 0 = Speicherfehler
 };
 enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_RECONNECT = 2, TIMER_UPDATE = 3, TIMER_PENDING = 4, TIMER_ORPHAN = 5,
-                   TIMER_PORTAL = 6 };   // TIMER_PORTAL: Sekundentakt fuer den Countdown der Portal-Anmeldung
+                   TIMER_PORTAL = 6,     // Sekundentakt fuer den Countdown der Portal-Anmeldung
+                   TIMER_SWITCHNOTE = 7 };   // Hinweis bei Tunnelwechsel: Entprellung (B4)
 inline constexpr UINT kNinBalloonUserClick = WM_USER + 5;   // NIN_BALLOONUSERCLICK
 inline constexpr int  kFlyMaxTun           = 6;
 
@@ -47,10 +48,11 @@ enum : int {
     IDC_TRUST, IDC_RULES, IDC_RNEW, IDC_RDEL, IDC_RUP, IDC_RDOWN,
     IDC_DEFLBL, IDC_DEFAULT, IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_APPLY, IDC_HEALTH, IDC_FALLBACK, IDC_LEAK,
     IDC_BACKUP, IDC_RESTORE,
+    IDC_LOCTEXT, IDC_LOCATION,   // Verhalten: Hinweis "WLAN-Name nicht lesbar" und "Standorteinstellungen oeffnen"
     IDC_F_NAME = 300, IDC_F_TYPE, IDC_F_SSID, IDC_F_BSSID, IDC_F_MAC, IDC_F_DNS, IDC_F_TUNNEL, IDC_F_TEXT, IDC_F_HINT,
     IDC_L_NAME = 360, IDC_L_TYPE, IDC_L_SSID, IDC_L_BSSID, IDC_L_MAC, IDC_L_DNS, IDC_L_TUNNEL,
     IDC_PW1 = 380, IDC_PW2,   // Passwortfelder (Sicherung)
-    IDF_GEAR = 400, IDF_MAIN, IDF_TRUST, IDF_P15, IDF_P60, IDF_P480, IDF_MANAGE,
+    IDF_GEAR = 400, IDF_MAIN, IDF_TRUST, IDF_P15, IDF_P60, IDF_P480, IDF_MANAGE, IDF_LOCATION,
     IDF_TUN0 = 420,   // IDF_TUN0 .. IDF_TUN0 + kFlyMaxTun - 1
     IDC_NAV_TUN = 500, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG, IDC_DISCARD, IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN,
     IDC_TILE, IDC_HEAD,
@@ -62,6 +64,7 @@ enum : UINT {
     ID_TRAY_UPDATE_CHECK, ID_TRAY_UPDATE_AUTO, ID_TRAY_UPDATE_INSTALL, ID_TRAY_ABOUT,
     ID_TRAY_WG_DOWNLOAD, ID_TRAY_THEME_AUTO, ID_TRAY_THEME_LIGHT, ID_TRAY_THEME_DARK,
     ID_TRAY_PORTAL,   // Portal-Anmeldung starten bzw. beenden
+    ID_TRAY_NOTIFY_SWITCH,   // Benachrichtigung bei Tunnelwechsel an/aus
     ID_TRAY_TUNNEL0 = 1100,
 };
 
@@ -97,6 +100,7 @@ struct FlyState {
     bool     showPause;
     bool     busy;               // ein Befehl an den Dienst laeuft: Schaltknoepfe gesperrt
     bool     trustOk;            // "Als vertraut speichern" moeglich
+    bool     locHint;            // Standorthinweis in der Netzkarte (B5)
 };
 
 extern StatusModel     g_m;
@@ -212,6 +216,10 @@ void  StartPortalLogin();
 void  StopPortalLogin();
 // Schnittstelle, fuer die "Als vertraut speichern" eine gueltige Regel ergaebe (-1 = keine; why = Grund).
 int   TrustCandidate(const wchar_t** why);
+// Standorthinweis (B5): eine verbundene WLAN-Schnittstelle liefert seit mindestens 10 s weder SSID noch BSSID.
+bool  LocationHintActive();
+const wchar_t* LocationHintText();
+void  OpenLocationSettings();   // ms-settings:privacy-location
 void  SetTextIfChanged(HWND h, const wchar_t* text);
 int   SelectedIndex(int id);
 void  SetCell(HWND lv, int row, int col, const wchar_t* text);

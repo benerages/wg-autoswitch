@@ -1802,6 +1802,32 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Fehler: Der Inhalt der Sicherung ist ungueltig.\n",
       L"Fehler: Der Inhalt der Sicherung ist ungültig.\n",
       L"Error: The contents of the backup are invalid.\n" },
+    // --- 1.8.0 Hinweis bei Tunnelwechsel (B4) ---
+    { L"Benachrichtigung bei Tunnelwechsel",
+      nullptr,
+      L"Notify when the tunnel changes" },
+    { L"Tunnel %ls an – %ls",
+      nullptr,
+      L"Tunnel %ls on – %ls" },
+    { L"Tunnel %ls an – unbekanntes Netz",
+      nullptr,
+      L"Tunnel %ls on – unknown network" },
+    { L"Tunnel aus – %ls (vertrautes Netz)",
+      nullptr,
+      L"Tunnel off – %ls (trusted network)" },
+    { L"Tunnel aus – kein Netz",
+      nullptr,
+      L"Tunnel off – no network" },
+    { L"Tunnel aus – unbekanntes Netz",
+      nullptr,
+      L"Tunnel off – unknown network" },
+    // --- 1.8.0 Standorthinweis (B5) ---
+    { L"WLAN-Name nicht lesbar – vermutlich ist der Standortzugriff in Windows aus. WLAN-Regeln greifen dann nicht.",
+      nullptr,
+      L"Wi-Fi name not readable – location access is probably turned off in Windows. Wi-Fi rules do not apply then." },
+    { L"Standorteinstellungen öffnen",
+      nullptr,
+      L"Open location settings" },
 };
 
 } // namespace wgas

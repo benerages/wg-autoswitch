@@ -54,7 +54,10 @@ unsigned   g_lastHealthSeq;              // zuletzt gesehenes healthSeq (Tunnel-
 bool       g_guardSeqKnown;              // guardSeq schon einmal gesehen (erster Stand nach dem Start: kein Hinweis)
 unsigned   g_lastGuardSeq;               // zuletzt gesehenes guardSeq (Schutz vor Datenlecks)
 bool       g_iconic;                     // Hauptfenster minimiert
-int        g_balloon;                    // letzter Tray-Hinweis: 0 keiner, 1 Update, 2 Captive Portal/Tunnel-Ueberwachung
+int        g_balloon;                    // letzter Tray-Hinweis: 0 keiner, 1 Update, 2 Captive Portal/Tunnel-Ueberwachung/-wechsel
+SwitchNotifier g_switchNote;             // Hinweis bei Tunnelwechsel (B4): Ausgangsstand und Entprellung
+LocationHint   g_locTrack;               // Standorthinweis (B5): seit wann SSID und BSSID fehlen
+bool       g_locHint;                    // Standorthinweis wird angezeigt
 
 // Hintergrund-Threads: Handles bleiben bis zum Ende bzw. bis zur Meldung erhalten (sauberes Beenden).
 HANDLE     g_quitEv;                     // manuell zurueckgesetzt: Programmende / Abbruch fuer alle Threads
@@ -123,6 +126,8 @@ constexpr int kLeakComboW = 230;   // Auswahlliste "Schutz vor Datenlecks" (unsk
 RECT    g_rcIntro, g_rcInfo, g_rcTunCard, g_rcOptRows[kOptRows], g_rcNetHead;
 RECT    g_rcBackupCard;               // Verhalten: Abschnitt "Sicherung" unter den Optionen
 constexpr int kBackupBtnW = 120, kRestoreBtnW = 170;   // unskaliert
+RECT    g_rcLocBar;                   // Verhalten: Hinweisbalken "WLAN-Name nicht lesbar" (leer = keiner)
+constexpr int kLocBtnW = 220;         // "Standorteinstellungen oeffnen" (unskaliert)
 
 const int kTunnelIds[] = { IDC_IMPORT, IDC_CLIP, IDC_TUNLIST };
 const int kTunActIds[] = { IDC_CONNECT, IDC_EDIT, IDC_REMOVE };
@@ -133,6 +138,7 @@ const int kDetailIds[] = { IDC_RDEL, IDC_L_NAME, IDC_F_NAME, IDC_L_TYPE, IDC_F_T
 const int kOptIds[]    = { IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_HEALTH, IDC_FALLBACK, IDC_LEAK };
 const int kLogIds[]    = { IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN };
 const int kBackupIds[] = { IDC_BACKUP, IDC_RESTORE };
+const int kLocIds[]    = { IDC_LOCTEXT, IDC_LOCATION };
 
 const IfKind kKinds[4] = { IfKind::Ethernet, IfKind::Wifi, IfKind::Mobile, IfKind::Other };
 
@@ -456,8 +462,8 @@ void UpdateTray(DWORD action) {
     SendMessageW(g_main, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(TrayIcon(icon)));
 }
 
-// Tray-Hinweis (Sprechblase). kind: 1 Update (Klick zeigt den Update-Dialog), 2 Captive Portal oder
-// Tunnel-Ueberwachung (Klick oeffnet das Flyout).
+// Tray-Hinweis (Sprechblase). kind: 1 Update (Klick zeigt den Update-Dialog), 2 Captive Portal,
+// Tunnel-Ueberwachung oder Tunnelwechsel (Klick oeffnet das Flyout).
 void ShowBalloon(int kind, const wchar_t* title, const wchar_t* text) {
     g_balloon = kind;
     g_nid.uFlags = NIF_INFO;
@@ -1180,6 +1186,8 @@ void UpdateButtons() {
     const bool info = g_page == 0 && g_info != 0;
     ShowWindow(Item(IDC_STATUS), info ? SW_SHOW : SW_HIDE);
     ShowWindow(Item(IDC_INSTALL), (info && g_haveStatus && WireGuardInstalled() && !g_m.installed) ? SW_SHOW : SW_HIDE);
+    const bool loc = g_page == 2 && g_locHint;
+    for (int id : kLocIds) ShowWindow(Item(id), loc ? SW_SHOW : SW_HIDE);
     const bool autoBtn = info && conn && !StrEq(g_m.mode, L"auto");
     ShowWindow(Item(IDC_AUTO), autoBtn ? SW_SHOW : SW_HIDE);
     SetTextIfChanged(Item(IDC_AUTO), g_cmdBusy ? T(L"Schaltet …")
@@ -1287,6 +1295,7 @@ const wchar_t* NetIntro() {
 }
 const wchar_t* DefCardSub() { return T(L"Mobilfunk, Hotspots, offenes WLAN und jedes Netz ohne passende Regel"); }
 int OptDescWidth(int w) { return w - S(18) - S(190); }
+int LocTextWidth(int w) { return w - S(44) - S(kLocBtnW) - S(28); }
 int DefSubWidth(int w) { return w - S(18) - S(370); }
 
 void Layout() {
@@ -1394,8 +1403,21 @@ void Layout() {
         Move(IDC_BACKUP, x + w - S(18) - S(kRestoreBtnW) - S(8) - S(kBackupBtnW), btnY, S(kBackupBtnW), bh);
     }
     {
-        const int ih = TextHeight(g_font, w, NetIntro());
-        g_rcNetHead = { x, g_rcBackupCard.bottom + S(18), x + w, g_rcBackupCard.bottom + S(18) + S(32) + (ih > S(22) ? ih : S(22)) };
+        const int hy = g_rcBackupCard.bottom + S(18);
+        if (g_locHint) {
+            // Standorthinweis (B5) statt des Einleitungstexts: haelt die Mindesthoehe des Fensters
+            const int tw = LocTextWidth(w);
+            const int th = tw > 0 ? TextHeight(g_font, tw, LocationHintText()) : 0;
+            const int barH = th + S(16) > S(52) ? th + S(16) : S(52);
+            g_rcLocBar = { x, hy + S(32), x + w, hy + S(32) + barH };
+            Move(IDC_LOCTEXT, x + S(44), g_rcLocBar.top + (barH - th) / 2, tw, th);
+            Move(IDC_LOCATION, x + w - S(14) - S(kLocBtnW), g_rcLocBar.top + (barH - bh) / 2, S(kLocBtnW), bh);
+            g_rcNetHead = { x, hy, x + w, g_rcLocBar.bottom };
+        } else {
+            SetRectEmpty(&g_rcLocBar);
+            const int ih = TextHeight(g_font, w, NetIntro());
+            g_rcNetHead = { x, hy, x + w, hy + S(32) + (ih > S(22) ? ih : S(22)) };
+        }
     }
     g_rcNetCard = { x, g_rcNetHead.bottom + S(10), x + w, g_rcBar.top - S(12) };
 
@@ -1473,6 +1495,22 @@ void PaintNetCards(HDC dc) {
     }
 }
 
+// Hinweisbalken (Seite Tunnel, Standorthinweis auf Verhalten): Flaeche und Symbol; der Text ist ein STATIC-Feld.
+void PaintNoticeBar(HDC dc, const RECT& bar, bool warn) {
+    FillRound(dc, bar, S(6), warn ? fc::WarnBg : fc::BlueSoft, warn ? fc::WarnBorder : fc::BlueSoft);
+    const int cx = bar.left + S(22), cy = (bar.top + bar.bottom) / 2;
+    const COLORREF ic = warn ? fc::WarnText : fc::Blue;
+    HPEN p = CreatePen(PS_SOLID, S(2) > 1 ? S(2) - 1 : 1, ic);
+    HGDIOBJ op = SelectObject(dc, p), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Ellipse(dc, cx - S(9), cy - S(9), cx + S(9), cy + S(9));
+    if (warn) { MoveToEx(dc, cx, cy - S(5), nullptr); LineTo(dc, cx, cy + S(1)); }
+    else { MoveToEx(dc, cx, cy - S(1), nullptr); LineTo(dc, cx, cy + S(5)); }
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(p);
+    FillDot(dc, cx, warn ? cy + S(4) : cy - S(4), 1, ic);
+}
+
 void PaintMain(HDC dc, const RECT& client) {
     FillRect(dc, &client, g_brBg);
     RECT r;
@@ -1480,21 +1518,7 @@ void PaintMain(HDC dc, const RECT& client) {
         DrawTextIn(dc, g_font, fc::Text2, g_rcIntro,
                    T(L"Klick auf einen Tunnel zeigt, was du damit tun kannst. Die Automatik schaltet die Tunnel selbst; von Hand verbinden gilt bis zum nächsten Netzwechsel."),
                    DT_LEFT | DT_WORDBREAK);
-        if (g_info) {
-            const bool warn = g_info == 1;
-            FillRound(dc, g_rcInfo, S(6), warn ? fc::WarnBg : fc::BlueSoft, warn ? fc::WarnBorder : fc::BlueSoft);
-            const int cx = g_rcInfo.left + S(22), cy = (g_rcInfo.top + g_rcInfo.bottom) / 2;
-            const COLORREF ic = warn ? fc::WarnText : fc::Blue;
-            HPEN p = CreatePen(PS_SOLID, S(2) > 1 ? S(2) - 1 : 1, ic);
-            HGDIOBJ op = SelectObject(dc, p), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            Ellipse(dc, cx - S(9), cy - S(9), cx + S(9), cy + S(9));
-            if (warn) { MoveToEx(dc, cx, cy - S(5), nullptr); LineTo(dc, cx, cy + S(1)); }
-            else { MoveToEx(dc, cx, cy - S(1), nullptr); LineTo(dc, cx, cy + S(5)); }
-            SelectObject(dc, op);
-            SelectObject(dc, ob);
-            DeleteObject(p);
-            FillDot(dc, cx, warn ? cy + S(4) : cy - S(4), 1, ic);
-        }
+        if (g_info) PaintNoticeBar(dc, g_rcInfo, g_info == 1);
         FillRound(dc, g_rcTunCard, S(8), fc::Surface, fc::Border);
         if (g_m.nTun == 0) {
             // Ohne Verbindung zum Dienst sind die Tunnel unbekannt: nicht wie "keine Tunnel" aussehen lassen.
@@ -1561,8 +1585,12 @@ void PaintMain(HDC dc, const RECT& client) {
             FormatBuf(more, _countof(more), T(L"+%d weitere"), g_m.nIf - kNetCards);
             DrawTextIn(dc, g_font, fc::Text2, r, more, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
-        r = { g_rcNetHead.left, g_rcNetHead.top + S(32), g_rcNetHead.right, g_rcNetHead.bottom };
-        DrawTextIn(dc, g_font, fc::Text2, r, NetIntro(), DT_LEFT | DT_WORDBREAK);
+        if (!IsRectEmpty(&g_rcLocBar)) {
+            PaintNoticeBar(dc, g_rcLocBar, true);
+        } else {
+            r = { g_rcNetHead.left, g_rcNetHead.top + S(32), g_rcNetHead.right, g_rcNetHead.bottom };
+            DrawTextIn(dc, g_font, fc::Text2, r, NetIntro(), DT_LEFT | DT_WORDBREAK);
+        }
         PaintNetCards(dc);
     } else {
         FillRound(dc, g_rcLogCard, S(8), fc::Surface, fc::Border);
@@ -1759,6 +1787,8 @@ void CreateMainControls() {
     Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_LEAK);
     Ctl(g_main, WC_BUTTONW, T(L"Sichern …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_BACKUP);
     Ctl(g_main, WC_BUTTONW, T(L"Wiederherstellen …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_RESTORE);
+    Ctl(g_main, L"STATIC", LocationHintText(), SS_LEFT | SS_NOPREFIX, IDC_LOCTEXT);
+    Ctl(g_main, WC_BUTTONW, T(L"Standorteinstellungen öffnen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_LOCATION);
 
     Ctl(g_main, WC_BUTTONW, T(L"In der Ereignisanzeige öffnen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_LOG_OPEN);
     const DWORD lvStyle = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP;
@@ -2091,6 +2121,9 @@ void OnCommand(int id) {
     case IDC_INSTALL:
         RunWgasElevated(g_main, L"install", Op::Install);
         break;
+    case IDC_LOCATION:
+        OpenLocationSettings();
+        break;
     case IDC_CONNECT:
         if (tun && tun->state == static_cast<int>(TState::Running)) SendCommand(L"disconnect");
         else if (tun) { FormatBuf(req, _countof(req), L"connect\t%ls", tun->name); SendCommand(req); }
@@ -2245,6 +2278,44 @@ void OnMainCommand(WPARAM wp, LPARAM lp) {
     if (code == BN_CLICKED) OnCommand(id);
 }
 
+// Stand aus Sicht des Hinweises bei Tunnelwechsel: automatisch nur im Modus auto, ohne Portal-Anmeldung und
+// ohne Captive-Warten (beides hat eigene Hinweise).
+SwitchView CurrentSwitchView() {
+    SwitchView v;
+    v.connected = g_m.connected;
+    v.automatic = StrEq(g_m.mode, L"auto") && g_m.portalLoginLeft <= 0 && !g_m.captive;
+    v.fallback = g_m.fallbackActive;
+    v.seq = g_m.stateSeq;
+    v.target = g_m.target;
+    return v;
+}
+
+// Entprellzeit abgelaufen: Endstand melden, wenn er sich vom zuletzt gemeldeten unterscheidet.
+void OnSwitchNoteTimer() {
+    KillTimer(g_main, TIMER_SWITCHNOTE);
+    if (!SwitchNoteOnTimer(g_switchNote, CurrentSwitchView(), GetTickCount64())) return;
+    if (!GetUserDword(L"NotifySwitch", 1)) return;   // abgeschaltet: Stand trotzdem als gemeldet merken
+    int k = -1;
+    const SwitchReason why = SwitchNoteReason(g_m.cfg, g_m.ifRule, g_m.nIf, g_m.target, k);
+    wchar_t text[256];
+    switch (why) {
+    case SwitchReason::TunnelOn:
+        if (k >= 0) FormatBuf(text, _countof(text), T(L"Tunnel %ls an – %ls"), g_m.target, g_m.ifRule[k]);
+        else FormatBuf(text, _countof(text), T(L"Tunnel %ls an – unbekanntes Netz"), g_m.target);
+        break;
+    case SwitchReason::OffTrusted:
+        FormatBuf(text, _countof(text), T(L"Tunnel aus – %ls (vertrautes Netz)"), g_m.ifRule[k]);
+        break;
+    case SwitchReason::OffNoNetwork:
+        StrCopy(text, _countof(text), T(L"Tunnel aus – kein Netz"));
+        break;
+    default:
+        StrCopy(text, _countof(text), T(L"Tunnel aus – unbekanntes Netz"));
+        break;
+    }
+    ShowBalloon(2, kTitle, text);
+}
+
 // Ergebnis einer Statusabfrage uebernehmen (Fenster-Thread). Gibt r frei.
 void OnStatusResult(StatusResult* r) {
     g_statusInFlight = false;
@@ -2288,6 +2359,18 @@ void OnStatusResult(StatusResult* r) {
     }
     if (!g_m.connected || !g_stateEv[0] || !g_stateEv[1]) SetTimer(g_main, TIMER_RECONNECT, 30000, nullptr);
     else KillTimer(g_main, TIMER_RECONNECT);
+    // Standorthinweis (B5): erst, wenn SSID und BSSID 10 s lang fehlen (nicht beim Verbinden oder Roaming)
+    const ULONGLONG nowMs = GetTickCount64();
+    const bool loc = LocationHintUpdate(g_locTrack, g_m.connected, g_m.connected && WifiNameMissing(g_m.ifs, g_m.nIf), nowMs);
+    if (loc != g_locHint) {
+        g_locHint = loc;
+        if (g_built) Layout();
+    }
+    // Hinweis bei Tunnelwechsel (B4): Ausgangsstand beim Start/Wiederverbinden, danach entprellt (TIMER_SWITCHNOTE)
+    if (SwitchNoteOnStatus(g_switchNote, CurrentSwitchView(), nowMs))
+        SetTimer(g_main, TIMER_SWITCHNOTE, static_cast<UINT>(g_switchNote.dueMs > nowMs ? g_switchNote.dueMs - nowMs : 1), nullptr);
+    else if (!g_switchNote.pending)
+        KillTimer(g_main, TIMER_SWITCHNOTE);
     if (MainVisible()) UpdateUi();   // unsichtbar/minimiert: ShowMain bzw. Wiederherstellen holt es nach
     UpdateTray(NIM_MODIFY);
     FlyoutUpdate();
@@ -2509,6 +2592,11 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetBkColor(dc, g_info == 1 ? fc::WarnBg : fc::BlueSoft);
             return reinterpret_cast<LRESULT>(g_info == 1 ? g_brWarn : g_brInfo);
         }
+        if (id == IDC_LOCTEXT) {
+            SetTextColor(dc, fc::WarnText);
+            SetBkColor(dc, fc::WarnBg);
+            return reinterpret_cast<LRESULT>(g_brWarn);
+        }
         SetTextColor(dc, id == IDC_F_HINT && g_ruleErr[0] ? fc::Orange : id == IDC_F_HINT ? fc::Text2 : fc::Text);
         SetBkColor(dc, OnCard(id) ? fc::Surface : fc::Bg);
         return reinterpret_cast<LRESULT>(OnCard(id) ? g_brSurface : g_brBg);
@@ -2544,6 +2632,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == TIMER_UPDATE) OnUpdateTimer();
         else if (wp == TIMER_PENDING) OnPendingTimer();
         else if (wp == TIMER_ORPHAN) DeleteOrphanTmp();
+        else if (wp == TIMER_SWITCHNOTE) OnSwitchNoteTimer();
         else if (wp == TIMER_PORTAL) {   // Countdown im Flyout; abgelaufen: Ende beim Dienst abfragen
             if (!PortalLoginActive()) KillTimer(hwnd, TIMER_PORTAL);
             else if (PortalLoginLeft() == 0) Refresh();
@@ -2834,6 +2923,16 @@ const TunInfo* FindTun(const wchar_t* name) {
 bool CommandBusy() { return g_cmdBusy; }
 bool StatusKnown() { return g_haveStatus; }
 
+bool LocationHintActive() { return g_locHint; }
+
+const wchar_t* LocationHintText() {
+    return T(L"WLAN-Name nicht lesbar – vermutlich ist der Standortzugriff in Windows aus. WLAN-Regeln greifen dann nicht.");
+}
+
+void OpenLocationSettings() {
+    ShellExecuteW(g_main, L"open", L"ms-settings:privacy-location", nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 bool PortalLoginActive() { return g_m.connected && g_portalDeadline != 0; }
 
 int PortalLoginLeft() {
@@ -3020,6 +3119,8 @@ void TrayMenu(HWND owner, const POINT* at) {
     AppendMenuW(theme, MF_STRING | (tm == 1 ? MF_CHECKED : 0), ID_TRAY_THEME_LIGHT, T(L"Hell"));
     AppendMenuW(theme, MF_STRING | (tm == 2 ? MF_CHECKED : 0), ID_TRAY_THEME_DARK, T(L"Dunkel"));
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(theme), T(L"Design"));
+    AppendMenuW(menu, MF_STRING | (GetUserDword(L"NotifySwitch", 1) ? MF_CHECKED : 0), ID_TRAY_NOTIFY_SWITCH,
+                T(L"Benachrichtigung bei Tunnelwechsel"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     if (g_upd.available) {
         wchar_t item[96];
@@ -3073,6 +3174,7 @@ void OnTrayCommand(UINT id) {
     case ID_TRAY_LANG_EN:        ChangeLanguage(L"en"); break;
     case ID_TRAY_UPDATE_CHECK:   StartUpdateCheck(true); break;
     case ID_TRAY_UPDATE_AUTO:    if (!SetUserDword(L"AutoUpdateCheck", AutoUpdateEnabled() ? 0 : 1)) SettingNotSaved(); break;
+    case ID_TRAY_NOTIFY_SWITCH:  if (!SetUserDword(L"NotifySwitch", GetUserDword(L"NotifySwitch", 1) ? 0 : 1)) SettingNotSaved(); break;
     case ID_TRAY_UPDATE_INSTALL: ShowUpdateDialog(); break;
     case ID_TRAY_ABOUT:          ShowAbout(); break;
     case ID_TRAY_WG_DOWNLOAD:    OpenWireGuardDownload(); break;

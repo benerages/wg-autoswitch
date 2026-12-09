@@ -336,6 +336,43 @@ static void TestParseStatusHealth() {
     CHECK(!m.fallbackActive && m.fallbackFrom[0] == 0);
 }
 
+// B4/B5: Grund des Tunnelwechsels und Standorthinweis aus einer echten Statusantwort (IF- und RULE-Zeilen).
+static void TestParseStatusSwitchNote() {
+    wchar_t buf[2048];
+    StatusModel m;
+    ZeroBytes(&m, sizeof m);
+    // WLAN ohne SSID und BSSID (Standortzugriff aus), LAN mit Regel "office" -> wg-office
+    StrCopy(buf, _countof(buf),
+            L"V\t2\nSEQ\t7\nSVC\tauto\t0\t\nCFG\t1\t\nOPT\t2500\t0\t0\twg-home\n"
+            L"TARGET\twg-office\t0\t0\t0\n"
+            L"IF\t2\tWLAN\t00:11:22:33:44:55\t\t\t\t\n"
+            L"IF\t1\tEthernet\taa:bb:cc:dd:ee:ff\tcorp.example\t\t\toffice\n"
+            L"RULE\thome\t2\tMeinWLAN\t\t00:11:22:33:44:55\t\tnone\n"
+            L"RULE\toffice\t-1\t\t\taa:bb:cc:dd:ee:ff\tcorp.example\twg-office\n");
+    ParseStatus(buf, m);
+    CHECK(m.nIf == 2 && m.ifs[0].kind == IfKind::Wifi && !m.ifs[0].hasSsid && !m.ifs[0].hasBssid);
+    CHECK(WifiNameMissing(m.ifs, m.nIf));
+    int k = -1;
+    CHECK(SwitchNoteReason(m.cfg, m.ifRule, m.nIf, m.target, k) == SwitchReason::TunnelOn && k == 1);
+    CHECK(StrEq(m.ifRule[k], L"office"));
+
+    // WLAN mit SSID (Regel home, vertraut): kein Hinweis, Tunnel aus mit Regelname
+    StrCopy(buf, _countof(buf),
+            L"V\t2\nSVC\tauto\t0\t\nCFG\t1\t\nOPT\t2500\t0\t0\twg-home\n"
+            L"TARGET\t\t0\t0\t0\n"
+            L"IF\t2\tWLAN\t00:11:22:33:44:55\t\tMeinWLAN\t02:00:00:00:00:09\thome\n"
+            L"RULE\thome\t2\tMeinWLAN\t\t00:11:22:33:44:55\t\tnone\n");
+    ParseStatus(buf, m);
+    CHECK(!WifiNameMissing(m.ifs, m.nIf));
+    CHECK(SwitchNoteReason(m.cfg, m.ifRule, m.nIf, m.target, k) == SwitchReason::OffTrusted && k == 0);
+
+    // kein Netz
+    StrCopy(buf, _countof(buf), L"V\t2\nSVC\tauto\t0\t\nTARGET\t\t0\t0\t0\n");
+    ParseStatus(buf, m);
+    CHECK(!WifiNameMissing(m.ifs, m.nIf));
+    CHECK(SwitchNoteReason(m.cfg, m.ifRule, m.nIf, m.target, k) == SwitchReason::OffNoNetwork);
+}
+
 // B2: GUARD <aktiv> <modus> <seq> <ereignis>.
 static void TestParseStatusGuard() {
     wchar_t buf[512];
@@ -1001,6 +1038,7 @@ int main() {
     TestParseStatusPortalLogin();
     TestParseStatusHealth();
     TestParseStatusGuard();
+    TestParseStatusSwitchNote();
     TestReleaseJsonValid();
     TestReleaseJsonForeignZipSameArch();
     TestReleaseJsonOnlyForeign();
