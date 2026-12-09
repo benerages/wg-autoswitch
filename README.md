@@ -86,7 +86,7 @@ winget install benerages.WgAutoSwitch
 
 ### Update
 
-- Tray menu › **Install update …**: downloads the installer for your device, checks its signature and checksum (see [Release signing](#release-signing)) and installs it after one UAC prompt. The tray app restarts by itself.
+- Tray menu › **Install update …**: downloads the installer for your device, checks its signature and checksum (see [Release signing](#release-signing)) and installs it after one UAC prompt. While it installs, the tray icon says so; afterwards the tray app restarts by itself and a notification shows the new version.
 - Or `winget upgrade benerages.WgAutoSwitch`, or run the new installer.
 
 Configuration, rules and tunnels in `%ProgramData%\WgAutoSwitch` are kept.

@@ -415,6 +415,7 @@ void UpdateTray(DWORD action) {
         }
     }
     if (g_updDownloading) Appendf(tip, _countof(tip), L"\n%ls", T(L"Update wird heruntergeladen …"));
+    else if (UpdateRunning()) Appendf(tip, _countof(tip), L"\n%ls", T(L"Update wird installiert …"));
     g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
     g_nid.hIcon = TrayIcon(icon);
     StrCopy(g_nid.szTip, _countof(g_nid.szTip), tip);
@@ -591,7 +592,7 @@ void StartUpdateCheck(bool manual) {
 }
 
 void StartUpdateInstall() {
-    if (g_updDownloading) return;
+    if (g_updDownloading || UpdateRunning()) return;
     if (!FileExists(g_paths.exe)) {
         Msg(g_main, T(L"Für Updates muss WG-AutoSwitch installiert sein (Dienst installieren)."), MB_ICONWARNING);
         return;
@@ -613,7 +614,7 @@ void StartUpdateInstall() {
 }
 
 void ShowUpdateDialog() {
-    if (!g_upd.available) return;
+    if (!g_upd.available || g_updDownloading || UpdateRunning()) return;
     wchar_t ver[24], notes[620], text[1600];
     FormatBuf(ver, _countof(ver), L"%u.%u.%u", g_upd.version[0], g_upd.version[1], g_upd.version[2]);
     StrCopy(notes, 600, g_upd.notes);
@@ -713,7 +714,32 @@ void OnUpdateDownloaded(DWORD e) {
         Msg(g_main, text, MB_ICONERROR);
         return;
     }
-    RunWgasElevated(g_main, params, Op::Update, g_updDir);   // raeumt den Ordner bei einem Fehler selbst auf
+    // raeumt den Ordner bei einem Fehler selbst auf
+    if (!RunWgasElevated(g_main, params, Op::Update, g_updDir)) return;
+    // Laeuft: Tooltip zeigt die Installation, das Tray-Menue sperrt "Update installieren" (UpdateRunning).
+    // Nach Erfolg startet OnElevatedFinished die neue Oberflaeche; bei einem Fehler meldet sich wgas.exe
+    // selbst (--gui), und OnElevatedFinished stellt den normalen Tooltip wieder her.
+    UpdateTray(NIM_MODIFY);
+    wchar_t ver[24], info[128];
+    FormatBuf(ver, _countof(ver), L"%u.%u.%u", g_upd.version[0], g_upd.version[1], g_upd.version[2]);
+    FormatBuf(info, _countof(info), T(L"Update auf %ls wird installiert …"), ver);
+    ShowBalloon(0, kTitle, info);
+}
+
+// Erster Start nach einem Update: Hinweis mit der neuen Version. Die zuletzt gestartete Version steht
+// in HKCU (LastRunVersion) und wird bei jedem Start aktualisiert; beim allerersten Start kein Hinweis.
+void NoteVersionChange() {
+    wchar_t last[32] = L"";
+    DWORD cb = sizeof last;
+    const bool haveLast = RegGetValueW(HKEY_CURRENT_USER, kUserKey, L"LastRunVersion", RRF_RT_REG_SZ, nullptr, last, &cb) == ERROR_SUCCESS;
+    if (!StrEq(last, WGAS_VERSION_WSTR))
+        SetUserValue(L"LastRunVersion", REG_SZ, WGAS_VERSION_WSTR, static_cast<DWORD>(sizeof(WGAS_VERSION_WSTR)));
+    unsigned prev[3], cur[3];
+    CurrentVersion(cur);
+    if (!haveLast || !ParseVersion(last, prev) || CompareVersion(prev, cur) >= 0) return;
+    wchar_t info[128];
+    FormatBuf(info, _countof(info), T(L"WG-AutoSwitch wurde auf %ls aktualisiert."), WGAS_VERSION_WSTR);
+    ShowBalloon(0, kTitle, info);
 }
 
 void OnUpdateTimer() {
@@ -2087,6 +2113,7 @@ void OnElevatedFinished(Pending* p) {
         RestartGui(g_paths.guiExe);
         return;
     }
+    if (op == Op::Update) UpdateTray(NIM_MODIFY);   // Fehler (meldet wgas.exe selbst): normaler Tooltip
     if (code == 0 && op == Op::Install) {
         // Autostart und Oberflaeche aus dem Programmordner statt aus dem entpackten Download-Ordner.
         if (AutostartEnabled() && !SetAutostart(true)) SettingNotSaved();
@@ -2419,6 +2446,7 @@ int RunMain(bool startHidden) {
     SetUpdateCancelEvent(g_quitEv);
     if (g_quitEv && g_statusWake) g_statusThread = CreateThread(nullptr, 0, StatusThread, nullptr, 0, nullptr);
     UpdateTray(NIM_ADD);
+    NoteVersionChange();
     // Schliesst ein Installer die Oberflaeche ueber den Restart Manager, startet er sie danach wieder (nur Tray).
     RegisterApplicationRestart(L"--tray", RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT);
     Refresh();
@@ -2737,7 +2765,7 @@ void TrayMenu(HWND owner, const POINT* at) {
     if (g_upd.available) {
         wchar_t item[96];
         FormatBuf(item, _countof(item), T(L"Update auf %ls installieren …"), g_upd.tag);
-        AppendMenuW(menu, MF_STRING | (g_updDownloading ? MF_GRAYED : 0), ID_TRAY_UPDATE_INSTALL, item);
+        AppendMenuW(menu, MF_STRING | (g_updDownloading || UpdateRunning() ? MF_GRAYED : 0), ID_TRAY_UPDATE_INSTALL, item);
     }
     AppendMenuW(menu, MF_STRING | (g_updChecking ? MF_GRAYED : 0), ID_TRAY_UPDATE_CHECK, T(L"Nach Updates suchen"));
     AppendMenuW(menu, MF_STRING | (AutoUpdateEnabled() ? MF_CHECKED : 0), ID_TRAY_UPDATE_AUTO, T(L"Automatisch nach Updates suchen"));
