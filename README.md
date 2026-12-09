@@ -91,7 +91,7 @@ winget install benerages.WgAutoSwitch
 
 Configuration, rules and tunnels in `%ProgramData%\WgAutoSwitch` are kept.
 
-**Coming from 1.6.x or older:** these versions only accept updates signed by the SignPath Foundation, which never happened, so their *Install update …* cannot install 1.7.0. Install 1.7.0 once by hand with the installer (or winget); it takes over the existing installation, including tunnels and rules. Later updates then work from the tray menu.
+**Coming from 1.6.x or older:** these versions only accept updates signed by the SignPath Foundation, which never happened, so their *Install update …* cannot install 1.7.0 or newer. Install the current version once by hand with the installer (or winget); it takes over the existing installation, including tunnels and rules. Later updates then work from the tray menu.
 
 ### Uninstall
 

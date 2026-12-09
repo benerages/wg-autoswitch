@@ -15,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 $id = 'benerages.WgAutoSwitch'
 $repo = 'https://github.com/benerages/wg-autoswitch'
 $upgradeCode = '{FEBE0393-7E5F-42F5-8D1D-844FC6AE184D}'   # packaging/msi/WgAutoSwitch.wxs
-$schema = '1.12.0'
+$schema = '1.28.0'
 
 function Get-MsiProperty([string] $Path, [string] $Name) {
     $installer = New-Object -ComObject WindowsInstaller.Installer

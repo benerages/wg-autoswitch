@@ -82,8 +82,9 @@ Update
   Tray menu > "Install update ...": checks the release signature and the
   checksum, then installs the new version after one UAC prompt.
   Or: winget upgrade benerages.WgAutoSwitch, or run the new .msi.
-  From version 1.6.x or older: install 1.7.0 once with the .msi (or winget);
-  it takes over the existing installation. Your tunnels and rules are kept.
+  From version 1.6.x or older: install the current version (1.7.0 or
+  newer) once with the .msi (or winget); it takes over the existing
+  installation. Your tunnels and rules are kept.
 
 Uninstall
   Installed with the .msi or winget: Settings > Apps > Installed apps >
@@ -192,9 +193,9 @@ Update
   und die Prüfsumme und installiert die neue Version nach einer
   UAC-Abfrage. Oder: winget upgrade benerages.WgAutoSwitch, oder die neue
   .msi ausführen.
-  Ab Version 1.6.x oder älter: 1.7.0 einmal mit der .msi (oder winget)
-  installieren; sie übernimmt die bestehende Installation. Tunnel und
-  Regeln bleiben erhalten.
+  Ab Version 1.6.x oder älter: die aktuelle Version (ab 1.7.0) einmal
+  mit der .msi (oder winget) installieren; sie übernimmt die bestehende
+  Installation. Tunnel und Regeln bleiben erhalten.
 
 Deinstallation
   Mit der .msi oder winget installiert: Einstellungen > Apps > Installierte
