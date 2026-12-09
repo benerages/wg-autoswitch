@@ -86,6 +86,12 @@ struct Pending {
     wchar_t tmp[MAX_PATH];
 };
 Pending g_pending[4];
+
+bool UpdateRunning() {
+    for (const Pending& p : g_pending)
+        if (p.process && p.op == Op::Update) return true;
+    return false;
+}
 // Temporaere config.ini eines setconfig-Laufs, dessen Ende nicht ueberwacht werden kann: wird nach
 // TIMER_ORPHAN (der Prozess liest die Datei gleich nach dem Start) oder beim Beenden geloescht.
 wchar_t g_orphanTmp[MAX_PATH];
@@ -2291,8 +2297,21 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_ELEVDONE:
         OnElevatedFinished(reinterpret_cast<Pending*>(wp));
         return 0;
+    case WM_SYSCOMMAND:
+        // Schliessen durch den Benutzer (X, Alt+F4, Taskleiste): nur ausblenden, das Tray-Symbol bleibt.
+        if ((wp & 0xFFF0) == SC_CLOSE) { HideMain(); return 0; }
+        break;
     case WM_CLOSE:
-        HideMain();
+        // Direkt gesendet (Installer, taskkill ohne /f): wirklich beenden.
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_QUERYENDSESSION:
+        // Restart Manager (ENDSESSION_CLOSEAPP) waehrend eines eigenen Updates: ablehnen - diese Oberflaeche
+        // wartet auf dessen Ende und startet danach die neue Version.
+        return ((lp & ENDSESSION_CLOSEAPP) && UpdateRunning()) ? FALSE : TRUE;
+    case WM_ENDSESSION:
+        // Abmelden oder Restart Manager: beenden, sonst wartet ein Installer auf uns.
+        if (wp) DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
         StopBackgroundThreads();
@@ -2394,6 +2413,8 @@ int RunMain(bool startHidden) {
     SetUpdateCancelEvent(g_quitEv);
     if (g_quitEv && g_statusWake) g_statusThread = CreateThread(nullptr, 0, StatusThread, nullptr, 0, nullptr);
     UpdateTray(NIM_ADD);
+    // Schliesst ein Installer die Oberflaeche ueber den Restart Manager, startet er sie danach wieder (nur Tray).
+    RegisterApplicationRestart(L"--tray", RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT);
     Refresh();
     if (!startHidden) ShowMain();
     CheckWireGuardOnStart();
