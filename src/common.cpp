@@ -965,7 +965,9 @@ void QueryWlan(HANDLE& wlan, const NET_LUID& luid, IfInfo& f) {
 bool CollectInterfaces(const Config* cfg, Snapshot& s) {
     s.ok = false;
     s.n = 0;
-    const ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    // Kein GAA_FLAG_SKIP_DNS_SERVER: damit bleibt DnsSuffix leer, wenn das Netz den Suffix nur per
+    // IPv6-Router-Advertisement (DNSSL, RFC 8106) statt per DHCPv4-Option 15 verteilt.
+    const ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     HANDLE heap = GetProcessHeap();
     ULONG size = 24 * 1024;
     IP_ADAPTER_ADDRESSES* buf = nullptr;
