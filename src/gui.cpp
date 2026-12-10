@@ -1666,7 +1666,8 @@ void Layout() {
     Move(IDC_DEFAULT, x + w - S(16) - S(190), defY, S(190), S(240));
     Move(IDC_DEFLBL, x + w - S(16) - S(190) - S(10) - S(130), defY, S(130), fh);
     const int cy = g_rcDefCard.bottom + S(12), ch = g_rcBar.top - S(12) - cy;
-    const int lw = w * 2 / 5 > S(380) ? w * 2 / 5 : S(380);
+    // Liste mindestens so breit, dass "Neue Regel" und "Aus aktuellem Netz" passen; der Rest bleibt den Feldern
+    const int lw = w * 2 / 5 > S(340) ? w * 2 / 5 : S(340);
     g_rcListCard = { x, cy, x + lw, cy + ch };
     g_rcDetail = { x + lw + S(12), cy, x + w, cy + ch };
     const int lh = S(36);
@@ -1682,7 +1683,22 @@ void Layout() {
     const int dx = g_rcDetail.left + S(18), dw = g_rcDetail.right - g_rcDetail.left - S(36);
     const int labels[] = { IDC_L_NAME, IDC_L_TYPE, IDC_L_SSID, IDC_L_BSSID, IDC_L_MAC, IDC_L_DNS, IDC_L_TUNNEL };
     const int fields[] = { IDC_F_NAME, IDC_F_TYPE, IDC_F_SSID, IDC_F_BSSID, IDC_F_MAC, IDC_F_DNS, IDC_F_TUNNEL };
-    const int lblW = S(170);
+    // Beschriftungsspalte nach dem laengsten Text (Sprache), damit die Felder in schmalen Fenstern breit bleiben
+    int lblW = S(100);
+    {
+        HDC dc = GetDC(nullptr);
+        HGDIOBJ of = SelectObject(dc, g_font);
+        for (int i = 0; i < 7; ++i) {
+            wchar_t t[64];
+            const int n = GetWindowTextW(Item(labels[i]), t, _countof(t));
+            SIZE sz = { 0, 0 };
+            if (n > 0) GetTextExtentPoint32W(dc, t, n, &sz);
+            if (static_cast<int>(sz.cx) + S(16) > lblW) lblW = static_cast<int>(sz.cx) + S(16);
+        }
+        SelectObject(dc, of);
+        ReleaseDC(nullptr, dc);
+        if (lblW > S(170)) lblW = S(170);
+    }
     int fy = cy + S(64);
     for (int i = 0; i < 7; ++i) {
         // Beschriftung so hoch wie das Feld (SS_CENTERIMAGE): gemeinsame senkrechte Mitte
