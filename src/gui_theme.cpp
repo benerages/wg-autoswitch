@@ -276,7 +276,7 @@ BOOL CALLBACK ThemeChildProc(HWND h, LPARAM) {
     wchar_t cls[32];
     GetClassNameW(h, cls, _countof(cls));
     const bool dark = g_darkUi;
-    if (StrIEq(cls, L"Button") || StrIEq(cls, L"ListBox")) {
+    if (StrIEq(cls, L"Button") || StrIEq(cls, L"ListBox") || StrIEq(cls, L"ScrollBar")) {
         SetWindowTheme(h, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
     } else if (StrIEq(cls, L"Edit") || StrIEq(cls, L"ComboBox")) {
         SetWindowTheme(h, dark ? L"DarkMode_CFD" : nullptr, nullptr);

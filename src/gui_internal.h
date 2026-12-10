@@ -56,6 +56,7 @@ enum : int {
     IDF_TUN0 = 420,   // IDF_TUN0 .. IDF_TUN0 + kFlyMaxTun - 1
     IDC_NAV_TUN = 500, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG, IDC_DISCARD, IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN,
     IDC_TILE, IDC_HEAD,
+    IDC_OPTSCROLL,   // Verhalten: senkrechte Bildlaufleiste, nur wenn der Inhalt nicht passt
 };
 
 enum : UINT {

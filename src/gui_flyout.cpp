@@ -156,6 +156,7 @@ void FlyoutLayout() {
             EnableWindow(GetDlgItem(g_flyout, ids[i]), !g_fs.busy);
             px -= FS(6);
         }
+        g_rcPause.right = px - FS(2);   // Beschriftung endet 8 vor dem ersten Knopf (nicht darunter)
         y += ph + gap;
     } else {
         SetRectEmpty(&g_rcPause);
@@ -371,7 +372,7 @@ void PaintFlyout(HDC dc, const RECT& client) {
     }
 
     if (!IsRectEmpty(&g_rcPause)) {
-        r = { g_rcPause.left, g_rcPause.top, g_rcPause.left + FS(150), g_rcPause.bottom };
+        r = g_rcPause;
         DrawTextIn(dc, g_ffNormal, fc::Text2, r, T(L"Automatik pausieren"), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 

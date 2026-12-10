@@ -128,6 +128,26 @@ RECT    g_rcBackupCard;               // Verhalten: Abschnitt "Sicherung" unter 
 constexpr int kBackupBtnW = 120, kRestoreBtnW = 170;   // unskaliert
 RECT    g_rcLocBar;                   // Verhalten: Hinweisbalken "WLAN-Name nicht lesbar" (leer = keiner)
 constexpr int kLocBtnW = 220;         // "Standorteinstellungen oeffnen" (unskaliert)
+// Alle Masse unskaliert (DIP).
+constexpr int kFieldH     = 30;       // Eingabefelder und geschlossene Auswahllisten: gleiche Hoehe
+constexpr int kComboItemH = 24;       // Eintraege der aufgeklappten Auswahlliste
+constexpr int kNetCardH   = 176;      // Karte unter "Aktuelles Netz" mit allen Zeilen
+constexpr int kDebW = 70, kSecW = 80, kFallbackW = 170;   // Verhalten: Wartezeit, "Sekunden", Ersatztunnel
+// Breite des Steuerelements rechts in jeder Zeile der Seite Verhalten (Kontrollkaestchen 24).
+constexpr int kOptCtlW[kOptRows] = { 24, 24, kDebW + 8 + kSecW, 24, kFallbackW, kLeakComboW };
+
+// Seite Verhalten rollt senkrecht, wenn ihr Inhalt nicht zwischen Kopf und Leiste passt. Steuerelemente, die
+// nicht ganz im sichtbaren Bereich liegen, sind ausgeblendet (g_optInView); ShowOptControls entscheidet allein
+// ueber ihre Sichtbarkeit (Seite, Standorthinweis, Bildlauf).
+RECT    g_rcOptView;                  // sichtbarer Bereich (unter dem Kopf, ueber der Leiste)
+int     g_optScroll;                  // Bildlaufposition in Pixeln (0 = oben)
+int     g_optMax;                     // groesste Bildlaufposition (0 = alles passt)
+int     g_wheelRem;                   // Mausrad: Rest unterhalb eines Pixels (in 1/WHEEL_DELTA)
+constexpr int kOptPageIds[] = { IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_HEALTH, IDC_FALLBACK, IDC_LEAK,
+                                IDC_BACKUP, IDC_RESTORE, IDC_LOCTEXT, IDC_LOCATION };
+constexpr int kOptPageN = static_cast<int>(sizeof kOptPageIds / sizeof kOptPageIds[0]);
+bool    g_optInView[kOptPageN];       // Steuerelement liegt ganz im sichtbaren Bereich
+RECT    g_optCtlRc[kOptPageN];        // sichtbare Flaeche (Auswahllisten geschlossen) in Fensterkoordinaten
 
 const int kTunnelIds[] = { IDC_IMPORT, IDC_CLIP, IDC_TUNLIST };
 const int kTunActIds[] = { IDC_CONNECT, IDC_EDIT, IDC_REMOVE };
@@ -345,6 +365,17 @@ void LoadRuleFields(bool force);
 void Layout();
 void PositionTunActions();
 void SelectRule(int i);
+void ShowOptControls();
+
+// Gateway-MAC und BSSID: eingetippte Werte in Festbreitenschrift, das leere Feld (Platzhalter "beliebig") aber in
+// der normalen Schrift wie die anderen Felder - der Platzhalter verwendet immer die Schrift des Feldes.
+void SyncMacFont(int id) {
+    HWND e = GetDlgItem(g_main, id);
+    if (!e) return;
+    HFONT want = GetWindowTextLengthW(e) > 0 ? g_mono : g_font;
+    if (reinterpret_cast<HFONT>(SendMessageW(e, WM_GETFONT, 0, 0)) != want)
+        SendMessageW(e, WM_SETFONT, reinterpret_cast<WPARAM>(want), TRUE);
+}
 
 DWORD WINAPI CmdThread(LPVOID param) {
     CmdWork* w = static_cast<CmdWork*>(param);
@@ -955,8 +986,13 @@ void ShowPage(int page) {
     const bool detail = page == 1 && g_ruleSel >= 0 && g_ruleSel < g_edit.ruleCount;
     for (int id : kDetailIds) ShowWindow(Item(id), detail ? SW_SHOW : SW_HIDE);
     ShowWindow(Item(IDC_F_HINT), page == 1 ? SW_SHOW : SW_HIDE);
-    for (int id : kOptIds) ShowWindow(Item(id), page == 2 ? SW_SHOW : SW_HIDE);
-    for (int id : kBackupIds) ShowWindow(Item(id), page == 2 ? SW_SHOW : SW_HIDE);
+    // Seite Verhalten: Seitenwechsel beginnt oben; Sichtbarkeit haengt dort auch vom Bildlauf ab
+    if (g_optScroll) {
+        g_optScroll = 0;
+        g_wheelRem = 0;
+        Layout();
+    }
+    ShowOptControls();
     for (int id : kLogIds) ShowWindow(Item(id), page == 3 ? SW_SHOW : SW_HIDE);
     const wchar_t* heads[] = { T(L"Tunnel"), T(L"Regeln"), T(L"Verhalten"), T(L"Protokoll") };
     SetWindowTextW(Item(IDC_HEAD), heads[page]);
@@ -1140,6 +1176,8 @@ void LoadRuleFields(bool force) {
         mac[0] = 0;
         if (r.hasMac) MacToStr(r.gwMac, mac, _countof(mac));
         SetTextIfChanged(Item(IDC_F_MAC), mac);
+        SyncMacFont(IDC_F_BSSID);
+        SyncMacFont(IDC_F_MAC);
         SetTextIfChanged(Item(IDC_F_DNS), r.hasDns ? r.dnsSuffix : L"");
         FillTunnelChoices(Item(IDC_F_TUNNEL), g_edit, true, r.tunnel >= 0 ? g_edit.tunnels[r.tunnel] : nullptr);
         Rule tmp;
@@ -1186,8 +1224,7 @@ void UpdateButtons() {
     const bool info = g_page == 0 && g_info != 0;
     ShowWindow(Item(IDC_STATUS), info ? SW_SHOW : SW_HIDE);
     ShowWindow(Item(IDC_INSTALL), (info && g_haveStatus && WireGuardInstalled() && !g_m.installed) ? SW_SHOW : SW_HIDE);
-    const bool loc = g_page == 2 && g_locHint;
-    for (int id : kLocIds) ShowWindow(Item(id), loc ? SW_SHOW : SW_HIDE);
+    ShowOptControls();   // u. a. Standorthinweis (nur auf der Seite Verhalten)
     const bool autoBtn = info && conn && !StrEq(g_m.mode, L"auto");
     ShowWindow(Item(IDC_AUTO), autoBtn ? SW_SHOW : SW_HIDE);
     SetTextIfChanged(Item(IDC_AUTO), g_cmdBusy ? T(L"Schaltet …")
@@ -1254,8 +1291,13 @@ void UpdateUi() {
         info = 2;
         Appendf(s, _countof(s), T(L"Regelkonflikt zwischen Netzen – der Standardtunnel schützt dich."));
     }
+    // Hoehe des Hinweisbalkens folgt dem Text (Layout): bei neuem Text neu anordnen
+    wchar_t old[1200];
+    old[0] = 0;
+    GetWindowTextW(Item(IDC_STATUS), old, _countof(old));
+    const bool textChanged = wcscmp(old, s) != 0;
     SetTextIfChanged(Item(IDC_STATUS), s);
-    if (info != g_info) { g_info = info; Layout(); }
+    if (info != g_info || (info && textChanged)) { g_info = info; Layout(); }
 
     FlyState fs;
     BuildFlyState(fs);
@@ -1294,9 +1336,280 @@ const wchar_t* NetIntro() {
     return T(L"Diese Merkmale vergleicht der Dienst mit deinen Regeln. «Aus aktuellem Netz» übernimmt sie in eine neue Regel.");
 }
 const wchar_t* DefCardSub() { return T(L"Mobilfunk, Hotspots, offenes WLAN und jedes Netz ohne passende Regel"); }
-int OptDescWidth(int w) { return w - S(18) - S(190); }
+// Beschreibung einer Zeile der Seite Verhalten: vom linken Rand (18) bis vor das Steuerelement der Zeile
+// (Abstand 16, rechter Rand 18). Layout und Zeichnen verwenden dieselbe Breite, damit umbrochener Text die
+// Zeile hoeher macht statt unter das Steuerelement zu laufen.
+int OptDescWidth(int w, int i) { return w - S(18) - S(16) - S(kOptCtlW[i]) - S(18); }
 int LocTextWidth(int w) { return w - S(44) - S(kLocBtnW) - S(28); }
 int DefSubWidth(int w) { return w - S(18) - S(370); }
+
+int OptIndex(int id) {
+    for (int k = 0; k < kOptPageN; ++k)
+        if (kOptPageIds[k] == id) return k;
+    return -1;
+}
+
+// Steuerelement k gehoert zur angezeigten Seite (unabhaengig vom Bildlauf).
+bool OptWanted(int k) {
+    if (g_page != 2 || k < 0 || k >= kOptPageN) return false;
+    for (int id : kLocIds)
+        if (id == kOptPageIds[k]) return g_locHint;
+    return true;
+}
+
+// Durch den Bildlauf ausgeblendet: gehoert zur Seite, liegt aber nicht ganz im sichtbaren Bereich.
+bool OptScrolledOut(int k) { return OptWanted(k) && !g_optInView[k]; }
+
+void ShowOptControls() {
+    for (int k = 0; k < kOptPageN; ++k)
+        ShowWindow(Item(kOptPageIds[k]), OptWanted(k) && g_optInView[k] ? SW_SHOW : SW_HIDE);
+    ShowWindow(Item(IDC_OPTSCROLL), g_page == 2 && g_optMax > 0 ? SW_SHOW : SW_HIDE);
+}
+
+// Geschlossene Auswahlliste genau h Pixel hoch (wie die Eingabefelder). Die Fensterhoehe ist die mit
+// CB_SETITEMHEIGHT(-1) gesetzte Hoehe des Auswahlfelds plus Rahmen (ueblich 6); der Rahmen wird nachgemessen statt
+// angenommen. CB_GETITEMHEIGHT(-1) taugt dafuer nicht: es liefert nicht immer den gesetzten Wert zurueck.
+void FitCombo(HWND cb, int h) {
+    if (!cb) return;
+    const int item = S(kComboItemH);
+    if (SendMessageW(cb, CB_GETITEMHEIGHT, 0, 0) != item) SendMessageW(cb, CB_SETITEMHEIGHT, 0, static_cast<LPARAM>(item));
+    RECT wr;
+    if (!GetWindowRect(cb, &wr) || wr.bottom - wr.top == h) return;
+    int field = h - 6;
+    for (int pass = 0; pass < 3 && field > 0; ++pass) {
+        SendMessageW(cb, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), static_cast<LPARAM>(field));
+        if (!GetWindowRect(cb, &wr)) return;
+        const int cur = static_cast<int>(wr.bottom - wr.top);
+        if (cur == h) return;
+        field += h - cur;
+    }
+}
+
+void FitCombos() {
+    const int ids[] = { IDC_DEFAULT, IDC_F_TYPE, IDC_F_TUNNEL, IDC_FALLBACK, IDC_LEAK };
+    for (int id : ids) FitCombo(Item(id), S(kFieldH));
+}
+
+// Seite Verhalten (Zeilen, Sicherung, "Aktuelles Netz"): rollt zwischen Kopf (g_rcHead) und Leiste (g_rcBar).
+// Alle Flaechen und Steuerelemente in Fensterkoordinaten, um g_optScroll nach oben verschoben.
+void LayoutOptions() {
+    const int x = g_rcHead.left, w = g_rcHead.right - g_rcHead.left;
+    const int y0 = g_rcHead.bottom + S(10);
+    const int bh = S(32), fh = S(kFieldH);
+
+    // 1. Flaechen ohne Bildlauf
+    int oy = y0;
+    for (int i = 0; i < kOptRows; ++i) {
+        const int dw = OptDescWidth(w, i);
+        const int dh = dw > 0 ? TextHeight(g_fontSmall, dw, OptDesc(i)) : 0;
+        const int rh = S(34) + dh + S(12);
+        g_rcOptRows[i] = { x, oy, x + w, oy + (rh > S(68) ? rh : S(68)) };
+        oy = g_rcOptRows[i].bottom;
+    }
+    g_rcOptCard = { x, y0, x + w, oy };
+    {
+        const int bdw = BackupDescWidth(w);
+        const int bdh = bdw > 0 ? TextHeight(g_fontSmall, bdw, BackupDesc()) : 0;
+        const int bh2 = S(34) + bdh + S(12);
+        const int by = g_rcOptCard.bottom + S(12);
+        g_rcBackupCard = { x, by, x + w, by + (bh2 > S(68) ? bh2 : S(68)) };
+    }
+    const int hy = g_rcBackupCard.bottom + S(18);
+    const int locW = LocTextWidth(w);
+    int locH = 0;
+    if (g_locHint) {
+        // Standorthinweis (B5) statt des Einleitungstexts
+        locH = locW > 0 ? TextHeight(g_font, locW, LocationHintText()) : 0;
+        const int barH = locH + S(16) > S(52) ? locH + S(16) : S(52);
+        g_rcLocBar = { x, hy + S(32), x + w, hy + S(32) + barH };
+        g_rcNetHead = { x, hy, x + w, g_rcLocBar.bottom };
+    } else {
+        SetRectEmpty(&g_rcLocBar);
+        const int ih = TextHeight(g_font, w, NetIntro());
+        g_rcNetHead = { x, hy, x + w, hy + S(32) + (ih > S(22) ? ih : S(22)) };
+    }
+
+    // 2. Sichtbarer Bereich und Bildlauf: die Netzkarten fuellen den Rest bis zur Leiste, sind aber nie
+    //    niedriger als eine ganze Karte - reicht der Platz dafuer nicht, rollt die Seite.
+    g_rcOptView = { x, y0, x + w, g_rcBar.top - S(12) };
+    if (g_rcOptView.bottom < g_rcOptView.top) g_rcOptView.bottom = g_rcOptView.top;
+    const int netTop = g_rcNetHead.bottom + S(10);
+    const int netMin = netTop + S(kNetCardH);
+    g_optMax = netMin > g_rcOptView.bottom ? netMin - g_rcOptView.bottom : 0;
+    g_rcNetCard = { x, netTop, x + w, g_optMax ? netMin : g_rcOptView.bottom };
+    if (g_optScroll > g_optMax) g_optScroll = g_optMax;
+    if (g_optScroll < 0) g_optScroll = 0;
+    if (!g_optScroll) g_wheelRem = 0;
+    const int dy = -g_optScroll;
+    for (RECT& r : g_rcOptRows) OffsetRect(&r, 0, dy);
+    RECT* const moved[] = { &g_rcOptCard, &g_rcBackupCard, &g_rcNetHead, &g_rcNetCard };
+    for (RECT* r : moved) OffsetRect(r, 0, dy);
+    if (!IsRectEmpty(&g_rcLocBar)) OffsetRect(&g_rcLocBar, 0, dy);
+
+    // 3. Steuerelemente (senkrecht mittig in ihrer Zeile); nur ganz sichtbare werden angezeigt
+    auto place = [&](int id, int px, int py, int pw, int ph, int moveH) {
+        const int k = OptIndex(id);
+        if (k < 0) return;
+        Move(id, px, py, pw, moveH);
+        g_optCtlRc[k] = { px, py, px + pw, py + ph };
+        g_optInView[k] = py >= g_rcOptView.top && py + ph <= g_rcOptView.bottom;
+    };
+    auto mid = [](const RECT& r, int h) { return static_cast<int>(r.top) + (static_cast<int>(r.bottom - r.top) - h) / 2; };
+    const int right = x + w - S(18), cb = S(24);
+    place(IDC_NONET, right - cb, mid(g_rcOptRows[0], cb), cb, cb, cb);
+    place(IDC_CAPTIVE, right - cb, mid(g_rcOptRows[1], cb), cb, cb, cb);
+    place(IDC_DEBLBL, x + S(18), g_rcOptRows[2].top + S(12), OptDescWidth(w, 2), S(22), S(22));   // wie die gezeichneten Titel
+    place(IDC_DEBOUNCE, right - S(kSecW) - S(8) - S(kDebW), mid(g_rcOptRows[2], fh), S(kDebW), fh, fh);
+    place(IDC_HEALTH, right - cb, mid(g_rcOptRows[3], cb), cb, cb, cb);
+    place(IDC_FALLBACK, right - S(kFallbackW), mid(g_rcOptRows[4], fh), S(kFallbackW), fh, S(240));
+    place(IDC_LEAK, right - S(kLeakComboW), mid(g_rcOptRows[5], fh), S(kLeakComboW), fh, S(240));
+    const int btnY = mid(g_rcBackupCard, bh);
+    place(IDC_RESTORE, right - S(kRestoreBtnW), btnY, S(kRestoreBtnW), bh, bh);
+    place(IDC_BACKUP, right - S(kRestoreBtnW) - S(8) - S(kBackupBtnW), btnY, S(kBackupBtnW), bh, bh);
+    if (!IsRectEmpty(&g_rcLocBar)) {
+        place(IDC_LOCTEXT, x + S(44), mid(g_rcLocBar, locH), locW, locH, locH);
+        place(IDC_LOCATION, x + w - S(14) - S(kLocBtnW), mid(g_rcLocBar, bh), S(kLocBtnW), bh, bh);
+    } else {
+        g_optInView[OptIndex(IDC_LOCTEXT)] = false;
+        g_optInView[OptIndex(IDC_LOCATION)] = false;
+    }
+
+    // 4. Bildlaufleiste im rechten Rand neben den Karten: aendert die Breite des Inhalts nicht
+    if (HWND sb = Item(IDC_OPTSCROLL)) {
+        const int margin = S(28);   // wie in Layout: w = W - x - S(28)
+        int sw = GetSystemMetricsForDpi(SM_CXVSCROLL, static_cast<UINT>(g_dpi));
+        if (sw > margin - S(4)) sw = margin - S(4);
+        const int vh = static_cast<int>(g_rcOptView.bottom - g_rcOptView.top);
+        MoveWindow(sb, x + w + (margin - sw) / 2, g_rcOptView.top, sw, vh, TRUE);
+        SCROLLINFO si;
+        ZeroMemory(&si, sizeof si);
+        si.cbSize = sizeof si;
+        si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+        si.nMin = 0;
+        si.nMax = vh + g_optMax - 1 > 0 ? vh + g_optMax - 1 : 0;
+        si.nPage = static_cast<UINT>(vh);
+        si.nPos = g_optScroll;
+        SetScrollInfo(sb, SB_CTL, &si, TRUE);
+    }
+    ShowOptControls();
+}
+
+void SetOptScroll(int pos) {
+    if (pos > g_optMax) pos = g_optMax;
+    if (pos < 0) pos = 0;
+    if (pos == g_optScroll) return;
+    g_optScroll = pos;
+    LayoutOptions();
+    RedrawWindow(g_main, &g_rcOptView, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
+// Steuerelement k (ausgeblendet, weil ausserhalb) samt etwas Umgebung in den sichtbaren Bereich rollen.
+void OptReveal(int k) {
+    if (k < 0 || k >= kOptPageN) return;
+    const int top = static_cast<int>(g_optCtlRc[k].top) - S(18), bottom = static_cast<int>(g_optCtlRc[k].bottom) + S(18);
+    int pos = g_optScroll;
+    if (top < g_rcOptView.top) pos -= static_cast<int>(g_rcOptView.top) - top;
+    else if (bottom > g_rcOptView.bottom) pos += bottom - static_cast<int>(g_rcOptView.bottom);
+    SetOptScroll(pos);
+}
+
+// Bildlaufleiste der Seite Verhalten (WM_VSCROLL).
+void OnOptScroll(int code) {
+    HWND sb = Item(IDC_OPTSCROLL);
+    SCROLLINFO si;
+    ZeroMemory(&si, sizeof si);
+    si.cbSize = sizeof si;
+    si.fMask = SIF_ALL;
+    if (!GetScrollInfo(sb, SB_CTL, &si)) return;
+    const int line = S(40);
+    const int page = static_cast<int>(si.nPage) > 2 * line ? static_cast<int>(si.nPage) - line : line;
+    int pos = g_optScroll;
+    switch (code) {
+    case SB_LINEUP:        pos -= line; break;
+    case SB_LINEDOWN:      pos += line; break;
+    case SB_PAGEUP:        pos -= page; break;
+    case SB_PAGEDOWN:      pos += page; break;
+    case SB_THUMBTRACK:
+    case SB_THUMBPOSITION: pos = si.nTrackPos; break;
+    case SB_TOP:           pos = 0; break;
+    case SB_BOTTOM:        pos = g_optMax; break;
+    default:               return;
+    }
+    SetOptScroll(pos);
+}
+
+// Direktes Kind von g_main, zu dem h gehoert (h selbst oder ein Vorfahr); nullptr, wenn h nicht im Hauptfenster liegt.
+HWND MainChildOf(HWND h) {
+    while (h && h != g_main) {
+        HWND parent = GetParent(h);
+        if (parent == g_main) return h;
+        if (!parent || !IsChild(g_main, parent)) return nullptr;
+        h = parent;
+    }
+    return nullptr;
+}
+
+// Mausrad ueber dem Hauptfenster (auch ueber Steuerelementen) rollt die Seite Verhalten. Eine aufgeklappte
+// Auswahlliste behaelt ihr eigenes Verhalten (ihre Liste ist kein Kind des Hauptfensters). true = verarbeitet.
+bool OptWheel(const MSG& m) {
+    if (m.message != WM_MOUSEWHEEL || g_page != 2 || g_optMax <= 0 || !IsWindowVisible(g_main)) return false;
+    if (m.hwnd != g_main && !IsChild(g_main, m.hwnd)) return false;
+    for (HWND h = m.hwnd; h && h != g_main; h = GetParent(h)) {
+        wchar_t cls[16];
+        if (GetClassNameW(h, cls, _countof(cls)) && StrIEq(cls, WC_COMBOBOXW) && SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0))
+            return false;
+    }
+    UINT lines = 3;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    const int vh = static_cast<int>(g_rcOptView.bottom - g_rcOptView.top);
+    const int step = lines == WHEEL_PAGESCROLL ? (vh > S(40) ? vh - S(40) : S(40))
+                   : static_cast<int>(lines > 20 ? 20 : lines) * S(20);
+    const int total = g_wheelRem + GET_WHEEL_DELTA_WPARAM(m.wParam) * step;
+    const int px = total / WHEEL_DELTA;
+    g_wheelRem = total - px * WHEEL_DELTA;
+    SetOptScroll(g_optScroll - px);
+    return true;
+}
+
+// Tastatur auf der Seite Verhalten, vor IsDialogMessage: ausgeblendete Steuerelemente sind fuer Tab unsichtbar.
+// - Tab/Umschalt+Tab: ist das naechste Ziel in der Tab-Reihenfolge ein weggerolltes Steuerelement, zuerst
+//   dorthin rollen (dann ist es sichtbar und IsDialogMessage waehlt es wie gewohnt).
+// - andere Tasten an ein weggerolltes Steuerelement mit Fokus (z. B. nach Mausrad): erst sichtbar machen.
+void OptBeforeKey(const MSG& m) {
+    if (m.message != WM_KEYDOWN || g_page != 2 || g_optMax <= 0) return;
+    HWND focus = GetFocus();
+    HWND cur = focus == g_main ? g_main : MainChildOf(focus);
+    if (!cur) return;
+    if (m.wParam != VK_TAB) {
+        const int k = cur == g_main ? -1 : OptIndex(GetDlgCtrlID(cur));
+        if (k >= 0 && OptScrolledOut(k)) OptReveal(k);
+        return;
+    }
+    if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) return;
+    const bool back = GetKeyState(VK_SHIFT) < 0;
+    HWND first = GetWindow(g_main, GW_CHILD);
+    if (!first) return;
+    HWND wrap = back ? GetWindow(first, GW_HWNDLAST) : first;
+    HWND c = cur == g_main ? nullptr : cur;
+    for (int guard = 0; guard < 512; ++guard) {
+        HWND n = c ? GetWindow(c, back ? GW_HWNDPREV : GW_HWNDNEXT) : nullptr;
+        c = n ? n : wrap;
+        if (c == cur) return;
+        if (!(GetWindowLongPtrW(c, GWL_STYLE) & WS_TABSTOP) || !IsWindowEnabled(c)) continue;
+        const int k = OptIndex(GetDlgCtrlID(c));
+        if (k >= 0 && OptScrolledOut(k)) { OptReveal(k); return; }
+        if (IsWindowVisible(c)) return;   // naechstes Ziel ist sichtbar: Tab wie gewohnt
+    }
+}
+
+// Benoetigte Client-Hoehe der Seite Regeln (die hoechste Seite ohne Bildlauf): Karte "Alle anderen Netze",
+// Detailkarte mit Titel (64), 7 Feldzeilen (7 x 36), Hinweis (4 + mindestens 40 + 8), "Regel loeschen" (32 + 14),
+// darunter Abstand (12), Leiste (52) und Rand (16).
+int MinClientHeight() {
+    const int defBottom = g_rcDefCard.bottom > g_rcDefCard.top ? static_cast<int>(g_rcDefCard.bottom) : S(66) + S(64);
+    const int detail = S(64) + 7 * S(36) + S(4) + S(40) + S(8) + S(32) + S(14);
+    return defBottom + S(12) + detail + S(12) + S(52) + S(16);
+}
 
 void Layout() {
     RECT rc;
@@ -1307,12 +1620,13 @@ void Layout() {
     Move(IDC_TILE, g_rcTile.left, g_rcTile.top, g_rcTile.right - g_rcTile.left, g_rcTile.bottom - g_rcTile.top);
     const int navIds[] = { IDC_NAV_TUN, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG };
     for (int i = 0; i < 4; ++i) Move(navIds[i], m, g_rcTile.bottom + S(16) + i * S(42), nav - 2 * m, S(38));
+    FitCombos();
 
     const int x = nav + S(16), w = W - x - S(28), top = S(8);
     g_rcHead = { x, top, x + w, top + S(48) };
     Move(IDC_HEAD, x, top, w / 2, S(48));
     const int y0 = g_rcHead.bottom + S(10);
-    const int bh = S(32), gap = S(8);
+    const int bh = S(32), gap = S(8), fh = S(kFieldH);
     g_rcBar = { x, H - S(16) - S(52), x + w, H - S(16) };
     Move(IDC_APPLY, x + w - S(14) - S(130), g_rcBar.top + S(10), S(130), bh);
     Move(IDC_DISCARD, x + w - S(14) - S(130) - gap - S(110), g_rcBar.top + S(10), S(110), bh);
@@ -1322,11 +1636,17 @@ void Layout() {
     g_rcIntro = { x, y0, x + w, y0 + S(40) };
     int ty = g_rcIntro.bottom + S(8);
     if (g_info) {
-        g_rcInfo = { x, ty, x + w, ty + S(52) };
-        const int btnW = S(190);
-        Move(IDC_STATUS, x + S(44), ty + S(8), w - S(44) - btnW - S(28), S(36));
-        Move(IDC_INSTALL, x + w - S(14) - btnW, ty + S(10), btnW, bh);
-        Move(IDC_AUTO, x + w - S(14) - btnW, ty + S(10), btnW, bh);
+        // Hinweisbalken waechst mit dem Text; Text und Schaltflaeche senkrecht mittig (wie das Symbol)
+        const int btnW = S(190), tw = w - S(44) - btnW - S(28);
+        wchar_t st[1200];
+        st[0] = 0;
+        GetWindowTextW(Item(IDC_STATUS), st, _countof(st));
+        const int th = tw > 0 && st[0] ? TextHeight(g_font, tw, st) : 0;
+        const int barH = th + S(16) > S(52) ? th + S(16) : S(52);
+        g_rcInfo = { x, ty, x + w, ty + barH };
+        Move(IDC_STATUS, x + S(44), ty + (barH - th) / 2, tw, th);
+        Move(IDC_INSTALL, x + w - S(14) - btnW, ty + (barH - bh) / 2, btnW, bh);
+        Move(IDC_AUTO, x + w - S(14) - btnW, ty + (barH - bh) / 2, btnW, bh);
         ty = g_rcInfo.bottom + S(12);
     } else {
         SetRectEmpty(&g_rcInfo);
@@ -1341,10 +1661,13 @@ void Layout() {
         const int defH = S(32) + subH + S(10);
         g_rcDefCard = { x, y0, x + w, y0 + (defH > S(64) ? defH : S(64)) };
     }
-    Move(IDC_DEFAULT, x + w - S(16) - S(190), y0 + S(16), S(190), S(240));
-    Move(IDC_DEFLBL, x + w - S(16) - S(190) - S(10) - S(130), y0 + S(22), S(130), S(20));
+    // Standardtunnel: Beschriftung und Auswahlliste gleich hoch, senkrecht mittig in der Karte
+    const int defY = g_rcDefCard.top + (g_rcDefCard.bottom - g_rcDefCard.top - fh) / 2;
+    Move(IDC_DEFAULT, x + w - S(16) - S(190), defY, S(190), S(240));
+    Move(IDC_DEFLBL, x + w - S(16) - S(190) - S(10) - S(130), defY, S(130), fh);
     const int cy = g_rcDefCard.bottom + S(12), ch = g_rcBar.top - S(12) - cy;
-    const int lw = w * 2 / 5 > S(380) ? w * 2 / 5 : S(380);
+    // Liste mindestens so breit, dass "Neue Regel" und "Aus aktuellem Netz" passen; der Rest bleibt den Feldern
+    const int lw = w * 2 / 5 > S(340) ? w * 2 / 5 : S(340);
     g_rcListCard = { x, cy, x + lw, cy + ch };
     g_rcDetail = { x + lw + S(12), cy, x + w, cy + ch };
     const int lh = S(36);
@@ -1360,12 +1683,28 @@ void Layout() {
     const int dx = g_rcDetail.left + S(18), dw = g_rcDetail.right - g_rcDetail.left - S(36);
     const int labels[] = { IDC_L_NAME, IDC_L_TYPE, IDC_L_SSID, IDC_L_BSSID, IDC_L_MAC, IDC_L_DNS, IDC_L_TUNNEL };
     const int fields[] = { IDC_F_NAME, IDC_F_TYPE, IDC_F_SSID, IDC_F_BSSID, IDC_F_MAC, IDC_F_DNS, IDC_F_TUNNEL };
-    const int lblW = S(170);
+    // Beschriftungsspalte nach dem laengsten Text (Sprache), damit die Felder in schmalen Fenstern breit bleiben
+    int lblW = S(100);
+    {
+        HDC dc = GetDC(nullptr);
+        HGDIOBJ of = SelectObject(dc, g_font);
+        for (int i = 0; i < 7; ++i) {
+            wchar_t t[64];
+            const int n = GetWindowTextW(Item(labels[i]), t, _countof(t));
+            SIZE sz = { 0, 0 };
+            if (n > 0) GetTextExtentPoint32W(dc, t, n, &sz);
+            if (static_cast<int>(sz.cx) + S(16) > lblW) lblW = static_cast<int>(sz.cx) + S(16);
+        }
+        SelectObject(dc, of);
+        ReleaseDC(nullptr, dc);
+        if (lblW > S(170)) lblW = S(170);
+    }
     int fy = cy + S(64);
     for (int i = 0; i < 7; ++i) {
-        Move(labels[i], dx, fy + S(6), lblW - S(8), S(20));
+        // Beschriftung so hoch wie das Feld (SS_CENTERIMAGE): gemeinsame senkrechte Mitte
+        Move(labels[i], dx, fy, lblW - S(8), fh);
         const bool combo = fields[i] == IDC_F_TYPE || fields[i] == IDC_F_TUNNEL;
-        Move(fields[i], dx + lblW, fy, dw - lblW, combo ? S(240) : S(30));
+        Move(fields[i], dx + lblW, fy, dw - lblW, combo ? S(240) : fh);
         fy += S(36);
     }
     const int delY = g_rcDetail.bottom - S(14) - bh;
@@ -1373,53 +1712,7 @@ void Layout() {
     const int hintH = delY - S(8) - fy - S(4);
     Move(IDC_F_HINT, dx, fy + S(4), dw, hintH > S(40) ? hintH : S(40));
 
-    {
-        int oy = y0;
-        const int descW = OptDescWidth(w);
-        for (int i = 0; i < kOptRows; ++i) {
-            const int dh = descW > 0 ? TextHeight(g_fontSmall, descW, OptDesc(i)) : 0;
-            const int rh = S(34) + dh + S(12);
-            g_rcOptRows[i] = { x, oy, x + w, oy + (rh > S(68) ? rh : S(68)) };
-            oy = g_rcOptRows[i].bottom;
-        }
-    }
-    g_rcOptCard = { x, y0, x + w, g_rcOptRows[kOptRows - 1].bottom };
-    const int cbx = x + w - S(18) - S(24);
-    Move(IDC_NONET, cbx, g_rcOptRows[0].top + S(22), S(24), S(24));
-    Move(IDC_CAPTIVE, cbx, g_rcOptRows[1].top + S(22), S(24), S(24));
-    Move(IDC_DEBLBL, x + S(18), g_rcOptRows[2].top + S(12), w - S(260), S(20));
-    Move(IDC_DEBOUNCE, x + w - S(18) - S(80) - S(8) - S(70), g_rcOptRows[2].top + S(18), S(70), S(30));
-    Move(IDC_HEALTH, cbx, g_rcOptRows[3].top + S(22), S(24), S(24));
-    Move(IDC_FALLBACK, x + w - S(18) - S(170), g_rcOptRows[4].top + S(18), S(170), S(240));
-    Move(IDC_LEAK, x + w - S(18) - S(kLeakComboW), g_rcOptRows[5].top + S(18), S(kLeakComboW), S(240));
-    {
-        const int bdw = BackupDescWidth(w);
-        const int bdh = bdw > 0 ? TextHeight(g_fontSmall, bdw, BackupDesc()) : 0;
-        const int bh2 = S(34) + bdh + S(12);
-        const int by = g_rcOptCard.bottom + S(12);
-        g_rcBackupCard = { x, by, x + w, by + (bh2 > S(68) ? bh2 : S(68)) };
-        const int btnY = by + (g_rcBackupCard.bottom - by - bh) / 2;
-        Move(IDC_RESTORE, x + w - S(18) - S(kRestoreBtnW), btnY, S(kRestoreBtnW), bh);
-        Move(IDC_BACKUP, x + w - S(18) - S(kRestoreBtnW) - S(8) - S(kBackupBtnW), btnY, S(kBackupBtnW), bh);
-    }
-    {
-        const int hy = g_rcBackupCard.bottom + S(18);
-        if (g_locHint) {
-            // Standorthinweis (B5) statt des Einleitungstexts: haelt die Mindesthoehe des Fensters
-            const int tw = LocTextWidth(w);
-            const int th = tw > 0 ? TextHeight(g_font, tw, LocationHintText()) : 0;
-            const int barH = th + S(16) > S(52) ? th + S(16) : S(52);
-            g_rcLocBar = { x, hy + S(32), x + w, hy + S(32) + barH };
-            Move(IDC_LOCTEXT, x + S(44), g_rcLocBar.top + (barH - th) / 2, tw, th);
-            Move(IDC_LOCATION, x + w - S(14) - S(kLocBtnW), g_rcLocBar.top + (barH - bh) / 2, S(kLocBtnW), bh);
-            g_rcNetHead = { x, hy, x + w, g_rcLocBar.bottom };
-        } else {
-            SetRectEmpty(&g_rcLocBar);
-            const int ih = TextHeight(g_font, w, NetIntro());
-            g_rcNetHead = { x, hy, x + w, hy + S(32) + (ih > S(22) ? ih : S(22)) };
-        }
-    }
-    g_rcNetCard = { x, g_rcNetHead.bottom + S(10), x + w, g_rcBar.top - S(12) };
+    LayoutOptions();
 
     Move(IDC_LOG_OPEN, x + w - S(240), top + S(8), S(240), bh);
     g_rcLogCard = { x, H - S(20) - S(120), x + w, H - S(20) };
@@ -1447,7 +1740,7 @@ void PaintNetCards(HDC dc) {
     const RECT area = g_rcNetCard;
     const int n = g_m.nIf ? (g_m.nIf < kNetCards ? g_m.nIf : kNetCards) : 1;
     const int cw = (area.right - area.left - (n - 1) * S(12)) / n;
-    const int ch = S(176) < area.bottom - area.top ? S(176) : area.bottom - area.top;
+    const int ch = S(kNetCardH) < area.bottom - area.top ? S(kNetCardH) : area.bottom - area.top;
     for (int k = 0; k < n; ++k) {
         const RECT c = { area.left + k * (cw + S(12)), area.top, area.left + k * (cw + S(12)) + cw, area.top + ch };
         FillRound(dc, c, S(8), fc::Surface, fc::Border);
@@ -1554,22 +1847,28 @@ void PaintMain(HDC dc, const RECT& client) {
             DrawTextIn(dc, g_fontSmall, fc::Text2, r, sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
     } else if (g_page == 2) {
+        // Seite rollt: nur im sichtbaren Bereich zeichnen (Kopf und Leiste bleiben frei)
+        const int saved = SaveDC(dc);
+        IntersectClipRect(dc, g_rcOptView.left, g_rcOptView.top, g_rcOptView.right, g_rcOptView.bottom);
         FillRound(dc, g_rcOptCard, S(8), fc::Surface, fc::Border);
-        const int dw = OptDescWidth(g_rcOptCard.right - g_rcOptCard.left);
+        const int cardW = g_rcOptCard.right - g_rcOptCard.left;
         for (int i = 0; i < kOptRows; ++i) {
             const RECT& row = g_rcOptRows[i];
+            const int dw = OptDescWidth(cardW, i);   // Titel und Beschreibung enden vor dem Steuerelement der Zeile
             if (i > 0) { const RECT line = { row.left + 1, row.top, row.right - 1, row.top + 1 }; FillRectColor(dc, line, fc::Divider); }
             if (const wchar_t* title = OptTitle(i)) {
-                const int titleRight = i == 4 ? row.right - S(18) - S(170) - S(12)   // 4, 5: Auswahlliste rechts
-                                     : i == 5 ? row.right - S(18) - S(kLeakComboW) - S(12) : row.right - S(80);
-                r = { row.left + S(18), row.top + S(12), titleRight, row.top + S(34) };
+                r = { row.left + S(18), row.top + S(12), row.left + S(18) + dw, row.top + S(34) };
                 DrawTextIn(dc, g_font, fc::Text, r, title, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
             r = { row.left + S(18), row.top + S(34), row.left + S(18) + dw, row.bottom - S(4) };
             DrawTextIn(dc, g_fontSmall, fc::Text2, r, OptDesc(i), DT_LEFT | DT_WORDBREAK);
         }
-        r = { g_rcOptRows[2].right - S(18) - S(80), g_rcOptRows[2].top + S(18), g_rcOptRows[2].right - S(18), g_rcOptRows[2].top + S(48) };
-        DrawTextIn(dc, g_font, fc::Text2, r, T(L"Sekunden"), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        {   // "Sekunden" rechts neben dem Feld, auf gleicher Hoehe
+            const RECT& row = g_rcOptRows[2];
+            const int ey = row.top + (row.bottom - row.top - S(kFieldH)) / 2;
+            r = { row.right - S(18) - S(kSecW), ey, row.right - S(18), ey + S(kFieldH) };
+            DrawTextIn(dc, g_font, fc::Text2, r, T(L"Sekunden"), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
 
         FillRound(dc, g_rcBackupCard, S(8), fc::Surface, fc::Border);
         const int bdw = BackupDescWidth(g_rcBackupCard.right - g_rcBackupCard.left);
@@ -1592,6 +1891,7 @@ void PaintMain(HDC dc, const RECT& client) {
             DrawTextIn(dc, g_font, fc::Text2, r, NetIntro(), DT_LEFT | DT_WORDBREAK);
         }
         PaintNetCards(dc);
+        RestoreDC(dc, saved);
     } else {
         FillRound(dc, g_rcLogCard, S(8), fc::Surface, fc::Border);
     }
@@ -1607,7 +1907,32 @@ void PaintMain(HDC dc, const RECT& client) {
     }
 }
 
+// Auswahllisten (CBS_OWNERDRAWFIXED | CBS_HASSTRINGS): Text selbst zeichnen, damit er im Feld wie in den
+// Eingabefeldern senkrecht mittig steht (hell und dunkel); Rahmen und Pfeil zeichnet weiter das Design.
+void DrawComboItem(const DRAWITEMSTRUCT* d) {
+    HDC dc = d->hDC;
+    const RECT r = d->rcItem;
+    const bool field = (d->itemState & ODS_COMBOBOXEDIT) != 0;
+    const bool disabled = (d->itemState & ODS_DISABLED) != 0;
+    const bool selected = (d->itemState & ODS_SELECTED) != 0 && !disabled;
+    // Feld mit Fokus: dezent hinterlegt; Eintrag unter der Maus bzw. ausgewaehlt in der offenen Liste: blau
+    const COLORREF bg = !selected ? fc::Surface : field ? fc::BlueSoft : fc::Blue;
+    const COLORREF fg = disabled ? fc::Text2 : selected && !field ? CardFg(fc::Blue) : fc::Text;
+    FillRectColor(dc, r, bg);
+    wchar_t text[kNameLen + 64];
+    text[0] = 0;
+    if (d->itemID != static_cast<UINT>(-1)) {
+        const LRESULT len = SendMessageW(d->hwndItem, CB_GETLBTEXTLEN, d->itemID, 0);
+        if (len >= 0 && len < static_cast<LRESULT>(_countof(text)))
+            SendMessageW(d->hwndItem, CB_GETLBTEXT, d->itemID, reinterpret_cast<LPARAM>(text));
+    }
+    HFONT font = reinterpret_cast<HFONT>(SendMessageW(d->hwndItem, WM_GETFONT, 0, 0));
+    RECT tr = { r.left + S(4), r.top, r.right - S(4), r.bottom };
+    DrawTextIn(dc, font ? font : g_font, fg, tr, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
 void DrawMainItem(const DRAWITEMSTRUCT* d) {
+    if (d->CtlType == ODT_COMBOBOX) { DrawComboItem(d); return; }
     HDC dc = d->hDC;
     const RECT r = d->rcItem;
     const int id = static_cast<int>(d->CtlID);
@@ -1746,8 +2071,12 @@ void CreateMainControls() {
     Ctl(g_main, WC_BUTTONW, T(L"Entfernen"), BS_OWNERDRAW | WS_TABSTOP, IDC_REMOVE);
     for (int id : kTunActIds) SetWindowPos(Item(id), HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
-    Ctl(g_main, L"STATIC", T(L"Standardtunnel"), SS_RIGHT, IDC_DEFLBL);
-    Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_DEFAULT);
+    // Auswahllisten selbst gezeichnet (DrawComboItem), Hoehe wie die Eingabefelder (FitCombo in Layout)
+    const DWORD comboStyle = CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL;
+    // Beschriftungen: einzeilig, senkrecht mittig in der Hoehe des zugehoerigen Feldes
+    const DWORD labelStyle = SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX;
+    Ctl(g_main, L"STATIC", T(L"Standardtunnel"), SS_RIGHT | labelStyle, IDC_DEFLBL);
+    Ctl(g_main, WC_COMBOBOXW, L"", comboStyle, IDC_DEFAULT);
     Ctl(g_main, WC_LISTBOXW, L"", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP, IDC_RULES);
     Ctl(g_main, WC_BUTTONW, T(L"Neue Regel"), BS_PUSHBUTTON | WS_TABSTOP, IDC_RNEW);
     Ctl(g_main, WC_BUTTONW, T(L"Aus aktuellem Netz"), BS_PUSHBUTTON | WS_TABSTOP, IDC_TRUST);
@@ -1759,9 +2088,9 @@ void CreateMainControls() {
                          { IDC_L_MAC, IDC_F_MAC, T(L"Gateway-MAC") }, { IDC_L_DNS, IDC_F_DNS, T(L"DNS-Suffix") },
                          { IDC_L_TUNNEL, IDC_F_TUNNEL, T(L"Wenn passend") } };
     for (const Row& row : rows) {
-        Ctl(g_main, L"STATIC", row.text, SS_LEFT, row.lbl);
+        Ctl(g_main, L"STATIC", row.text, SS_LEFT | labelStyle, row.lbl);
         if (row.field == IDC_F_TYPE || row.field == IDC_F_TUNNEL) {
-            Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, row.field);
+            Ctl(g_main, WC_COMBOBOXW, L"", comboStyle, row.field);
         } else {
             HWND e = Ctl(g_main, WC_EDITW, L"", ES_AUTOHSCROLL | WS_TABSTOP, row.field, WS_EX_CLIENTEDGE);
             // Laengen wie in ReadRuleFields geprueft: Name 47, SSID 32, MAC/BSSID 17, DNS-Suffix 255 Zeichen.
@@ -1769,7 +2098,6 @@ void CreateMainControls() {
                             : row.field == IDC_F_DNS ? kDnsLen - 1 : 17;
             SendMessageW(e, EM_SETLIMITTEXT, static_cast<WPARAM>(limit), 0);
             if (row.field != IDC_F_NAME) SendMessageW(e, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(T(L"beliebig")));
-            if (row.field == IDC_F_MAC || row.field == IDC_F_BSSID) SendMessageW(e, WM_SETFONT, reinterpret_cast<WPARAM>(g_mono), FALSE);
         }
     }
     const wchar_t* types[] = { T(L"(beliebig)"), T(L"LAN"), T(L"WLAN"), T(L"Mobilfunk"), T(L"Andere") };
@@ -1779,16 +2107,17 @@ void CreateMainControls() {
 
     Ctl(g_main, WC_BUTTONW, T(L"Ohne Netz Tunnel an"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_NONET);
     Ctl(g_main, WC_BUTTONW, T(L"Captive Portal abwarten (max. 5 Min.)"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_CAPTIVE);
-    Ctl(g_main, L"STATIC", T(L"Wartezeit nach Netzwechsel"), SS_LEFT, IDC_DEBLBL);
+    Ctl(g_main, L"STATIC", T(L"Wartezeit nach Netzwechsel"), SS_LEFT | labelStyle, IDC_DEBLBL);
     Ctl(g_main, WC_EDITW, L"", ES_AUTOHSCROLL | ES_RIGHT | WS_TABSTOP, IDC_DEBOUNCE, WS_EX_CLIENTEDGE);
     SendMessageW(Item(IDC_DEBOUNCE), EM_SETLIMITTEXT, 6, 0);
     Ctl(g_main, WC_BUTTONW, T(L"Tunnel überwachen und bei Ausfall neu starten"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_HEALTH);
-    Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_FALLBACK);
-    Ctl(g_main, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_LEAK);
+    Ctl(g_main, WC_COMBOBOXW, L"", comboStyle, IDC_FALLBACK);
+    Ctl(g_main, WC_COMBOBOXW, L"", comboStyle, IDC_LEAK);
     Ctl(g_main, WC_BUTTONW, T(L"Sichern …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_BACKUP);
     Ctl(g_main, WC_BUTTONW, T(L"Wiederherstellen …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_RESTORE);
     Ctl(g_main, L"STATIC", LocationHintText(), SS_LEFT | SS_NOPREFIX, IDC_LOCTEXT);
     Ctl(g_main, WC_BUTTONW, T(L"Standorteinstellungen öffnen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_LOCATION);
+    ShowWindow(Ctl(g_main, WC_SCROLLBARW, L"", SBS_VERT, IDC_OPTSCROLL), SW_HIDE);   // Bildlauf Verhalten
 
     Ctl(g_main, WC_BUTTONW, T(L"In der Ereignisanzeige öffnen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_LOG_OPEN);
     const DWORD lvStyle = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP;
@@ -1818,6 +2147,8 @@ void CreateMainControls() {
     }
     SetWindowSubclass(Item(IDC_TUNLIST), ListSubclass, 2, 0);
     SetWindowSubclass(Item(IDC_RULES), ListSubclass, 2, 0);
+    SyncMacFont(IDC_F_BSSID);
+    SyncMacFont(IDC_F_MAC);
     g_built = true;
 }
 
@@ -2255,7 +2586,10 @@ void OnMainCommand(WPARAM wp, LPARAM lp) {
         }
         return;
     case IDC_F_NAME: case IDC_F_SSID: case IDC_F_BSSID: case IDC_F_MAC: case IDC_F_DNS:
-        if (code == EN_CHANGE) OnRuleFieldChanged();
+        if (code == EN_CHANGE) {
+            if (id == IDC_F_BSSID || id == IDC_F_MAC) SyncMacFont(id);   // leer: Platzhalter in normaler Schrift
+            OnRuleFieldChanged();
+        }
         return;
     case IDC_F_TYPE: case IDC_F_TUNNEL:
         if (code == CBN_SELCHANGE) OnRuleFieldChanged();
@@ -2521,14 +2855,26 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETTINGCHANGE:
         if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
             UpdateTray(NIM_MODIFY);
-            if (WantDark() != g_darkUi) { ApplyPalette(!g_darkUi); ApplyTheme(); }
+            if (WantDark() != g_darkUi) {
+                ApplyPalette(!g_darkUi);
+                ApplyTheme();
+                if (g_built) Layout();   // Rahmen der Auswahllisten kann sich mit dem Design aendern (FitCombo)
+            }
         }
         break;
     case WM_GETMINMAXINFO: {
-        // Mindestgroesse hoechstens so gross wie die Arbeitsflaeche (z. B. Full HD mit 150 %): die Leiste
-        // "Uebernehmen" am unteren Rand muss immer erreichbar bleiben.
+        // Mindesthoehe: was die Seite Regeln braucht (MinClientHeight); die Seite Verhalten rollt, wenn sie nicht
+        // passt. Hoechstens so gross wie die Arbeitsflaeche: die Leiste "Uebernehmen" muss erreichbar bleiben.
         MINMAXINFO* mm = reinterpret_cast<MINMAXINFO*>(lp);
-        int minW = S(940), minH = S(920);   // 920: Abschnitt "Sicherung" auf der Seite Verhalten (vorher 830)
+        int minW = S(940), minH = 0;
+        if (g_dpi > 0) {   // Client-Hoehe plus Titelleiste und Rahmen
+            RECT wr = { 0, 0, 0, MinClientHeight() };
+            if (AdjustWindowRectExForDpi(&wr, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE)), FALSE,
+                                         static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)), static_cast<UINT>(g_dpi)))
+                minH = static_cast<int>(wr.bottom - wr.top);
+            else
+                minH = MinClientHeight() + S(40);
+        }
         MONITORINFO mi;
         ZeroMemory(&mi, sizeof mi);
         mi.cbSize = sizeof mi;
@@ -2543,12 +2889,14 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DPICHANGED: {
+        if (g_dpi > 0) g_optScroll = MulDiv(g_optScroll, HIWORD(wp), g_dpi);   // gleiche Stelle der Seite Verhalten
+        g_wheelRem = 0;
         g_dpi = HIWORD(wp);
         CreateFonts();
         CreateMainFonts();
         EnumChildWindows(hwnd, SetFontProc, reinterpret_cast<LPARAM>(g_font));
-        SendMessageW(Item(IDC_F_MAC), WM_SETFONT, reinterpret_cast<WPARAM>(g_mono), FALSE);
-        SendMessageW(Item(IDC_F_BSSID), WM_SETFONT, reinterpret_cast<WPARAM>(g_mono), FALSE);
+        SyncMacFont(IDC_F_MAC);
+        SyncMacFont(IDC_F_BSSID);
         UpdateUi();
         const RECT* r = reinterpret_cast<const RECT*>(lp);
         SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2559,6 +2907,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         OnMainCommand(wp, lp);
         return 0;
+    case WM_VSCROLL:
+        if (lp && reinterpret_cast<HWND>(lp) == Item(IDC_OPTSCROLL)) { OnOptScroll(LOWORD(wp)); return 0; }
+        break;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
@@ -2610,7 +2961,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MEASUREITEM: {
         MEASUREITEMSTRUCT* mi = reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
-        if (mi->CtlID == IDC_RULES) mi->itemHeight = static_cast<UINT>(S(52));
+        if (mi->CtlType == ODT_COMBOBOX)   // Feld (-1): vorlaeufig (Rahmen ueblich 6), FitCombo misst nach
+            mi->itemHeight = static_cast<UINT>(mi->itemID == static_cast<UINT>(-1) ? S(kFieldH) - 6 : S(kComboItemH));
+        else if (mi->CtlID == IDC_RULES) mi->itemHeight = static_cast<UINT>(S(52));
         else if (mi->CtlID == IDC_TUNLIST) mi->itemHeight = static_cast<UINT>(S(kTunRowH));
         return TRUE;
     }
@@ -2780,6 +3133,7 @@ int RunMain(bool startHidden) {
     ShowPage(0);
     CreateFlyout();
     ApplyTheme();
+    Layout();   // nach dem Design: Hoehe der Auswahllisten (FitCombo) mit dem endgueltigen Rahmen
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     ZeroMemory(&g_nid, sizeof g_nid);
@@ -2822,6 +3176,10 @@ int RunMain(bool startHidden) {
                 return static_cast<int>(msg.wParam);
             }
             HWND dlg = (g_flyout && (msg.hwnd == g_flyout || IsChild(g_flyout, msg.hwnd))) ? g_flyout : g_main;
+            if (dlg == g_main) {   // Seite Verhalten rollt: Mausrad und Tastatur vor der Dialogverarbeitung
+                if (OptWheel(msg)) continue;
+                OptBeforeKey(msg);
+            }
             if (!IsDialogMessageW(dlg, &msg)) {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
