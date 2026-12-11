@@ -30,10 +30,7 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png" />
-    <img src="docs/images/hero-light.png" width="860" alt="WG-AutoSwitch: the rules page of the window and the tray flyout showing a protected connection" />
-  </picture>
+  <img src="docs/images/hero.png" width="860" alt="WG-AutoSwitch: the rules page of the window and the tray flyout showing a protected connection" />
 </p>
 
 ---
@@ -80,28 +77,26 @@ Updating, uninstalling, the ZIP package without installer and Smart App Control 
 
 ## Screenshots
 
-Names of networks and tunnels, the DNS suffix and the gateway MAC are blurred. The images follow your GitHub theme (light or dark), like the app follows Windows.
+The names of networks and tunnels, the DNS suffix and the gateway MAC in the screenshots are examples. The app also has a light design; it follows Windows or can be fixed in the tray menu under *Appearance*.
 
 **Rules** – checked from top to bottom, the first match wins. *All other networks* sets the default tunnel for unknown networks.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/window-rules-dark.png" />
-  <img src="docs/images/window-rules-light.png" alt="Rules page: default tunnel for all other networks, rule list with the rule that matches now, form with network type, gateway MAC and DNS suffix" />
-</picture>
+<img src="docs/images/window-rules.png" alt="Rules page: default tunnel for all other networks, rule list with the rule that matches now, form with network type, gateway MAC and DNS suffix" />
 
-**Tunnels** – all tunnels with status, traffic and what they are used for. Import a `.conf` file or paste one from the clipboard.
+**Tunnels** – all tunnels with their status and what they are used for. Import a `.conf` file or paste one from the clipboard.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/window-tunnels-dark.png" />
-  <img src="docs/images/window-tunnels-light.png" alt="Tunnels page: one tunnel connected, two disconnected, buttons to connect, disconnect, import and edit" />
-</picture>
+<img src="docs/images/window-tunnels.png" alt="Tunnels page: three tunnels with the rules that use them, buttons to import from a file or the clipboard" />
 
-**Tray flyout** – left-click the tray icon: one status card with exactly one main action, the current network, your tunnels and pause.
+**Behaviour** – captive portals, the wait time after a network change, tunnel monitoring with a fallback tunnel, leak protection, and backup and restore.
+
+<img src="docs/images/window-behaviour.png" alt="Behaviour page: options for captive portals, wait time, tunnel monitoring, fallback tunnel and leak protection, and the backup buttons" />
+
+**Tray flyout** – left-click the tray icon: one status card that says why the tunnel is on or off, with exactly one main action, then the current network, your tunnels and pause.
 
 <p>
-  <img src="docs/images/flyout-light.png" width="300" alt="Tray flyout, light: protected, current Wi-Fi with matching rule, three tunnels, pause buttons" />
+  <img src="docs/images/flyout-trusted.png" width="300" alt="Tray flyout on a trusted network: no tunnel needed, with the button Connect anyway" />
   &nbsp;&nbsp;
-  <img src="docs/images/flyout-dark.png" width="300" alt="Tray flyout, dark: same content in the dark design" />
+  <img src="docs/images/flyout-protected.png" width="300" alt="Tray flyout on another network: protected by a tunnel, with traffic counters and the button Disconnect" />
 </p>
 
 ## Features
