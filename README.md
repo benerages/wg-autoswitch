@@ -109,7 +109,7 @@ The names of networks and tunnels, the DNS suffix and the gateway MAC in the scr
 - Fail-safe: if the state is unclear or the configuration is invalid, the default tunnel goes on
 
 **Protection**
-- **Leak protection:** on networks that need a tunnel, everything is blocked until the tunnel is up, except the tunnel itself and what the network needs to work (DHCP, DNS to the network's DNS servers, IPv6 neighbour discovery). The default mode lifts the block after at most 30 seconds and warns that traffic is unprotected; *Strict* mode keeps it with no time limit
+- **Leak protection:** on networks that need a tunnel, everything is blocked until the tunnel is up, except the tunnel itself and what the network needs to work (DHCP, DNS to the network's DNS servers or, while the network has not announced one, to any address, IPv6 neighbour discovery). The default mode lifts the block after at most 30 seconds and warns that traffic is unprotected; *Strict* mode keeps it with no time limit
 - **Dead tunnel detection:** a tunnel that sends but receives nothing for 30 seconds is restarted; after two restarts an optional fallback tunnel takes over
 - **Portal sign-in** for hotel and train Wi-Fi: for at most 5 minutes only the browser gets onto the network, in a private window, then the tunnel comes back by itself
 
