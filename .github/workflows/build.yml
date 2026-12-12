@@ -92,7 +92,10 @@ jobs:
             $bin = "build/$arch"
             $dir = "dist/wg-autoswitch-$version-$arch"
             New-Item -ItemType Directory -Force $dir | Out-Null
-            Copy-Item "$bin/wgas.exe", "$bin/wgas-gui.exe", INSTALLATION.txt, README.md, config.example.ini $dir
+            Copy-Item "$bin/wgas.exe", "$bin/wgas-gui.exe", INSTALLATION.txt, README.md, PRIVACY.md, CODE_SIGNING.md, config.example.ini $dir
+            # Die README verweist auf PRIVACY.md, CODE_SIGNING.md und docs/*.md (ohne Bilder): mitliefern, damit die Verweise im ZIP stimmen
+            New-Item -ItemType Directory -Force "$dir/docs" | Out-Null
+            Copy-Item docs/*.md "$dir/docs"
             Get-ChildItem -Filter 'LICENSE*' | Copy-Item -Destination $dir
             Compress-Archive "$dir/*" "dist/wg-autoswitch-$version-windows-$arch.zip" -Force
             Remove-Item -Recurse $dir
