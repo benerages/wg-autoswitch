@@ -39,7 +39,7 @@ git push origin v1.3.1
 
 To release, raise the version in [`src/version.h`](../src/version.h) (the only place it is defined), commit, then push the tag `v<version>`. The workflow refuses tags that do not match `version.h`.
 
-Each release ZIP contains `wgas.exe`, `wgas-gui.exe`, `INSTALLATION.txt` (English/German), `README.md`, the pages in `docs/`, `config.example.ini` and the license. The MSI ([`packaging/msi/WgAutoSwitch.wxs`](../packaging/msi/WgAutoSwitch.wxs), WiX Toolset 5) installs the same files. The workflow also writes the winget manifests as a build artifact; [`.github/workflows/winget.yml`](../.github/workflows/winget.yml) submits each published release to winget once the secret `WINGET_TOKEN` is set.
+Each release ZIP contains `wgas.exe`, `wgas-gui.exe`, `INSTALLATION.txt` (English/German), `README.md`, `PRIVACY.md`, `CODE_SIGNING.md`, the pages in `docs/`, `config.example.ini` and the license. The MSI ([`packaging/msi/WgAutoSwitch.wxs`](../packaging/msi/WgAutoSwitch.wxs), WiX Toolset 5) installs the two programs, `INSTALLATION.txt`, `config.example.ini` and the license, without the README and the other pages. The workflow also writes the winget manifests as a build artifact; [`.github/workflows/winget.yml`](../.github/workflows/winget.yml) submits each published release to winget once the secret `WINGET_TOKEN` is set.
 
 ## Layout
 

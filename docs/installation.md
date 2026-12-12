@@ -50,12 +50,14 @@ Installed from the ZIP without the installer: `& "$env:ProgramFiles\WgAutoSwitch
 
 ## Reinstalling WireGuard
 
-Uninstalling WireGuard removes its tunnel services. Your keys and rules are kept in `%ProgramData%\WgAutoSwitch` (tunnels as DPAPI-encrypted `<name>.conf.dpapi`). After reinstalling WireGuard, restore all tunnels from an elevated PowerShell:
+Uninstalling WireGuard removes its tunnel services. Your keys and rules are kept in `%ProgramData%\WgAutoSwitch` (tunnels as DPAPI-encrypted `<name>.conf.dpapi`). After reinstalling WireGuard, restore all tunnels from an elevated PowerShell, in one `wgas import` call:
 
 ```powershell
 $wgas = "$env:ProgramFiles\WgAutoSwitch\wgas.exe"
-Get-ChildItem "$env:ProgramData\WgAutoSwitch\tunnels\*.conf.dpapi" | ForEach-Object { & $wgas import $_.FullName }
+& $wgas import (Get-ChildItem "$env:ProgramData\WgAutoSwitch\tunnels\*.conf.dpapi").FullName
 ```
+
+Import them in one call, not one by one: if the default tunnel is missing after an import, `wgas` makes the first imported tunnel the new default tunnel.
 
 Updating WireGuard needs no action.
 

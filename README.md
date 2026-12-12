@@ -41,7 +41,7 @@ Windows 11 on **ARM64** (Snapdragon, Surface) and **x64** · installer under 1 M
 
 - **Rules instead of clicks.** An ordered list of networks decides: trusted networks get no tunnel, everything else gets your default tunnel. *Save as trusted* creates a rule from the current network in one click.
 - **Hard to fool.** A network counts as trusted only by its gateway MAC plus a second property. A Wi-Fi name alone can be spoofed by anyone.
-- **No leaks while switching.** On a network that needs a tunnel, everything else is blocked until the tunnel is up: for at most 30 seconds by default, or without a time limit in *Strict* mode.
+- **Leak protection while switching.** On a network that needs a tunnel, everything but the tunnel and basic network setup (DHCP, DNS) is blocked until the tunnel is up. By default the block is lifted after 30 seconds with a warning, and traffic is then unprotected; *Strict* mode has no time limit.
 - **Tunnels that stay alive.** A tunnel that stops answering is restarted, and a fallback tunnel can take over.
 - **Quiet on the battery.** The service sleeps until Windows reports a network change. No polling while idle, no telemetry, no listening ports.
 - **Least privilege.** The service runs as a virtual account that may only start, stop and query the tunnel services. The tray app runs without admin rights.
@@ -109,7 +109,7 @@ The names of networks and tunnels, the DNS suffix and the gateway MAC in the scr
 - Fail-safe: if the state is unclear or the configuration is invalid, the default tunnel goes on
 
 **Protection**
-- **Leak protection:** on networks that need a tunnel, everything but the tunnel is blocked until it is up (at most 30 seconds), or permanently in *Strict* mode
+- **Leak protection:** on networks that need a tunnel, everything is blocked until the tunnel is up, except the tunnel itself and what the network needs to work (DHCP, DNS to the network's DNS servers, IPv6 neighbour discovery). The default mode lifts the block after at most 30 seconds and warns that traffic is unprotected; *Strict* mode keeps it with no time limit
 - **Dead tunnel detection:** a tunnel that sends but receives nothing for 30 seconds is restarted; after two restarts an optional fallback tunnel takes over
 - **Portal sign-in** for hotel and train Wi-Fi: for at most 5 minutes only the browser gets onto the network, in a private window, then the tunnel comes back by itself
 
@@ -142,7 +142,7 @@ Intentionally not included: AmneziaWG and proxy mode, which would need a separat
 | No network | no tunnel (saves battery), unless *keep tunnel on without network* is set |
 | Ethernet and Wi-Fi at the same time | no tunnel only if **all** networks say *no tunnel*; on conflicting rules, default tunnel |
 | State unclear, configuration invalid or file permissions unsafe | fail-safe: default tunnel on |
-| Captive portal (hotel, train) | tunnel stays on and the tray app suggests *Sign in to portal* |
+| Captive portal (hotel, train) | tunnel stays on and the tray app suggests *Sign in to portal*. With the option *Wait for captive portal*: tunnel off for all programs until Windows reports internet access, for at most 5 minutes |
 | Tunnel fails to start | retries after 30 s, 2 min and 10 min |
 | Tunnel running but dead | restart, up to two times; then the fallback tunnel |
 
