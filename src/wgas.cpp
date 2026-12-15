@@ -219,7 +219,10 @@ struct SvcState {
 enum PortalReason : int { kPortalEndInternet = 1, kPortalEndTimeout = 2, kPortalEndCancel = 3, kPortalEndNetwork = 4 };
 SvcState g_st;
 
+// Auch aus CtrlHandler (Thread des SCM) aufgerufen: g_ss und der Zaehler nur unter dieser Sperre.
+SRWLOCK g_ssLock = SRWLOCK_INIT;
 void SetSvcStatus(DWORD state, DWORD exitCode = NO_ERROR, DWORD waitHint = 0) {
+    AcquireSRWLockExclusive(&g_ssLock);
     static DWORD checkpoint = 1;
     g_ss.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     g_ss.dwCurrentState = state;
@@ -229,6 +232,7 @@ void SetSvcStatus(DWORD state, DWORD exitCode = NO_ERROR, DWORD waitHint = 0) {
         ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT) : 0;
     g_ss.dwCheckPoint = (state == SERVICE_RUNNING || state == SERVICE_STOPPED) ? 0 : checkpoint++;
     SetServiceStatus(g_ssh, &g_ss);
+    ReleaseSRWLockExclusive(&g_ssLock);
 }
 
 // Einmaliger relativer Timer; 500 ms Toleranz erlauben Windows das Buendeln von Weckungen.
@@ -1300,7 +1304,12 @@ DWORD WINAPI CtrlHandler(DWORD ctrl, DWORD type, LPVOID, LPVOID) {
         switch (ctrl) {
         case SERVICE_CONTROL_STOP:
         case SERVICE_CONTROL_SHUTDOWN:
-            if (g_evStop) SetEvent(g_evStop);
+            // Sofort STOP_PENDING melden: Sonst sieht ein Aufrufer (z. B. wgas update) noch RUNNING, solange der
+            // Hauptthread beschaeftigt ist, und haelt den Stopp faelschlich fuer gescheitert.
+            if (g_evStop) {
+                SetSvcStatus(SERVICE_STOP_PENDING, NO_ERROR, 5000);
+                SetEvent(g_evStop);
+            }
             break;
         case SERVICE_CONTROL_INTERROGATE:
             break;
@@ -1791,20 +1800,30 @@ bool CommitFailsafe(const Config& c) {
 }
 
 // M29: true nur, wenn der Dienst wirklich STOPPED erreicht hat (sonst GetLastError()).
-bool StopAndWait(SC_HANDLE svc, DWORD timeoutMs) {
+// Wartet, bis der Dienst wirklich SERVICE_STOPPED meldet - nicht nur, solange er STOP_PENDING meldet: Ein
+// Dienst kann den Stopp annehmen und noch einen Moment RUNNING melden (aeltere wgas.exe als Dienst tat das).
+bool WaitStopped(SC_HANDLE svc, DWORD timeoutMs) {
+    SERVICE_STATUS ss;
+    for (DWORD waited = 0;; waited += 100) {
+        if (!QueryServiceStatus(svc, &ss)) return false;
+        if (ss.dwCurrentState == SERVICE_STOPPED) return true;
+        if (waited >= timeoutMs) { SetLastError(ERROR_TIMEOUT); return false; }
+        Sleep(100);
+    }
+}
+
+// stopAccepted: der Dienst hat den Stopp angenommen (oder stoppte schon) - auch wenn er nicht rechtzeitig endete.
+bool StopAndWait(SC_HANDLE svc, DWORD timeoutMs, bool* stopAccepted = nullptr) {
+    if (stopAccepted) *stopAccepted = false;
     SERVICE_STATUS ss;
     ZeroMemory(&ss, sizeof ss);
     if (!ControlService(svc, SERVICE_CONTROL_STOP, &ss)) {
         const DWORD e = GetLastError();
-        if (e == ERROR_SERVICE_NOT_ACTIVE) return true;
+        if (e == ERROR_SERVICE_NOT_ACTIVE) { if (stopAccepted) *stopAccepted = true; return true; }
         if (e != ERROR_SERVICE_CANNOT_ACCEPT_CTRL) { SetLastError(e); return false; }
     }
-    if (!WaitWhile(svc, SERVICE_STOP_PENDING, timeoutMs) || !QueryServiceStatus(svc, &ss) ||
-        ss.dwCurrentState != SERVICE_STOPPED) {
-        SetLastError(ERROR_TIMEOUT);
-        return false;
-    }
-    return true;
+    if (stopAccepted) *stopAccepted = true;
+    return WaitStopped(svc, timeoutMs);
 }
 
 bool WaitServiceExists(SC_HANDLE scm, const wchar_t* tunnel, bool exists) {
@@ -2420,12 +2439,15 @@ bool PurgeData(SC_HANDLE scm) {
         const DWORD e = GetLastError();
         if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) { PrintError(g_paths.tunDir, e); ok = false; }
     }
-    wchar_t editDir[MAX_PATH], updDir[MAX_PATH], tmpCfg[MAX_PATH], bakCfg[MAX_PATH];
+    wchar_t editDir[MAX_PATH], updDir[MAX_PATH], tmpCfg[MAX_PATH], bakCfg[MAX_PATH], updLog[MAX_PATH], msiLog[MAX_PATH];
     if (!FormatExact(editDir, _countof(editDir), L"%ls\\edit", g_paths.tunDir) || !CleanDir(editDir, true)) ok = false;
     if (!FormatExact(updDir, _countof(updDir), L"%ls\\update", g_paths.dataDir) || !CleanDir(updDir, false)) ok = false;
-    const wchar_t* cfgFiles[3] = { g_paths.cfg, nullptr, nullptr };
+    // Konfiguration samt Sicherung/Zwischenstand und die Protokolle der Updates (sonst bliebe der Ordner stehen).
+    const wchar_t* cfgFiles[5] = { g_paths.cfg, nullptr, nullptr, nullptr, nullptr };
     if (FormatExact(tmpCfg, _countof(tmpCfg), L"%ls.tmp", g_paths.cfg)) cfgFiles[1] = tmpCfg;
     if (FormatExact(bakCfg, _countof(bakCfg), L"%ls.bak", g_paths.cfg)) cfgFiles[2] = bakCfg;
+    if (FormatExact(updLog, _countof(updLog), L"%ls\\update.log", g_paths.dataDir)) cfgFiles[3] = updLog;
+    if (FormatExact(msiLog, _countof(msiLog), L"%ls\\update-msi.log", g_paths.dataDir)) cfgFiles[4] = msiLog;
     for (const wchar_t* file : cfgFiles) {
         if (file && !DeleteFileW(file) && GetLastError() != ERROR_FILE_NOT_FOUND) { PrintError(file, GetLastError()); ok = false; }
     }
@@ -3335,6 +3357,88 @@ int DispatchBackup(bool backup, const wchar_t* file, const wchar_t* pwfile) {
     return rc;
 }
 
+// Protokoll eines Updates: jeder Schritt mit Uhrzeit und Fehlernummer in <Datenordner>\update.log (der Ordner
+// ist nur fuer Admins/SYSTEM beschreibbar). Damit bleibt ein Abbruch nachvollziehbar, auch wenn msiexec (mit
+// eigenem Protokoll update-msi.log) gar nicht mehr gestartet wurde. Fehler beim Schreiben sind unerheblich.
+struct UpdateLog {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    UpdateLog() = default;
+    UpdateLog(const UpdateLog&) = delete;
+    UpdateLog& operator=(const UpdateLog&) = delete;
+    ~UpdateLog() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    void Open(const wchar_t* path) {
+        h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+    }
+    void Line(const wchar_t* fmt, ...) {
+        if (h == INVALID_HANDLE_VALUE) return;
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        wchar_t text[1024];
+        FormatBuf(text, _countof(text), L"%04u-%02u-%02u %02u:%02u:%02u.%03u  ", t.wYear, t.wMonth, t.wDay, t.wHour,
+                  t.wMinute, t.wSecond, t.wMilliseconds);
+        const size_t used = wcslen(text);
+        va_list ap;
+        va_start(ap, fmt);
+        _vsnwprintf_s(text + used, _countof(text) - used, _TRUNCATE, fmt, ap);
+        va_end(ap);
+        Appendf(text, _countof(text), L"\r\n");
+        char utf8[3 * _countof(text)];
+        const int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, utf8, sizeof utf8, nullptr, nullptr);
+        DWORD written = 0;
+        if (n > 1) WriteFile(h, utf8, static_cast<DWORD>(n - 1), &written, nullptr);
+    }
+};
+
+// Umbenennen mit kurzen Wiederholungen: Virenscanner, Suchindex oder Defender halten eine eben benutzte
+// Programmdatei manchmal fuer einen Moment ohne Freigabe zum Umbenennen offen (Fehler 5/32/33).
+DWORD MoveFileWithRetry(const wchar_t* from, const wchar_t* to) {
+    for (int attempt = 1;; ++attempt) {
+        if (MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return NO_ERROR;
+        const DWORD e = GetLastError();
+        const bool transient = e == ERROR_SHARING_VIOLATION || e == ERROR_ACCESS_DENIED || e == ERROR_LOCK_VIOLATION;
+        if (!transient || attempt >= 10) return e;
+        Sleep(300);
+    }
+}
+
+// Nach einem Abbruch: Dienst wieder starten. Hat er einen Stopp angenommen (stopAccepted), zuerst wirklich
+// SERVICE_STOPPED abwarten - ein angenommener Stopp kann noch RUNNING melden, und ein Start davor waere ein
+// Scheinerfolg (der Dienst hielte danach trotzdem an). Ohne angenommenen Stopp: starten bzw. bestaetigen.
+bool RestartServiceAfterUpdate(SC_HANDLE svc, UpdateLog& log, bool stopAccepted) {
+    if (!svc) return true;
+    if (stopAccepted && !WaitStopped(svc, 30000)) {
+        log.Line(L"Dienst wieder starten: FEHLGESCHLAGEN - der Stopp endete nicht innerhalb von 30 s (Fehler %lu)",
+                 GetLastError());
+        return false;
+    }
+    DWORD err = NO_ERROR;
+    if (!StartServiceW(svc, 0, nullptr)) {
+        err = GetLastError();
+        if (err == ERROR_SERVICE_ALREADY_RUNNING) err = NO_ERROR;
+    }
+    SERVICE_STATUS ss;
+    ZeroMemory(&ss, sizeof ss);
+    bool ok = false;
+    if (err == NO_ERROR) {
+        // Start abwarten; eine fehlgeschlagene Statusabfrage behaelt ihren eigenen Fehler (kein Schein-Timeout).
+        for (DWORD waited = 0;; waited += 100) {
+            if (!QueryServiceStatus(svc, &ss)) { err = GetLastError(); break; }
+            if (ss.dwCurrentState != SERVICE_START_PENDING) break;
+            if (waited >= 15000) { err = ERROR_TIMEOUT; break; }
+            Sleep(100);
+        }
+        if (err == NO_ERROR) {
+            if (ss.dwCurrentState == SERVICE_RUNNING) ok = true;
+            else err = ss.dwWin32ExitCode == ERROR_SERVICE_SPECIFIC_ERROR ? ss.dwServiceSpecificExitCode
+                     : ss.dwWin32ExitCode != NO_ERROR ? ss.dwWin32ExitCode : ERROR_SERVICE_NOT_ACTIVE;
+        }
+    }
+    log.Line(L"Dienst wieder starten: %ls (Fehler %lu, Zustand %lu)", ok ? L"ok" : L"FEHLGESCHLAGEN", err,
+             ss.dwCurrentState);
+    return ok;
+}
+
 // Installiert ein heruntergeladenes Update (von wgas-gui.exe per UAC gestartet).
 // Sicherheit: laeuft nur als installierte wgas.exe (Admin-geschuetzter Ordner). SHA256SUMS.txt, die
 // Signatur und das MSI-Paket werden zuerst in einen nur fuer Admins/SYSTEM beschreibbaren Ordner kopiert
@@ -3394,6 +3498,13 @@ int CmdUpdate(const wchar_t* srcDir) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
         return 1;
     }
+    UpdateLog ulog;
+    {
+        wchar_t logPath[MAX_PATH];
+        if (FormatExact(logPath, _countof(logPath), L"%ls\\update.log", g_paths.dataDir)) ulog.Open(logPath);
+    }
+    ulog.Line(L"Update %ls -> %u.%u.%u (%ls), Paket %ls, Quelle %ls", WGAS_VERSION_WSTR, ver[0], ver[1], ver[2],
+              NativeArch(), pkgName, srcDir);
     const wchar_t* const files[3] = { kSumsName, kSigName, pkgName };
     wchar_t staged[3][MAX_PATH] = {};
     for (int i = 0; i < 3; ++i) {
@@ -3410,6 +3521,7 @@ int CmdUpdate(const wchar_t* srcDir) {
     for (int i = 0; i < 3; ++i) {
         wchar_t src[MAX_PATH];
         if (!FormatExact(src, _countof(src), L"%ls\\%ls", srcDir, files[i]) || !CopyFileW(src, staged[i], FALSE)) {
+            ulog.Line(L"Kopieren in den Update-Ordner fehlgeschlagen: %ls (Fehler %lu)", files[i], GetLastError());
             cleanStaging();
             Err(T(L"Fehler: %ls fehlt im Update-Paket.\n"), files[i]);
             return 1;
@@ -3439,10 +3551,12 @@ int CmdUpdate(const wchar_t* srcDir) {
     if (sums) LocalFree(sums);
     if (sig) LocalFree(sig);
     if (!verified) {
+        ulog.Line(L"Pruefung fehlgeschlagen (Signatur/Pruefsumme): erwartet %ls, ist %ls", want, actual);
         cleanStaging();
         Err(T(L"Fehler: Das Update-Paket ist nicht gültig signiert oder beschädigt.\n"));
         return 1;
     }
+    ulog.Line(L"Signatur und Pruefsumme ok");
 
     // Dienst anhalten; laufende Programme (dieser Prozess, die Oberflaeche) lassen sich nicht
     // ueberschreiben, aber umbenennen: alt -> *.old. msiexec legt die neuen Dateien dann an den
@@ -3454,13 +3568,20 @@ int CmdUpdate(const wchar_t* srcDir) {
         if (scm) CloseServiceHandle(scm);
     };
     // M25/M29: Steht der Dienst nicht sicher, keine Dateien anfassen.
-    if (svc && !StopAndWait(svc, 15000)) {
+    ulog.Line(L"Dienststeuerung: SCM %ls, Dienst %ls (Fehler %lu)", scm ? L"ok" : L"FEHLT", svc ? L"ok" : L"FEHLT",
+              svc ? NO_ERROR : GetLastError());
+    bool stopAccepted = false;
+    if (svc && !StopAndWait(svc, 15000, &stopAccepted)) {
         const DWORD e = GetLastError();
+        ulog.Line(L"Dienst anhalten fehlgeschlagen (Fehler %lu, Stopp angenommen: %ls)", e, stopAccepted ? L"ja" : L"nein");
+        // Ein Stopp, der nur laenger dauert, endet trotzdem: Dienst danach wieder starten statt ihn aus zu lassen.
+        RestartServiceAfterUpdate(svc, ulog, stopAccepted);
         cleanStaging();
         closeScm();
         PrintError(T(L"Dienst anhalten"), e);
         return 1;
     }
+    ulog.Line(L"Dienst angehalten");
     static const wchar_t* const kFiles[] = { L"wgas.exe", L"wgas-gui.exe" };
     bool ok = true;
     bool moved[2] = { false, false };
@@ -3475,6 +3596,7 @@ int CmdUpdate(const wchar_t* srcDir) {
             break;
         }
         if (FileExists(oldPaths[i]) && !DeleteFileW(oldPaths[i])) {
+            ulog.Line(L"Alte Datei %ls noch in Gebrauch (Fehler %lu): anderer Name", oldPaths[i], GetLastError());
             // Rest eines frueheren Updates, noch in Gebrauch: eindeutigen Namen verwenden
             if (!FormatExact(oldPaths[i], _countof(oldPaths[i]), L"%ls.%lu.old", target, GetTickCount())) {
                 replaceErr = ERROR_FILENAME_EXCED_RANGE;
@@ -3483,8 +3605,10 @@ int CmdUpdate(const wchar_t* srcDir) {
             }
         }
         if (FileExists(target)) {
-            if (!MoveFileExW(target, oldPaths[i], MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                replaceErr = GetLastError();
+            const DWORD e = MoveFileWithRetry(target, oldPaths[i]);
+            ulog.Line(L"Umbenennen %ls -> %ls: %ls (Fehler %lu)", target, oldPaths[i], e == NO_ERROR ? L"ok" : L"FEHLGESCHLAGEN", e);
+            if (e != NO_ERROR) {
+                replaceErr = e;
                 ok = false;
                 break;
             }
@@ -3494,30 +3618,24 @@ int CmdUpdate(const wchar_t* srcDir) {
     // M25: Jeden Schritt der Rueckabwicklung pruefen; "wiederhergestellt" nur, wenn alles zurueck ist und der Dienst laeuft.
     auto rollback = [&]() -> bool {
         bool rbOk = true;
+        ulog.Line(L"Rueckabwicklung");
         for (int i = 0; i < 2; ++i) {
             if (!moved[i]) continue;
             wchar_t target[MAX_PATH];
-            if (FormatExact(target, _countof(target), L"%ls\\%ls", g_paths.progDir, kFiles[i]) &&
-                MoveFileExW(oldPaths[i], target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            const DWORD e = FormatExact(target, _countof(target), L"%ls\\%ls", g_paths.progDir, kFiles[i])
+                                ? MoveFileWithRetry(oldPaths[i], target) : ERROR_FILENAME_EXCED_RANGE;
+            ulog.Line(L"Zurueck %ls: %ls (Fehler %lu)", kFiles[i], e == NO_ERROR ? L"ok" : L"FEHLGESCHLAGEN", e);
+            if (e == NO_ERROR)
                 moved[i] = false;
             else
                 rbOk = false;
         }
-        if (svc) {
-            DWORD se = NO_ERROR;
-            if (!StartServiceW(svc, 0, nullptr)) {
-                se = GetLastError();
-                if (se == ERROR_SERVICE_ALREADY_RUNNING) se = NO_ERROR;
-            }
-            SERVICE_STATUS ss;
-            ZeroMemory(&ss, sizeof ss);
-            if (se != NO_ERROR || !WaitWhile(svc, SERVICE_START_PENDING, 15000) || !QueryServiceStatus(svc, &ss) ||
-                ss.dwCurrentState != SERVICE_RUNNING)
-                rbOk = false;
-        }
+        // Der eigene Stopp ist hier abgeschlossen; msiexec kann den Dienst schon wieder gestartet haben.
+        if (!RestartServiceAfterUpdate(svc, ulog, false)) rbOk = false;
         return rbOk;
     };
     if (!ok) {
+        ulog.Line(L"Dateien konnten nicht ersetzt werden (Fehler %lu)", replaceErr);
         const bool restored = rollback();
         cleanStaging();
         closeScm();
@@ -3541,7 +3659,11 @@ int CmdUpdate(const wchar_t* srcDir) {
         FormatExact(cmd, _countof(cmd),
                     L"\"%ls\" /i \"%ls\" /qn /norestart MSIRESTARTMANAGERCONTROL=Disable WGAS_INAPP_UPDATE=1 /l*v \"%ls\"",
                     msiexec, staged[2], log))
+    {
+        ulog.Line(L"msiexec startet (Protokoll %ls)", log);
         code = RunProcessWait(msiexec, cmd, 15 * 60 * 1000, false);
+    }
+    ulog.Line(L"msiexec beendet: Code %lu", code);
     if (code == ERROR_TIMEOUT) {
         // msiexec laeuft noch: nichts zurueckdrehen, sonst arbeiten beide gegeneinander.
         closeScm();
@@ -3563,6 +3685,7 @@ int CmdUpdate(const wchar_t* srcDir) {
     closeScm();
     for (int i = 0; i < 2; ++i)
         if (moved[i]) MoveFileExW(oldPaths[i], nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);   // alte Datei beim Neustart loeschen
+    ulog.Line(L"Update auf %u.%u.%u installiert", ver[0], ver[1], ver[2]);
     Out(T(L"Update auf %u.%u.%u installiert.\n"), ver[0], ver[1], ver[2]);
     return 0;
 }
