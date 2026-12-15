@@ -31,7 +31,7 @@ winget install benerages.WgAutoSwitch
 
 ## Update
 
-- Tray menu › **Install update …**: downloads the installer for your device, checks its signature and checksum (see [Release signing](security.md#release-signing)) and installs it after one UAC prompt. While it installs, the tray icon says so; afterwards the tray app restarts by itself and a notification shows the new version.
+- Tray menu › **Install update …**: downloads the installer for your device, checks its signature and checksum (see [Release signing](security.md#release-signing)) and installs it after one UAC prompt. While it installs, the tray icon says so; afterwards the tray app restarts by itself and a notification shows the new version. If the update stops partway, the old version and the service are restored. Every step, with its error code, is written to `C:\ProgramData\WgAutoSwitch\update.log` (readable by administrators); the installer's own log is `update-msi.log` in the same folder.
 - Or `winget upgrade benerages.WgAutoSwitch`, or run the new installer.
 
 Configuration, rules and tunnels in `%ProgramData%\WgAutoSwitch` are kept.

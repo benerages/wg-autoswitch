@@ -10,7 +10,8 @@
 #   3. Upgrade von Hand bei laufender Oberflaeche (-UpgradeMsi: dieselben Programme, Version+1)
 #   4. Update wie "wgas update" nachgestellt: Dienst aus, Programme in *.old umbenannt, msiexec mit
 #      MSIRESTARTMANAGERCONTROL=Disable WGAS_INAPP_UPDATE=1
-#   5. Echtes "wgas update" mit dem Testpaket aus -TestPkgDir: base.msi (Version V) und update\ mit
+#   5. Abgebrochenes "wgas update" (wgas-gui.exe gesperrt): Rueckabwicklung, Dienst laeuft wieder, update.log
+#   6. Echtes "wgas update" mit dem Testpaket aus -TestPkgDir: base.msi (Version V) und update\ mit
 #      wg-autoswitch-<V+1>-windows-<arch>.msi, SHA256SUMS.txt und SHA256SUMS.txt.sig. Die Programme darin
 #      sind mit einem Wegwerf-Release-Schluessel gebaut (build.cmd, WGAS_TEST_KEY_DIR), mit dem auch die
 #      Pruefsummen signiert sind - der echte Signaturweg, nur mit anderem Schluessel.
@@ -130,15 +131,38 @@ if ($gui.HasExited) { throw 'Das Update hat die laufende Oberflaeche beendet' }
 Stop-Gui
 Invoke-Msi '/x' 'msi-uninstall4.log' $upd; Assert-Removed
 
-'Echtes Update: wgas update mit signiertem Testpaket (Wegwerfschluessel), Oberflaeche laeuft'
+'Abgebrochenes Update: wgas-gui.exe gesperrt -> Rueckabwicklung, Dienst laeuft danach wieder'
 Invoke-Msi '/i' 'msi-e2e-install.log' $testBase; Assert-Installed $Version
 $gui = Start-Gui
+# Sperre ohne Freigabe zum Umbenennen/Loeschen (wie ein Scanner, der die Datei offen haelt): das Umbenennen in
+# *.old scheitert auch nach den Wiederholungen.
+$lock = [IO.File]::Open("$prog\wgas-gui.exe", 'Open', 'Read', 'Read')
+try {
+    $out = & "$prog\wgas.exe" --silent update $testUpdDir
+    $rc = $LASTEXITCODE
+} finally { $lock.Dispose() }
+$out
+Copy-Item "$env:ProgramData\WgAutoSwitch\update.log" "$LogDir\wgas-update-locked.log" -ErrorAction SilentlyContinue
+if ($rc -eq 0) { throw 'wgas update trotz gesperrter Datei erfolgreich' }
+Assert-Installed $Version
+foreach ($f in 'wgas.exe.old', 'wgas-gui.exe.old') { if (Test-Path "$prog\$f") { throw "$f nach der Rueckabwicklung noch vorhanden" } }
+$ulog = Get-Content -Raw "$env:ProgramData\WgAutoSwitch\update.log"
+foreach ($needle in 'Rueckabwicklung', 'Dienst wieder starten: ok') {
+    if ($ulog -notmatch [regex]::Escape($needle)) { throw "update.log enthaelt nicht '$needle'" }
+}
+if ($gui.HasExited) { throw 'Das abgebrochene Update hat die laufende Oberflaeche beendet' }
+
+'Echtes Update: wgas update mit signiertem Testpaket (Wegwerfschluessel), Oberflaeche laeuft'
 $out = & "$prog\wgas.exe" --silent update $testUpdDir
 $rc = $LASTEXITCODE
 $out
-# Protokoll des msiexec-Laufs aus "wgas update" (liegt im Datenordner) fuer die Log-Artefakte sichern.
+# Protokolle aus "wgas update" (liegen im Datenordner) fuer die Log-Artefakte sichern.
 Copy-Item "$env:ProgramData\WgAutoSwitch\update-msi.log" "$LogDir\msi-e2e-update.log" -ErrorAction SilentlyContinue
+Copy-Item "$env:ProgramData\WgAutoSwitch\update.log" "$LogDir\wgas-update.log" -ErrorAction SilentlyContinue
 if ($rc -ne 0) { throw "wgas update: Exitcode $rc" }
+if ((Get-Content -Raw "$env:ProgramData\WgAutoSwitch\update.log") -notmatch "Update auf $([regex]::Escape($nextVersion)) installiert") {
+    throw 'update.log meldet keinen Abschluss'
+}
 Assert-Installed $nextVersion
 if ($gui.HasExited) { throw 'wgas update hat die laufende Oberflaeche beendet' }
 Stop-Gui
