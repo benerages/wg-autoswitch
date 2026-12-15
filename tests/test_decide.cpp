@@ -405,6 +405,39 @@ int main() {
         CHECK(HealthUpdate(h, 55000, 0, 700) == HealthVerdict::Dead);       // Abstand 30 s = kHealthGapMs
     }
 
+    // Kein Handshake (Netz blockiert den Port): WireGuardNT zaehlt dann nichts als gesendet, sondern verwirft
+    // Pakete (ifOutDiscards). Verworfene Pakete zaehlen wie Senden -> tot, als "unerreichbar" markiert.
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        CHECK(HealthUpdate(h, 0, 500, 900, 10) == HealthVerdict::Wait);
+        CHECK(HealthUpdate(h, 10000, 500, 900, 200) == HealthVerdict::Wait);    // Anlaufzeit
+        CHECK(HealthUpdate(h, 20000, 500, 900, 400) == HealthVerdict::Quiet);   // erst 20 s ohne rx
+        CHECK(HealthUpdate(h, 30000, 500, 900, 600) == HealthVerdict::Dead);
+        CHECK(h.unreachable);
+        // Schwelle: weniger als kHealthDiscardPkts verworfene Pakete reichen nicht
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 0, 100);
+        CHECK(HealthUpdate(h, 20000, 0, 0, 100 + kHealthDiscardPkts - 1) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 30000, 0, 0, 100 + kHealthDiscardPkts - 1) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 40000, 0, 0, 100 + kHealthDiscardPkts) == HealthVerdict::Dead);
+        // tot durch gesendete Bytes: nicht "unerreichbar"
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 0, 0);
+        CHECK(HealthUpdate(h, 30000, 0, 1000, 0) == HealthVerdict::Dead);
+        CHECK(!h.unreachable);
+        // rx kommt (Handshake-Antwort/Keepalive): lebendig, verworfene Pakete davor zaehlen nicht mehr
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 0, 0);
+        CHECK(HealthUpdate(h, 20000, 0, 0, 300) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 30000, 64, 0, 300) == HealthVerdict::Alive);
+        CHECK(HealthUpdate(h, 60000, 64, 0, 300) == HealthVerdict::Quiet);   // 30 s still, nichts verworfen
+        // Zaehler der verworfenen Pakete kleiner (Adapter neu): neue Basis
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 0, 5000);
+        CHECK(HealthUpdate(h, 20000, 0, 0, 3) == HealthVerdict::Wait);
+    }
+
     // Toter Tunnel: Vorgehen nach dem n-ten Ausfall in Folge
     {
         CHECK(HealthOnDead(1, true) == HealthAction::Restart);

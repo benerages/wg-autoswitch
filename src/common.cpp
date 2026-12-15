@@ -1179,8 +1179,9 @@ bool EnumTunnels(SC_HANDLE scm, const Config* cfg, KnownTunnels& k) {
     return ok != FALSE;
 }
 
-bool TunnelTraffic(const wchar_t* tunnel, ULONG64& rx, ULONG64& tx) {
+bool TunnelTraffic(const wchar_t* tunnel, ULONG64& rx, ULONG64& tx, ULONG64* outDiscards) {
     rx = tx = 0;
+    if (outDiscards) *outDiscards = 0;
     NET_LUID luid;
     if (ConvertInterfaceAliasToLuid(tunnel, &luid) != NO_ERROR) return false;
     MIB_IF_ROW2 r;
@@ -1189,6 +1190,7 @@ bool TunnelTraffic(const wchar_t* tunnel, ULONG64& rx, ULONG64& tx) {
     if (GetIfEntry2(&r) != NO_ERROR) return false;
     rx = r.InOctets;
     tx = r.OutOctets;
+    if (outDiscards) *outDiscards = r.OutDiscards;
     return true;
 }
 
