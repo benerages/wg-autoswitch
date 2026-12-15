@@ -3623,7 +3623,8 @@ int CmdUpdate(const wchar_t* srcDir) {
             else
                 rbOk = false;
         }
-        if (!RestartServiceAfterUpdate(svc, ulog, true)) rbOk = false;   // hier ist der Dienst sicher gestoppt
+        // Der eigene Stopp ist hier abgeschlossen; msiexec kann den Dienst schon wieder gestartet haben.
+        if (!RestartServiceAfterUpdate(svc, ulog, false)) rbOk = false;
         return rbOk;
     };
     if (!ok) {
