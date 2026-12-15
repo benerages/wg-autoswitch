@@ -427,6 +427,10 @@ inline unsigned long long CaptiveRemaining(CaptiveEpisode& e, bool hold, unsigne
 // Der Dienst liest alle kHealthTickMs die Zaehler des Tunnel-Adapters (Bytes empfangen/gesendet).
 // "Tot" heisst: seit mindestens kHealthDeadMs kommt nichts mehr an (rx unveraendert), obwohl in dieser
 // Zeit mindestens kHealthTxBytes gesendet wurden. Ein ruhender Tunnel (tx unveraendert) ist nie tot.
+// Ohne Handshake (Netz blockiert den WireGuard-Port) zaehlt WireGuardNT nichts als gesendet: Pakete warten
+// in einer Warteschlange und landen beim Ueberlauf oder nach 90 s Handshake-Versuchen in ifOutDiscards.
+// Darum gelten mindestens kHealthDiscardPkts verworfene ausgehende Pakete ebenfalls als "gesendet";
+// ist der Tunnel nur deshalb tot, ist unreachable gesetzt (Hinweis: Port gesperrt oder Portal-Anmeldung).
 // Die ersten kHealthGraceMs nach dem (Neu-)Start fuehren nie zu "tot" (Handshake).
 // Ablauf: HealthReset beim (Neu-)Start, gleich danach eine Basismessung (HealthUpdate liefert Wait),
 // dann je Takt HealthUpdate.
@@ -435,6 +439,10 @@ constexpr unsigned long long kHealthTickMs   = 10000;
 constexpr unsigned long long kHealthGraceMs  = 15000;
 constexpr unsigned long long kHealthDeadMs   = 30000;
 constexpr unsigned long long kHealthTxBytes  = 512;
+constexpr unsigned long long kHealthDiscardPkts = 8;
+// Verworfene Pakete zaehlen erst, wenn die erste Verwerfung so alt ist: Ein ruhender, gesunder Tunnel mit
+// abgelaufenem Schluessel kann bei einem Schwall kurz ueberlaufen, bevor die Handshake-Antwort (1 RTT) da ist.
+constexpr unsigned long long kHealthDiscardWaitMs = 15000;
 constexpr unsigned long long kHealthGapMs    = 3 * kHealthTickMs;   // laengere Messluecke (Standby) -> neue Basis
 constexpr int                kHealthRestarts = 2;     // Neustarts, bevor Ersatztunnel/Backoff greift
 
@@ -449,9 +457,14 @@ struct TunnelHealth {
     unsigned long long startMs;     // (Neu-)Start des Tunnels bzw. Beginn der Ueberwachung
     unsigned long long rxSinceMs;   // Zeitpunkt der letzten rx-Zunahme (bzw. der Basismessung)
     unsigned long long lastMs;      // Zeitpunkt der letzten Messung
-    unsigned long long lastRx, lastTx;
+    unsigned long long lastRx, lastTx, lastDisc;
     unsigned long long txAtRx;      // tx zum Zeitpunkt rxSinceMs
+    unsigned long long discAtRx;    // verworfene ausgehende Pakete zum Zeitpunkt rxSinceMs
+    unsigned long long discSinceMs; // Beginn des aktuellen Verwerfungs-Schwalls (gueltig, wenn discSeen)
+    unsigned long long discLastMs;  // letzte Zunahme der verworfenen Pakete
+    bool               discSeen;
     bool               have;        // Basismessung vorhanden
+    bool               unreachable; // letztes "tot" nur wegen verworfener Pakete (kein Handshake)
 };
 
 inline void HealthReset(TunnelHealth& h, unsigned long long nowMs) {
@@ -460,32 +473,53 @@ inline void HealthReset(TunnelHealth& h, unsigned long long nowMs) {
 }
 
 inline HealthVerdict HealthUpdate(TunnelHealth& h, unsigned long long nowMs, unsigned long long rx,
-                                  unsigned long long tx) {
+                                  unsigned long long tx, unsigned long long disc = 0) {
     // Erste Messung oder Zaehler kleiner geworden (Adapter neu angelegt): neue Basis, kein Urteil.
     // Grosse Messluecke (Standby: GetTickCount64 laeuft weiter, Netz kommt erst wieder): neue Basis
     // samt neuer Anlaufzeit, sonst wuerde die Schlafenszeit als "nichts empfangen" gezaehlt.
     const bool gap = h.have && (nowMs < h.lastMs || nowMs - h.lastMs > kHealthGapMs);
     if (gap) h.startMs = nowMs;
     h.lastMs = nowMs;
-    if (!h.have || gap || rx < h.lastRx || tx < h.lastTx) {
+    if (!h.have || gap || rx < h.lastRx || tx < h.lastTx || disc < h.lastDisc) {
         h.have = true;
         h.rxSinceMs = nowMs;
         h.lastRx = rx;
         h.lastTx = tx;
+        h.lastDisc = disc;
         h.txAtRx = tx;
+        h.discAtRx = disc;
+        h.discSeen = false;
+        h.unreachable = false;
         return HealthVerdict::Wait;
     }
     const bool rxGrew = rx > h.lastRx;
+    const bool discGrew = disc > h.lastDisc;
     h.lastRx = rx;
     h.lastTx = tx;
+    h.lastDisc = disc;
     if (rxGrew) {
         h.rxSinceMs = nowMs;
         h.txAtRx = tx;
+        h.discAtRx = disc;
+        h.discSeen = false;
+        h.unreachable = false;
+        return HealthVerdict::Alive;   // Lebenszeichen zaehlt auch in der Anlaufzeit
     }
-    if (rxGrew) return HealthVerdict::Alive;   // Lebenszeichen zaehlt auch in der Anlaufzeit
+    // Ein Schwall beginnt neu, wenn vorher laenger als kHealthDeadMs nichts verworfen wurde: Alte, vereinzelte
+    // Verwerfungen duerfen die Wartezeit fuer einen spaeteren Schwall nicht verkuerzen.
+    if (discGrew) {
+        if (!h.discSeen || nowMs - h.discLastMs > kHealthDeadMs) h.discSinceMs = nowMs;
+        h.discSeen = true;
+        h.discLastMs = nowMs;
+    }
     if (nowMs - h.startMs < kHealthGraceMs) return HealthVerdict::Wait;
-    if (nowMs - h.rxSinceMs >= kHealthDeadMs && tx - h.txAtRx >= kHealthTxBytes) return HealthVerdict::Dead;
-    return HealthVerdict::Quiet;
+    if (nowMs - h.rxSinceMs < kHealthDeadMs) return HealthVerdict::Quiet;
+    const bool sent = tx - h.txAtRx >= kHealthTxBytes;
+    const bool dropped = disc - h.discAtRx >= kHealthDiscardPkts && h.discSeen &&
+                         nowMs - h.discSinceMs >= kHealthDiscardWaitMs;
+    if (!sent && !dropped) return HealthVerdict::Quiet;
+    h.unreachable = !sent;
+    return HealthVerdict::Dead;
 }
 
 // Was tun nach dem fails-ten Ausfall in Folge (1, 2, ...)? Die ersten kHealthRestarts Ausfaelle: Neustart.

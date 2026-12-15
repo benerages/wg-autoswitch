@@ -206,8 +206,9 @@ bool   WaitWhile(SC_HANDLE h, DWORD pendingState, DWORD timeoutMs);
 // Tunnel aus der Konfiguration plus alle installierten WireGuardTunnel$*-Dienste.
 bool   EnumTunnels(SC_HANDLE scm, const Config* cfg, KnownTunnels& k);
 int    FindKnown(const KnownTunnels& k, const wchar_t* name);
-// Empfangene/gesendete Bytes des WireGuard-Adapters (Alias = Tunnelname).
-bool   TunnelTraffic(const wchar_t* tunnel, ULONG64& rx, ULONG64& tx);
+// Empfangene/gesendete Bytes des WireGuard-Adapters (Alias = Tunnelname); optional die verworfenen
+// ausgehenden Pakete (WireGuardNT ohne Handshake: Warteschlange uebergelaufen oder Handshake aufgegeben).
+bool   TunnelTraffic(const wchar_t* tunnel, ULONG64& rx, ULONG64& tx, ULONG64* outDiscards = nullptr);
 DWORD  ServiceProcessId();   // 0 = Dienst laeuft nicht
 
 // ------------------------------------------------------------------ Version, Signatur, Pruefsummen
@@ -257,6 +258,7 @@ enum HealthEvent : int {
     kHealthFallback  = 2,   // auf den Ersatztunnel umgeschaltet (Tunnel = Ersatztunnel)
     kHealthStillDead = 3,   // weiterhin tot, kein Ersatztunnel: Neustarts mit Wartezeit
     kHealthRecovered = 4,   // nach einem Neustart kommen wieder Daten an
+    kHealthUnreachable = 5, // kein Handshake mit dem Server (Port gesperrt/Portal?), Tunnel neu gestartet
 };
 // Ereignisse des Schutzes vor Datenlecks (Statuszeile GUARD <aktiv> <modus> <seq> <ereignis>).
 enum GuardEvent : int {

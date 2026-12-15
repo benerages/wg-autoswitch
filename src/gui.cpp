@@ -2730,7 +2730,9 @@ void OnStatusResult(StatusResult* r) {
             const wchar_t* fmt = g_m.healthEvent == kHealthRestarted ? T(L"Tunnel %ls hat nicht geantwortet und wurde neu gestartet.")
                                : g_m.healthEvent == kHealthFallback ? T(L"Der Tunnel antwortet nicht – Ersatztunnel %ls ist jetzt aktiv.")
                                : g_m.healthEvent == kHealthStillDead ? T(L"Tunnel %ls antwortet weiterhin nicht. Der Dienst versucht es in Abständen erneut.")
-                               : g_m.healthEvent == kHealthRecovered ? T(L"Tunnel %ls antwortet wieder.") : nullptr;
+                               : g_m.healthEvent == kHealthRecovered ? T(L"Tunnel %ls antwortet wieder.")
+                               : g_m.healthEvent == kHealthUnreachable ? T(L"Tunnel %ls erreicht den Server nicht – blockiert das Netz den WireGuard-Port, oder ist eine Portal-Anmeldung nötig?")
+                               : nullptr;
             if (fmt) {
                 FormatBuf(text, _countof(text), fmt, g_m.healthTunnel);
                 ShowBalloon(2, kTitle, text);

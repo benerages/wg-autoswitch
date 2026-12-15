@@ -355,8 +355,8 @@ void HealthStop(SvcState& st) {
 // Neue Messbasis nach (Neu-)Start: Anlaufzeit beginnt, Zaehler gleich lesen (Daten der ersten Sekunden zaehlen).
 void HealthBaseline(SvcState& st) {
     HealthReset(st.health, GetTickCount64());
-    ULONG64 rx = 0, tx = 0;
-    if (TunnelTraffic(st.healthTunnel, rx, tx)) HealthUpdate(st.health, GetTickCount64(), rx, tx);
+    ULONG64 rx = 0, tx = 0, disc = 0;
+    if (TunnelTraffic(st.healthTunnel, rx, tx, &disc)) HealthUpdate(st.health, GetTickCount64(), rx, tx, disc);
 }
 
 void HealthArm(SvcState& st, ULONGLONG ms) {
@@ -855,8 +855,40 @@ void HealthTick(SvcState& st) {
     wchar_t name[kNameLen];
     StrCopy(name, kNameLen, st.healthTunnel);
 
+    // Vor jedem Neustart (auch nach der Backoff-Wartezeit): von aussen beendet? Dann nicht wieder starten.
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    const TState ts = scm ? QueryTunnel(scm, name) : TState::Error;
+    const bool fbInstalled = scm && g_cfg.fallbackTunnel >= 0 &&
+                             QueryTunnel(scm, g_cfg.tunnels[g_cfg.fallbackTunnel]) != TState::Missing;
+    if (scm) CloseServiceHandle(scm);
+    if (ts == TState::Stopped || ts == TState::Missing) {
+        // Von aussen beendet (WireGuard-Oberflaeche, Absturz): nicht eigenmaechtig wieder starten.
+        Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" laeuft nicht mehr (ausserhalb von WG-AutoSwitch beendet?). Ueberwachung ruht bis zum naechsten Schaltvorgang."),
+            name);
+        HealthStop(st);
+        GuardAfter(st);   // strict: Sperre bleibt, aber ohne Freigabe des verschwundenen Adapters
+        PulseState();
+        return;
+    }
+
     if (st.healthRestartDue) {   // Wartezeit des Backoffs vorbei
+        // Gerade im Wechsel (z. B. ein Stopp von aussen laeuft): nicht dazwischenfahren, naechsten Takt abwarten.
+        if (ts != TState::Running) {
+            HealthArm(st, kHealthTickMs);
+            return;
+        }
         st.healthRestartDue = false;
+        // Inzwischen wieder Daten empfangen (z. B. Handshake gelungen)? Dann nicht neu starten.
+        ULONG64 rx = 0, tx = 0;
+        if (TunnelTraffic(name, rx, tx) && st.health.have && rx > st.health.lastRx) {
+            st.healthFails = 0;
+            Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" antwortet wieder."), name);
+            HealthRaise(st, kHealthRecovered, name);
+            PulseState();
+            HealthBaseline(st);
+            HealthArm(st, kHealthTickMs);
+            return;
+        }
         GuardBeforeRestart(st);
         const DWORD e = RestartTunnel(name);
         GuardAfter(st);
@@ -872,27 +904,12 @@ void HealthTick(SvcState& st) {
         HealthArm(st, kHealthTickMs);
         return;
     }
-
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    const TState ts = scm ? QueryTunnel(scm, name) : TState::Error;
-    const bool fbInstalled = scm && g_cfg.fallbackTunnel >= 0 &&
-                             QueryTunnel(scm, g_cfg.tunnels[g_cfg.fallbackTunnel]) != TState::Missing;
-    if (scm) CloseServiceHandle(scm);
-    if (ts == TState::Stopped || ts == TState::Missing) {
-        // Von aussen beendet (WireGuard-Oberflaeche, Absturz): nicht eigenmaechtig wieder starten.
-        Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" laeuft nicht mehr (ausserhalb von WG-AutoSwitch beendet?). Ueberwachung ruht bis zum naechsten Schaltvorgang."),
-            name);
-        HealthStop(st);
-        GuardAfter(st);   // strict: Sperre bleibt, aber ohne Freigabe des verschwundenen Adapters
-        PulseState();
-        return;
-    }
-    ULONG64 rx = 0, tx = 0;
-    if (ts != TState::Running || !TunnelTraffic(name, rx, tx)) {   // gerade im Wechsel oder nicht lesbar
+    ULONG64 rx = 0, tx = 0, disc = 0;
+    if (ts != TState::Running || !TunnelTraffic(name, rx, tx, &disc)) {   // gerade im Wechsel oder nicht lesbar
         HealthArm(st, kHealthTickMs);
         return;
     }
-    const HealthVerdict v = HealthUpdate(st.health, GetTickCount64(), rx, tx);
+    const HealthVerdict v = HealthUpdate(st.health, GetTickCount64(), rx, tx, disc);
     if (v == HealthVerdict::Alive && st.healthFails > 0) {
         st.healthFails = 0;
         Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" antwortet wieder."), name);
@@ -900,14 +917,30 @@ void HealthTick(SvcState& st) {
         PulseState();
     }
     if (v != HealthVerdict::Dead) { HealthArm(st, kHealthTickMs); return; }
+    // Ohne Netz verwirft WireGuard ausgehende Pakete ebenfalls. Darum vor einem Urteil nur aus verworfenen
+    // Paketen das Netz jetzt pruefen (nicht g_snap: kann veraltet oder fehlgeschlagen sein); ohne Netz kein
+    // Urteil, die Messung beginnt neu. Nur in diesem seltenen Fall eine Netzabfrage, nicht je Takt.
+    if (st.health.unreachable) {
+        static Snapshot now;   // eigener Puffer: g_snap gehoert zur letzten Bewertung (Status)
+        if (!CollectInterfaces(&g_cfg, now) || now.n == 0) {
+            HealthBaseline(st);
+            HealthArm(st, kHealthTickMs);
+            return;
+        }
+    }
 
     ++st.healthFails;
     const wchar_t* fb = g_cfg.fallbackTunnel >= 0 ? g_cfg.tunnels[g_cfg.fallbackTunnel] : L"";
     const bool canFallback = !st.healthManual && !st.fallbackActive && fb[0] && !StrIEq(fb, name) && fbInstalled;
     switch (HealthOnDead(st.healthFails, canFallback)) {
     case HealthAction::Restart: {
-        Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" antwortet nicht (seit 30 s nichts empfangen, obwohl gesendet wurde): Neustart %d von 2."),
-            name, st.healthFails);
+        const bool unreachable = st.health.unreachable;
+        if (unreachable)
+            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" erreicht den Server nicht (kein Handshake seit 30 s). Blockiert das Netz den WireGuard-Port (UDP), oder ist eine Portal-Anmeldung noetig? Neustart %d von 2."),
+                name, st.healthFails);
+        else
+            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" antwortet nicht (seit 30 s nichts empfangen, obwohl gesendet wurde): Neustart %d von 2."),
+                name, st.healthFails);
         GuardBeforeRestart(st);
         const DWORD e = RestartTunnel(name);
         GuardAfter(st);
@@ -917,7 +950,7 @@ void HealthTick(SvcState& st) {
             Evaluate(st, false);   // Startfehler: uebliche Wiederholungen; signalisiert selbst
             return;
         }
-        HealthRaise(st, kHealthRestarted, name);
+        HealthRaise(st, unreachable ? kHealthUnreachable : kHealthRestarted, name);
         HealthBaseline(st);
         HealthArm(st, kHealthTickMs);
         PulseState();
@@ -939,6 +972,9 @@ void HealthTick(SvcState& st) {
         if (st.healthFails == kHealthRestarts + 1) {   // einmal melden, danach nur noch protokollieren
             Log(EVENTLOG_ERROR_TYPE, T(L"Tunnel \"%ls\" antwortet auch nach 2 Neustarts nicht. Weitere Neustarts nach 1 min, 5 min, dann alle 15 min. %ls"),
                 name, st.lastWhy);
+            if (st.health.unreachable)
+                Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" bekommt keinen Handshake mit dem Server. Das Netz blockiert vermutlich den WireGuard-Port (UDP) oder verlangt eine Portal-Anmeldung."),
+                    name);
             if (fb[0] && !fbInstalled && !st.healthManual && !st.fallbackActive)
                 Log(EVENTLOG_WARNING_TYPE, T(L"Ersatztunnel \"%ls\" ist nicht installiert (wgas import <datei>.conf)."), fb);
             HealthRaise(st, kHealthStillDead, name);
