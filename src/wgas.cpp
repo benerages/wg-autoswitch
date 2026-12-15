@@ -855,24 +855,7 @@ void HealthTick(SvcState& st) {
     wchar_t name[kNameLen];
     StrCopy(name, kNameLen, st.healthTunnel);
 
-    if (st.healthRestartDue) {   // Wartezeit des Backoffs vorbei
-        st.healthRestartDue = false;
-        GuardBeforeRestart(st);
-        const DWORD e = RestartTunnel(name);
-        GuardAfter(st);
-        if (e != NO_ERROR) {
-            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" liess sich nicht neu starten (Fehler %lu)."), name, e);
-            HealthStop(st);        // Evaluate startet die Ueberwachung nach erfolgreichem Start neu
-            Evaluate(st, false);   // Startfehler: uebliche Wiederholungen (30 s, 2 min, 10 min)
-            return;
-        }
-        Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" nach Wartezeit erneut neu gestartet (Ausfall %d in Folge)."), name,
-            st.healthFails);
-        HealthBaseline(st);
-        HealthArm(st, kHealthTickMs);
-        return;
-    }
-
+    // Vor jedem Neustart (auch nach der Backoff-Wartezeit): von aussen beendet? Dann nicht wieder starten.
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     const TState ts = scm ? QueryTunnel(scm, name) : TState::Error;
     const bool fbInstalled = scm && g_cfg.fallbackTunnel >= 0 &&
@@ -887,8 +870,31 @@ void HealthTick(SvcState& st) {
         PulseState();
         return;
     }
-    // Ohne Netz verwirft WireGuard ausgehende Pakete ebenfalls: kein Urteil, Messung beginnt mit dem Netz neu.
-    if (!g_snap.ok || g_snap.n == 0) {
+
+    if (st.healthRestartDue) {   // Wartezeit des Backoffs vorbei
+        st.healthRestartDue = false;
+        // Inzwischen wieder Daten empfangen (z. B. Handshake gelungen)? Dann nicht neu starten.
+        ULONG64 rx = 0, tx = 0;
+        if (TunnelTraffic(name, rx, tx) && st.health.have && rx > st.health.lastRx) {
+            st.healthFails = 0;
+            Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" antwortet wieder."), name);
+            HealthRaise(st, kHealthRecovered, name);
+            PulseState();
+            HealthBaseline(st);
+            HealthArm(st, kHealthTickMs);
+            return;
+        }
+        GuardBeforeRestart(st);
+        const DWORD e = RestartTunnel(name);
+        GuardAfter(st);
+        if (e != NO_ERROR) {
+            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" liess sich nicht neu starten (Fehler %lu)."), name, e);
+            HealthStop(st);        // Evaluate startet die Ueberwachung nach erfolgreichem Start neu
+            Evaluate(st, false);   // Startfehler: uebliche Wiederholungen (30 s, 2 min, 10 min)
+            return;
+        }
+        Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" nach Wartezeit erneut neu gestartet (Ausfall %d in Folge)."), name,
+            st.healthFails);
         HealthBaseline(st);
         HealthArm(st, kHealthTickMs);
         return;
@@ -906,6 +912,17 @@ void HealthTick(SvcState& st) {
         PulseState();
     }
     if (v != HealthVerdict::Dead) { HealthArm(st, kHealthTickMs); return; }
+    // Ohne Netz verwirft WireGuard ausgehende Pakete ebenfalls. Darum vor einem Urteil nur aus verworfenen
+    // Paketen das Netz jetzt pruefen (nicht g_snap: kann veraltet oder fehlgeschlagen sein); ohne Netz kein
+    // Urteil, die Messung beginnt neu. Nur in diesem seltenen Fall eine Netzabfrage, nicht je Takt.
+    if (st.health.unreachable) {
+        static Snapshot now;   // eigener Puffer: g_snap gehoert zur letzten Bewertung (Status)
+        if (!CollectInterfaces(&g_cfg, now) || now.n == 0) {
+            HealthBaseline(st);
+            HealthArm(st, kHealthTickMs);
+            return;
+        }
+    }
 
     ++st.healthFails;
     const wchar_t* fb = g_cfg.fallbackTunnel >= 0 ? g_cfg.tunnels[g_cfg.fallbackTunnel] : L"";

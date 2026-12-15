@@ -426,6 +426,51 @@ int main() {
         HealthUpdate(h, 0, 0, 0, 0);
         CHECK(HealthUpdate(h, 30000, 0, 1000, 0) == HealthVerdict::Dead);
         CHECK(!h.unreachable);
+        // gesendet UND verworfen: tot, aber nicht "unerreichbar" (es kam etwas durch)
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 0, 0);
+        CHECK(HealthUpdate(h, 20000, 0, 600, 50) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 30000, 0, 1000, 100) == HealthVerdict::Dead);
+        CHECK(!h.unreachable);
+    }
+
+    // Ruhender, gesunder Tunnel: Schluessel abgelaufen, dann ein Schwall Pakete -> die Warteschlange laeuft
+    // ueber, bevor die Handshake-Antwort da ist. Kein "tot", solange die Verwerfungen juenger als
+    // kHealthDiscardWaitMs sind; kommt die Antwort (rx), ist alles gut.
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 1000, 0, 0);
+        for (unsigned long long t = 10000; t < 200000; t += 10000) HealthUpdate(h, t, 1000, 0, 0);
+        CHECK(HealthUpdate(h, 200000, 1000, 0, 0) == HealthVerdict::Quiet);    // 200 s Ruhe
+        CHECK(HealthUpdate(h, 210000, 1000, 0, 40) == HealthVerdict::Quiet);   // Schwall: erst gerade verworfen
+        CHECK(HealthUpdate(h, 220000, 1100, 500, 40) == HealthVerdict::Alive); // Handshake-Antwort
+        // ohne Antwort: tot, sobald die Verwerfungen kHealthDiscardWaitMs alt sind
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 1000, 0, 0);
+        for (unsigned long long t = 10000; t < 200000; t += 10000) HealthUpdate(h, t, 1000, 0, 0);
+        CHECK(HealthUpdate(h, 200000, 1000, 0, 0) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 210000, 1000, 0, 40) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 210000 + kHealthDiscardWaitMs - 1, 1000, 0, 60) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 210000 + kHealthDiscardWaitMs, 1000, 0, 80) == HealthVerdict::Dead);
+        CHECK(h.unreachable);
+        // nach rx gilt "unerreichbar" nicht mehr
+        CHECK(HealthUpdate(h, 240000, 1200, 0, 80) == HealthVerdict::Alive);
+        CHECK(!h.unreachable);
+    }
+
+    // Standby-Luecke: Verwerfungen waehrend des Schlafs zaehlen nicht; nach einem Zaehler-Reset gilt die neue Basis
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 0, 0);
+        CHECK(HealthUpdate(h, 3600000, 0, 0, 900) == HealthVerdict::Wait);    // Luecke: neue Basis bei 900
+        CHECK(HealthUpdate(h, 3610000, 0, 0, 900) == HealthVerdict::Wait);    // Anlaufzeit
+        CHECK(HealthUpdate(h, 3640000, 0, 0, 900) == HealthVerdict::Quiet);   // 40 s, aber nichts Neues verworfen
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 0, 5000);
+        CHECK(HealthUpdate(h, 10000, 0, 0, 3) == HealthVerdict::Wait);        // Reset: Basis 3
+        CHECK(HealthUpdate(h, 40000, 0, 0, 3 + kHealthDiscardPkts - 1) == HealthVerdict::Quiet);
         // rx kommt (Handshake-Antwort/Keepalive): lebendig, verworfene Pakete davor zaehlen nicht mehr
         HealthReset(h, 0);
         HealthUpdate(h, 0, 0, 0, 0);

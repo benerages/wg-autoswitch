@@ -440,6 +440,9 @@ constexpr unsigned long long kHealthGraceMs  = 15000;
 constexpr unsigned long long kHealthDeadMs   = 30000;
 constexpr unsigned long long kHealthTxBytes  = 512;
 constexpr unsigned long long kHealthDiscardPkts = 8;
+// Verworfene Pakete zaehlen erst, wenn die erste Verwerfung so alt ist: Ein ruhender, gesunder Tunnel mit
+// abgelaufenem Schluessel kann bei einem Schwall kurz ueberlaufen, bevor die Handshake-Antwort (1 RTT) da ist.
+constexpr unsigned long long kHealthDiscardWaitMs = 15000;
 constexpr unsigned long long kHealthGapMs    = 3 * kHealthTickMs;   // laengere Messluecke (Standby) -> neue Basis
 constexpr int                kHealthRestarts = 2;     // Neustarts, bevor Ersatztunnel/Backoff greift
 
@@ -457,6 +460,8 @@ struct TunnelHealth {
     unsigned long long lastRx, lastTx, lastDisc;
     unsigned long long txAtRx;      // tx zum Zeitpunkt rxSinceMs
     unsigned long long discAtRx;    // verworfene ausgehende Pakete zum Zeitpunkt rxSinceMs
+    unsigned long long discSinceMs; // erste Verwerfung seit rxSinceMs (gueltig, wenn discSeen)
+    bool               discSeen;
     bool               have;        // Basismessung vorhanden
     bool               unreachable; // letztes "tot" nur wegen verworfener Pakete (kein Handshake)
 };
@@ -482,6 +487,8 @@ inline HealthVerdict HealthUpdate(TunnelHealth& h, unsigned long long nowMs, uns
         h.lastDisc = disc;
         h.txAtRx = tx;
         h.discAtRx = disc;
+        h.discSeen = false;
+        h.unreachable = false;
         return HealthVerdict::Wait;
     }
     const bool rxGrew = rx > h.lastRx;
@@ -492,12 +499,19 @@ inline HealthVerdict HealthUpdate(TunnelHealth& h, unsigned long long nowMs, uns
         h.rxSinceMs = nowMs;
         h.txAtRx = tx;
         h.discAtRx = disc;
+        h.discSeen = false;
+        h.unreachable = false;
+        return HealthVerdict::Alive;   // Lebenszeichen zaehlt auch in der Anlaufzeit
     }
-    if (rxGrew) return HealthVerdict::Alive;   // Lebenszeichen zaehlt auch in der Anlaufzeit
+    if (!h.discSeen && disc > h.discAtRx) {
+        h.discSeen = true;
+        h.discSinceMs = nowMs;
+    }
     if (nowMs - h.startMs < kHealthGraceMs) return HealthVerdict::Wait;
     if (nowMs - h.rxSinceMs < kHealthDeadMs) return HealthVerdict::Quiet;
     const bool sent = tx - h.txAtRx >= kHealthTxBytes;
-    const bool dropped = disc - h.discAtRx >= kHealthDiscardPkts;
+    const bool dropped = disc - h.discAtRx >= kHealthDiscardPkts && h.discSeen &&
+                         nowMs - h.discSinceMs >= kHealthDiscardWaitMs;
     if (!sent && !dropped) return HealthVerdict::Quiet;
     h.unreachable = !sent;
     return HealthVerdict::Dead;
