@@ -3421,11 +3421,18 @@ bool RestartServiceAfterUpdate(SC_HANDLE svc, UpdateLog& log, bool stopAccepted)
     ZeroMemory(&ss, sizeof ss);
     bool ok = false;
     if (err == NO_ERROR) {
-        if (!WaitWhile(svc, SERVICE_START_PENDING, 15000)) err = QueryServiceStatus(svc, &ss) ? ERROR_TIMEOUT : GetLastError();
-        else if (!QueryServiceStatus(svc, &ss)) err = GetLastError();
-        else if (ss.dwCurrentState == SERVICE_RUNNING) ok = true;
-        else err = ss.dwWin32ExitCode == ERROR_SERVICE_SPECIFIC_ERROR ? ss.dwServiceSpecificExitCode
-                 : ss.dwWin32ExitCode != NO_ERROR ? ss.dwWin32ExitCode : ERROR_SERVICE_NOT_ACTIVE;
+        // Start abwarten; eine fehlgeschlagene Statusabfrage behaelt ihren eigenen Fehler (kein Schein-Timeout).
+        for (DWORD waited = 0;; waited += 100) {
+            if (!QueryServiceStatus(svc, &ss)) { err = GetLastError(); break; }
+            if (ss.dwCurrentState != SERVICE_START_PENDING) break;
+            if (waited >= 15000) { err = ERROR_TIMEOUT; break; }
+            Sleep(100);
+        }
+        if (err == NO_ERROR) {
+            if (ss.dwCurrentState == SERVICE_RUNNING) ok = true;
+            else err = ss.dwWin32ExitCode == ERROR_SERVICE_SPECIFIC_ERROR ? ss.dwServiceSpecificExitCode
+                     : ss.dwWin32ExitCode != NO_ERROR ? ss.dwWin32ExitCode : ERROR_SERVICE_NOT_ACTIVE;
+        }
     }
     log.Line(L"Dienst wieder starten: %ls (Fehler %lu, Zustand %lu)", ok ? L"ok" : L"FEHLGESCHLAGEN", err,
              ss.dwCurrentState);
