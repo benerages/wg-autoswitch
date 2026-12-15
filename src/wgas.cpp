@@ -219,7 +219,10 @@ struct SvcState {
 enum PortalReason : int { kPortalEndInternet = 1, kPortalEndTimeout = 2, kPortalEndCancel = 3, kPortalEndNetwork = 4 };
 SvcState g_st;
 
+// Auch aus CtrlHandler (Thread des SCM) aufgerufen: g_ss und der Zaehler nur unter dieser Sperre.
+SRWLOCK g_ssLock = SRWLOCK_INIT;
 void SetSvcStatus(DWORD state, DWORD exitCode = NO_ERROR, DWORD waitHint = 0) {
+    AcquireSRWLockExclusive(&g_ssLock);
     static DWORD checkpoint = 1;
     g_ss.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     g_ss.dwCurrentState = state;
@@ -229,6 +232,7 @@ void SetSvcStatus(DWORD state, DWORD exitCode = NO_ERROR, DWORD waitHint = 0) {
         ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT) : 0;
     g_ss.dwCheckPoint = (state == SERVICE_RUNNING || state == SERVICE_STOPPED) ? 0 : checkpoint++;
     SetServiceStatus(g_ssh, &g_ss);
+    ReleaseSRWLockExclusive(&g_ssLock);
 }
 
 // Einmaliger relativer Timer; 500 ms Toleranz erlauben Windows das Buendeln von Weckungen.
@@ -1300,7 +1304,12 @@ DWORD WINAPI CtrlHandler(DWORD ctrl, DWORD type, LPVOID, LPVOID) {
         switch (ctrl) {
         case SERVICE_CONTROL_STOP:
         case SERVICE_CONTROL_SHUTDOWN:
-            if (g_evStop) SetEvent(g_evStop);
+            // Sofort STOP_PENDING melden: Sonst sieht ein Aufrufer (z. B. wgas update) noch RUNNING, solange der
+            // Hauptthread beschaeftigt ist, und haelt den Stopp faelschlich fuer gescheitert.
+            if (g_evStop) {
+                SetSvcStatus(SERVICE_STOP_PENDING, NO_ERROR, 5000);
+                SetEvent(g_evStop);
+            }
             break;
         case SERVICE_CONTROL_INTERROGATE:
             break;
@@ -1791,20 +1800,30 @@ bool CommitFailsafe(const Config& c) {
 }
 
 // M29: true nur, wenn der Dienst wirklich STOPPED erreicht hat (sonst GetLastError()).
-bool StopAndWait(SC_HANDLE svc, DWORD timeoutMs) {
+// Wartet, bis der Dienst wirklich SERVICE_STOPPED meldet - nicht nur, solange er STOP_PENDING meldet: Ein
+// Dienst kann den Stopp annehmen und noch einen Moment RUNNING melden (aeltere wgas.exe als Dienst tat das).
+bool WaitStopped(SC_HANDLE svc, DWORD timeoutMs) {
+    SERVICE_STATUS ss;
+    for (DWORD waited = 0;; waited += 100) {
+        if (!QueryServiceStatus(svc, &ss)) return false;
+        if (ss.dwCurrentState == SERVICE_STOPPED) return true;
+        if (waited >= timeoutMs) { SetLastError(ERROR_TIMEOUT); return false; }
+        Sleep(100);
+    }
+}
+
+// stopAccepted: der Dienst hat den Stopp angenommen (oder stoppte schon) - auch wenn er nicht rechtzeitig endete.
+bool StopAndWait(SC_HANDLE svc, DWORD timeoutMs, bool* stopAccepted = nullptr) {
+    if (stopAccepted) *stopAccepted = false;
     SERVICE_STATUS ss;
     ZeroMemory(&ss, sizeof ss);
     if (!ControlService(svc, SERVICE_CONTROL_STOP, &ss)) {
         const DWORD e = GetLastError();
-        if (e == ERROR_SERVICE_NOT_ACTIVE) return true;
+        if (e == ERROR_SERVICE_NOT_ACTIVE) { if (stopAccepted) *stopAccepted = true; return true; }
         if (e != ERROR_SERVICE_CANNOT_ACCEPT_CTRL) { SetLastError(e); return false; }
     }
-    if (!WaitWhile(svc, SERVICE_STOP_PENDING, timeoutMs) || !QueryServiceStatus(svc, &ss) ||
-        ss.dwCurrentState != SERVICE_STOPPED) {
-        SetLastError(ERROR_TIMEOUT);
-        return false;
-    }
-    return true;
+    if (stopAccepted) *stopAccepted = true;
+    return WaitStopped(svc, timeoutMs);
 }
 
 bool WaitServiceExists(SC_HANDLE scm, const wchar_t* tunnel, bool exists) {
@@ -2420,12 +2439,15 @@ bool PurgeData(SC_HANDLE scm) {
         const DWORD e = GetLastError();
         if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) { PrintError(g_paths.tunDir, e); ok = false; }
     }
-    wchar_t editDir[MAX_PATH], updDir[MAX_PATH], tmpCfg[MAX_PATH], bakCfg[MAX_PATH];
+    wchar_t editDir[MAX_PATH], updDir[MAX_PATH], tmpCfg[MAX_PATH], bakCfg[MAX_PATH], updLog[MAX_PATH], msiLog[MAX_PATH];
     if (!FormatExact(editDir, _countof(editDir), L"%ls\\edit", g_paths.tunDir) || !CleanDir(editDir, true)) ok = false;
     if (!FormatExact(updDir, _countof(updDir), L"%ls\\update", g_paths.dataDir) || !CleanDir(updDir, false)) ok = false;
-    const wchar_t* cfgFiles[3] = { g_paths.cfg, nullptr, nullptr };
+    // Konfiguration samt Sicherung/Zwischenstand und die Protokolle der Updates (sonst bliebe der Ordner stehen).
+    const wchar_t* cfgFiles[5] = { g_paths.cfg, nullptr, nullptr, nullptr, nullptr };
     if (FormatExact(tmpCfg, _countof(tmpCfg), L"%ls.tmp", g_paths.cfg)) cfgFiles[1] = tmpCfg;
     if (FormatExact(bakCfg, _countof(bakCfg), L"%ls.bak", g_paths.cfg)) cfgFiles[2] = bakCfg;
+    if (FormatExact(updLog, _countof(updLog), L"%ls\\update.log", g_paths.dataDir)) cfgFiles[3] = updLog;
+    if (FormatExact(msiLog, _countof(msiLog), L"%ls\\update-msi.log", g_paths.dataDir)) cfgFiles[4] = msiLog;
     for (const wchar_t* file : cfgFiles) {
         if (file && !DeleteFileW(file) && GetLastError() != ERROR_FILE_NOT_FOUND) { PrintError(file, GetLastError()); ok = false; }
     }
@@ -3380,21 +3402,32 @@ DWORD MoveFileWithRetry(const wchar_t* from, const wchar_t* to) {
     }
 }
 
-// Nach einem Abbruch: Dienst wieder starten. Laeuft sein Stopp noch (Zeitueberschreitung beim Anhalten),
-// zuerst dessen Ende abwarten - sonst bliebe der Dienst danach gestoppt.
-bool RestartServiceAfterUpdate(SC_HANDLE svc, UpdateLog& log) {
+// Nach einem Abbruch: Dienst wieder starten. Hat er einen Stopp angenommen (stopAccepted), zuerst wirklich
+// SERVICE_STOPPED abwarten - ein angenommener Stopp kann noch RUNNING melden, und ein Start davor waere ein
+// Scheinerfolg (der Dienst hielte danach trotzdem an). Ohne angenommenen Stopp: starten bzw. bestaetigen.
+bool RestartServiceAfterUpdate(SC_HANDLE svc, UpdateLog& log, bool stopAccepted) {
     if (!svc) return true;
-    WaitWhile(svc, SERVICE_STOP_PENDING, 30000);
-    DWORD se = NO_ERROR;
+    if (stopAccepted && !WaitStopped(svc, 30000)) {
+        log.Line(L"Dienst wieder starten: FEHLGESCHLAGEN - der Stopp endete nicht innerhalb von 30 s (Fehler %lu)",
+                 GetLastError());
+        return false;
+    }
+    DWORD err = NO_ERROR;
     if (!StartServiceW(svc, 0, nullptr)) {
-        se = GetLastError();
-        if (se == ERROR_SERVICE_ALREADY_RUNNING) se = NO_ERROR;
+        err = GetLastError();
+        if (err == ERROR_SERVICE_ALREADY_RUNNING) err = NO_ERROR;
     }
     SERVICE_STATUS ss;
     ZeroMemory(&ss, sizeof ss);
-    const bool ok = se == NO_ERROR && WaitWhile(svc, SERVICE_START_PENDING, 15000) && QueryServiceStatus(svc, &ss) &&
-                    ss.dwCurrentState == SERVICE_RUNNING;
-    log.Line(L"Dienst wieder starten: %ls (Fehler %lu, Zustand %lu)", ok ? L"ok" : L"FEHLGESCHLAGEN", se,
+    bool ok = false;
+    if (err == NO_ERROR) {
+        if (!WaitWhile(svc, SERVICE_START_PENDING, 15000)) err = QueryServiceStatus(svc, &ss) ? ERROR_TIMEOUT : GetLastError();
+        else if (!QueryServiceStatus(svc, &ss)) err = GetLastError();
+        else if (ss.dwCurrentState == SERVICE_RUNNING) ok = true;
+        else err = ss.dwWin32ExitCode == ERROR_SERVICE_SPECIFIC_ERROR ? ss.dwServiceSpecificExitCode
+                 : ss.dwWin32ExitCode != NO_ERROR ? ss.dwWin32ExitCode : ERROR_SERVICE_NOT_ACTIVE;
+    }
+    log.Line(L"Dienst wieder starten: %ls (Fehler %lu, Zustand %lu)", ok ? L"ok" : L"FEHLGESCHLAGEN", err,
              ss.dwCurrentState);
     return ok;
 }
@@ -3530,11 +3563,12 @@ int CmdUpdate(const wchar_t* srcDir) {
     // M25/M29: Steht der Dienst nicht sicher, keine Dateien anfassen.
     ulog.Line(L"Dienststeuerung: SCM %ls, Dienst %ls (Fehler %lu)", scm ? L"ok" : L"FEHLT", svc ? L"ok" : L"FEHLT",
               svc ? NO_ERROR : GetLastError());
-    if (svc && !StopAndWait(svc, 15000)) {
+    bool stopAccepted = false;
+    if (svc && !StopAndWait(svc, 15000, &stopAccepted)) {
         const DWORD e = GetLastError();
-        ulog.Line(L"Dienst anhalten fehlgeschlagen (Fehler %lu)", e);
+        ulog.Line(L"Dienst anhalten fehlgeschlagen (Fehler %lu, Stopp angenommen: %ls)", e, stopAccepted ? L"ja" : L"nein");
         // Ein Stopp, der nur laenger dauert, endet trotzdem: Dienst danach wieder starten statt ihn aus zu lassen.
-        RestartServiceAfterUpdate(svc, ulog);
+        RestartServiceAfterUpdate(svc, ulog, stopAccepted);
         cleanStaging();
         closeScm();
         PrintError(T(L"Dienst anhalten"), e);
@@ -3589,7 +3623,7 @@ int CmdUpdate(const wchar_t* srcDir) {
             else
                 rbOk = false;
         }
-        if (!RestartServiceAfterUpdate(svc, ulog)) rbOk = false;
+        if (!RestartServiceAfterUpdate(svc, ulog, true)) rbOk = false;   // hier ist der Dienst sicher gestoppt
         return rbOk;
     };
     if (!ok) {
