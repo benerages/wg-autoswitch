@@ -459,6 +459,33 @@ int main() {
         CHECK(!h.unreachable);
     }
 
+    // Alte, vereinzelte Verwerfung (unter der Schwelle) darf die Wartezeit fuer einen spaeteren Schwall
+    // nicht verkuerzen: laenger als kHealthDeadMs keine neue Verwerfung -> der neue Schwall beginnt neu.
+    {
+        TunnelHealth h;
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 1000, 0, 0);
+        CHECK(HealthUpdate(h, 10000, 1000, 0, 2) == HealthVerdict::Wait);   // 2 verworfen, dann Ruhe
+        for (unsigned long long t = 20000; t < 200000; t += 10000) HealthUpdate(h, t, 1000, 0, 2);
+        CHECK(HealthUpdate(h, 200000, 1000, 0, 60) == HealthVerdict::Quiet);  // neuer Schwall: Wartezeit neu
+        CHECK(HealthUpdate(h, 210000, 1100, 0, 60) == HealthVerdict::Alive);  // Handshake-Antwort
+        // bleibt die Antwort aus: tot erst kHealthDiscardWaitMs nach Beginn des neuen Schwalls
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 1000, 0, 0);
+        HealthUpdate(h, 10000, 1000, 0, 2);
+        for (unsigned long long t = 20000; t < 200000; t += 10000) HealthUpdate(h, t, 1000, 0, 2);
+        CHECK(HealthUpdate(h, 200000, 1000, 0, 60) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 210000, 1000, 0, 70) == HealthVerdict::Quiet);
+        CHECK(HealthUpdate(h, 220000, 1000, 0, 80) == HealthVerdict::Dead);
+        // seltene Verwerfungen (alle 90 s, wie beim Aufgeben des Handshakes) werden trotzdem erkannt
+        HealthReset(h, 0);
+        HealthUpdate(h, 0, 0, 0, 0);
+        bool dead = false;
+        for (unsigned long long t = 10000; t <= 400000 && !dead; t += 10000)
+            dead = HealthUpdate(h, t, 0, 0, (t / 90000) * 5) == HealthVerdict::Dead;
+        CHECK(dead);
+    }
+
     // Standby-Luecke: Verwerfungen waehrend des Schlafs zaehlen nicht; nach einem Zaehler-Reset gilt die neue Basis
     {
         TunnelHealth h;

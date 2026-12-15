@@ -460,7 +460,8 @@ struct TunnelHealth {
     unsigned long long lastRx, lastTx, lastDisc;
     unsigned long long txAtRx;      // tx zum Zeitpunkt rxSinceMs
     unsigned long long discAtRx;    // verworfene ausgehende Pakete zum Zeitpunkt rxSinceMs
-    unsigned long long discSinceMs; // erste Verwerfung seit rxSinceMs (gueltig, wenn discSeen)
+    unsigned long long discSinceMs; // Beginn des aktuellen Verwerfungs-Schwalls (gueltig, wenn discSeen)
+    unsigned long long discLastMs;  // letzte Zunahme der verworfenen Pakete
     bool               discSeen;
     bool               have;        // Basismessung vorhanden
     bool               unreachable; // letztes "tot" nur wegen verworfener Pakete (kein Handshake)
@@ -492,6 +493,7 @@ inline HealthVerdict HealthUpdate(TunnelHealth& h, unsigned long long nowMs, uns
         return HealthVerdict::Wait;
     }
     const bool rxGrew = rx > h.lastRx;
+    const bool discGrew = disc > h.lastDisc;
     h.lastRx = rx;
     h.lastTx = tx;
     h.lastDisc = disc;
@@ -503,9 +505,12 @@ inline HealthVerdict HealthUpdate(TunnelHealth& h, unsigned long long nowMs, uns
         h.unreachable = false;
         return HealthVerdict::Alive;   // Lebenszeichen zaehlt auch in der Anlaufzeit
     }
-    if (!h.discSeen && disc > h.discAtRx) {
+    // Ein Schwall beginnt neu, wenn vorher laenger als kHealthDeadMs nichts verworfen wurde: Alte, vereinzelte
+    // Verwerfungen duerfen die Wartezeit fuer einen spaeteren Schwall nicht verkuerzen.
+    if (discGrew) {
+        if (!h.discSeen || nowMs - h.discLastMs > kHealthDeadMs) h.discSinceMs = nowMs;
         h.discSeen = true;
-        h.discSinceMs = nowMs;
+        h.discLastMs = nowMs;
     }
     if (nowMs - h.startMs < kHealthGraceMs) return HealthVerdict::Wait;
     if (nowMs - h.rxSinceMs < kHealthDeadMs) return HealthVerdict::Quiet;

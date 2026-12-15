@@ -872,6 +872,11 @@ void HealthTick(SvcState& st) {
     }
 
     if (st.healthRestartDue) {   // Wartezeit des Backoffs vorbei
+        // Gerade im Wechsel (z. B. ein Stopp von aussen laeuft): nicht dazwischenfahren, naechsten Takt abwarten.
+        if (ts != TState::Running) {
+            HealthArm(st, kHealthTickMs);
+            return;
+        }
         st.healthRestartDue = false;
         // Inzwischen wieder Daten empfangen (z. B. Handshake gelungen)? Dann nicht neu starten.
         ULONG64 rx = 0, tx = 0;
