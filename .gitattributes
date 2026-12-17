@@ -5,3 +5,5 @@
 *.mc  text eol=crlf
 *.ini text eol=crlf
 *.txt text eol=crlf
+# Startbeispiele des Fuzz-Tests: Bytes unveraendert (CRLF, UTF-16)
+tests/fuzz_corpus/** binary

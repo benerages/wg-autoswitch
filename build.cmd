@@ -5,6 +5,8 @@ rem   build.cmd x64     Release fuer x64    -> build\x64\wgas.exe
 rem   build.cmd test    Unit-Tests (Entscheidungslogik, Uebersetzungen, Parser) bauen und ausfuehren
 rem   build.cmd test asan  dieselben Tests mit AddressSanitizer (nur auf x64-Rechnern) -> build\asan\
 rem   build.cmd analyze  statische Analyse (/analyze) aller Quellen; Formatfehler brechen ab -> build\analyze\
+rem   build.cmd fuzz [s]  Fuzz-Test der Parser mit libFuzzer + AddressSanitizer, s Sekunden (Standard 60;
+rem                      nur auf x64-Rechnern) -> build\fuzz\
 rem Optional: set WGAS_SIGN_THUMB=<SHA1-Fingerabdruck> signiert mit einem Zertifikat aus dem Speicher.
 rem Optional: set WGAS_NOWX=1 macht Warnungen nicht zu Fehlern (die von /sdl gemeldeten bleiben Fehler).
 rem Optional: set WGAS_SPECTRE=1 baut zusaetzlich mit /Qspectre (Spectre-Variante-1-Schutz; siehe README).
@@ -30,6 +32,7 @@ if not defined WGAS_NOWX set "BASEFLAGS=%BASEFLAGS% /WX"
 
 if /i "%~1"=="test" goto :test
 if /i "%~1"=="analyze" goto :analyze
+if /i "%~1"=="fuzz" goto :fuzz
 set "ARCH=arm64"
 if /i "%~1"=="x64" set "ARCH=x64"
 
@@ -148,6 +151,25 @@ if not "%ARC1%"=="0" goto :fail
 if not "%ARC2%"=="0" goto :fail
 echo.
 echo OK: keine Formatfehler, Protokoll in %ALOG%
+exit /b 0
+
+rem --- Fuzz-Test der Parser (tests\fuzz_parsers.cpp) mit libFuzzer und AddressSanitizer (MSVC: nur x64).
+rem Neue Eingaben landen in build\fuzz\corpus, die Startbeispiele in tests\fuzz_corpus bleiben unveraendert;
+rem ein Absturz hinterlaesst build\fuzz\crash-* (mit "build\fuzz\fuzz_parsers.exe <datei>" nachstellen).
+:fuzz
+if /i not "%HOSTARCH%"=="x64" (
+  echo Fuzz-Tests laufen nur auf x64-Rechnern.
+  exit /b 1
+)
+call :vsenv x64 || exit /b 1
+set "FOUT=build\fuzz"
+if not exist "%FOUT%\corpus" mkdir "%FOUT%\corpus"
+set "FUZZSECS=60"
+if not "%~2"=="" set "FUZZSECS=%~2"
+set "PATH=%VCToolsInstallDir%bin\Hostx64\x64;%PATH%"
+cl %BASEFLAGS% /fsanitize=address /fsanitize=fuzzer /Zi /Od /MD /Fd%FOUT%\ /Fo%FOUT%\ /Fe%FOUT%\fuzz_parsers.exe tests\fuzz_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link /NOLOGO /INCREMENTAL:NO %SYSLIBS% winhttp.lib shell32.lib ole32.lib || goto :fail
+set "ASAN_OPTIONS=windows_hook_rtl_allocators=true"
+%FOUT%\fuzz_parsers.exe -max_total_time=%FUZZSECS% -timeout=10 -artifact_prefix=%FOUT%\ %FOUT%\corpus tests\fuzz_corpus || goto :fail
 exit /b 0
 
 rem --- Visual-Studio-Umgebung laden, falls cl.exe nicht schon fuer das Ziel bereit ist
