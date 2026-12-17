@@ -96,12 +96,12 @@ void OutV(FILE* stream, const wchar_t* fmt, va_list ap) {
         vfwprintf(stream, fmt, ap);
     }
 }
-void Out(const wchar_t* fmt, ...) { va_list ap; va_start(ap, fmt); OutV(stdout, fmt, ap); va_end(ap); }
-void Err(const wchar_t* fmt, ...) { g_hadError = true; va_list ap; va_start(ap, fmt); OutV(stderr, fmt, ap); va_end(ap); }
+void Out(_In_z_ _Printf_format_string_ const wchar_t* fmt, ...) { va_list ap; va_start(ap, fmt); OutV(stdout, fmt, ap); va_end(ap); }
+void Err(_In_z_ _Printf_format_string_ const wchar_t* fmt, ...) { g_hadError = true; va_list ap; va_start(ap, fmt); OutV(stderr, fmt, ap); va_end(ap); }
 // Warnung: Text wie bisher ("WARNUNG: ..."), erkannt wird sie am Flag statt am Wortlaut (L6).
-void Warn(const wchar_t* fmt, ...) { g_hadWarning = true; va_list ap; va_start(ap, fmt); OutV(stdout, fmt, ap); va_end(ap); }
+void Warn(_In_z_ _Printf_format_string_ const wchar_t* fmt, ...) { g_hadWarning = true; va_list ap; va_start(ap, fmt); OutV(stdout, fmt, ap); va_end(ap); }
 
-void Log(WORD type, const wchar_t* fmt, ...) {
+void Log(WORD type, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...) {
     wchar_t msg[1024];
     va_list ap;
     va_start(ap, fmt);

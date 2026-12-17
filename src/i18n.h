@@ -24,3 +24,10 @@ bool SetLanguageOverride(const wchar_t* code);
 const wchar_t* T(const wchar_t* key);
 
 } // namespace wgas
+
+// Nur fuer die statische Analyse (build.cmd analyze): T(L"...") wird zum Literal selbst, damit /analyze die
+// Formatzeichen mit den Argumenten von FormatBuf/Out/Log usw. vergleichen kann (durch den Funktionsaufruf
+// saehe es nur einen beliebigen Zeiger). i18n.cpp wird ohne WGAS_FMTCHECK uebersetzt (Definition von T).
+#ifdef WGAS_FMTCHECK
+#  define T(x) (x)
+#endif

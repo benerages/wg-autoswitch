@@ -4,6 +4,7 @@ rem   build.cmd         Release fuer ARM64  -> build\arm64\wgas.exe + wgas-gui.e
 rem   build.cmd x64     Release fuer x64    -> build\x64\wgas.exe
 rem   build.cmd test    Unit-Tests (Entscheidungslogik, Uebersetzungen, Parser) bauen und ausfuehren
 rem   build.cmd test asan  dieselben Tests mit AddressSanitizer (nur auf x64-Rechnern) -> build\asan\
+rem   build.cmd analyze  statische Analyse (/analyze) aller Quellen; Formatfehler brechen ab -> build\analyze\
 rem Optional: set WGAS_SIGN_THUMB=<SHA1-Fingerabdruck> signiert mit einem Zertifikat aus dem Speicher.
 rem Optional: set WGAS_NOWX=1 macht Warnungen nicht zu Fehlern (die von /sdl gemeldeten bleiben Fehler).
 rem Optional: set WGAS_SPECTRE=1 baut zusaetzlich mit /Qspectre (Spectre-Variante-1-Schutz; siehe README).
@@ -28,6 +29,7 @@ set "BASEFLAGS=%BASEFLAGS% /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0
 if not defined WGAS_NOWX set "BASEFLAGS=%BASEFLAGS% /WX"
 
 if /i "%~1"=="test" goto :test
+if /i "%~1"=="analyze" goto :analyze
 set "ARCH=arm64"
 if /i "%~1"=="x64" set "ARCH=x64"
 
@@ -111,6 +113,41 @@ exit /b 0
 
 :addsrc
 set "I18N_SRCS=%I18N_SRCS% %~1"
+exit /b 0
+
+rem --- Statische Analyse (MSVC /analyze) aller Quellen beider Programme, nur uebersetzen (/c).
+rem WGAS_FMTCHECK macht T(L"...") zum Literal (src\i18n.h), damit /analyze die Formatzeichen von FormatBuf,
+rem Out, Log usw. (_Printf_format_string_) mit den Argumenten vergleicht; i18n.cpp (Definition von T)
+rem wird ohne uebersetzt. /analyze:WX-: Analysewarnungen bleiben Warnungen (stehen im Protokoll);
+rem Abbruch nur bei Formatfehlern (Liste unten) und bei normalen Compilerfehlern bzw. -warnungen (/WX).
+:analyze
+call :vsenv %HOSTARCH% || exit /b 1
+set "AOUT=build\analyze"
+if not exist "%AOUT%" mkdir "%AOUT%"
+pushd "%AOUT%"
+mc -U ..\..\src\wgas_msg.mc || goto :fail_pop
+popd
+set "AFLAGS=%BASEFLAGS% /c /analyze /analyze:WX- /analyze:external- /external:anglebrackets /external:W0 /I %AOUT% /Fo%AOUT%\"
+set "ALOG=%AOUT%\analyze.log"
+type nul > "%ALOG%"
+cl %AFLAGS% /DWGAS_FMTCHECK src\wgas.cpp src\common.cpp src\portal_fw.cpp src\update.cpp src\gui.cpp src\gui_theme.cpp src\gui_editor.cpp src\gui_eventlog.cpp src\gui_flyout.cpp >> "%ALOG%" 2>&1
+set "ARC1=%ERRORLEVEL%"
+cl %AFLAGS% src\i18n.cpp >> "%ALOG%" 2>&1
+set "ARC2=%ERRORLEVEL%"
+type "%ALOG%"
+rem Formatfehler: fehlende/ueberzaehlige Argumente (C6063 C6064 C6270 C6271), falscher Typ (C6066 C6067
+rem C6272 C6273 C6274 C6284), schmal/breit vertauscht (C6302 C6303), falsche Groesse (C6328).
+findstr /l /c:"C6063:" /c:"C6064:" /c:"C6066:" /c:"C6067:" /c:"C6270:" /c:"C6271:" /c:"C6272:" /c:"C6273:" /c:"C6274:" /c:"C6284:" /c:"C6302:" /c:"C6303:" /c:"C6328:" "%ALOG%" > "%AOUT%\format.log"
+if not errorlevel 1 (
+  echo.
+  echo Formatzeichen passen nicht zu den Argumenten:
+  type "%AOUT%\format.log"
+  goto :fail
+)
+if not "%ARC1%"=="0" goto :fail
+if not "%ARC2%"=="0" goto :fail
+echo.
+echo OK: keine Formatfehler, Protokoll in %ALOG%
 exit /b 0
 
 rem --- Visual-Studio-Umgebung laden, falls cl.exe nicht schon fuer das Ziel bereit ist
