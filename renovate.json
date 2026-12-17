@@ -2,5 +2,34 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "WiX-Version in .github/workflows/build.yml (Werkzeug und Erweiterungen Util/UI)",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/build\\.yml$/"
+      ],
+      "matchStrings": [
+        "WIX_VERSION:\\s*['\"]?(?<currentValue>\\d+\\.\\d+\\.\\d+)['\"]?"
+      ],
+      "depNameTemplate": "wix",
+      "datasourceTemplate": "nuget"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "WiX 6 und neuer: geaenderte Lizenzbedingungen, Wechsel entscheidet der Besitzer",
+      "matchDatasources": [
+        "nuget"
+      ],
+      "matchPackageNames": [
+        "wix"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    }
   ]
 }
