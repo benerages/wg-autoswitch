@@ -5,9 +5,11 @@
 #
 # Braucht Administratorrechte und veraendert das System (Dienst, %ProgramFiles%\WgAutoSwitch): nur auf
 # Wegwerf-Rechnern wie den GitHub-Runnern ausfuehren. Ablauf:
-#   1. Neuinstallation, Reparatur, Deinstallation (Release-Paket aus -DistDir)
+#   1. Neuinstallation, Reparatur, Deinstallation (Release-Paket aus -DistDir); die Deinstallation entfernt
+#      den Autostart-Eintrag der Oberflaeche (HKCU\...\Run) des deinstallierenden Benutzers
 #   2. Uebernahme einer Installation aus dem ZIP (wgas install), dann Deinstallation
-#   3. Upgrade von Hand bei laufender Oberflaeche (-UpgradeMsi: dieselben Programme, Version+1)
+#   3. Upgrade von Hand bei laufender Oberflaeche (-UpgradeMsi: dieselben Programme, Version+1); der
+#      Autostart-Eintrag bleibt beim Upgrade erhalten
 #   4. Update wie "wgas update" nachgestellt: Dienst aus, Programme in *.old umbenannt, msiexec mit
 #      MSIRESTARTMANAGERCONTROL=Disable WGAS_INAPP_UPDATE=1
 #   5. Abgebrochenes "wgas update" (wgas-gui.exe gesperrt): Rueckabwicklung, Dienst laeuft wieder, update.log
@@ -92,15 +94,27 @@ function Assert-Installed([string] $expectVersion = '') {
         if ($iv -ne $expectVersion) { throw "Installierte Version $iv, erwartet $expectVersion" }
     }
 }
+# Autostart-Eintrag der Oberflaeche, wie gui.cpp (SetAutostart) ihn schreibt. msiexec laeuft hier als derselbe
+# Benutzer wie das Skript: Die Deinstallation muss den Eintrag in diesem HKCU entfernen.
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+function Set-Autostart {
+    if (-not (Test-Path $runKey)) { New-Item -Path $runKey -Force | Out-Null }
+    New-ItemProperty -Path $runKey -Name 'WgAutoSwitchGui' -PropertyType String -Force `
+        -Value "`"$prog\wgas-gui.exe`" --tray" | Out-Null
+}
+function Test-Autostart {
+    return $null -ne (Get-ItemProperty -Path $runKey -Name 'WgAutoSwitchGui' -ErrorAction SilentlyContinue)
+}
 function Assert-Removed {
     if (Get-Service WgAutoSwitch -ErrorAction SilentlyContinue) { throw 'Dienst ist noch registriert' }
     if (Test-Path "$prog\wgas.exe") { throw 'wgas.exe ist noch vorhanden' }
     if (-not (Test-Path "$env:ProgramData\WgAutoSwitch\config.ini")) { throw 'config.ini wurde geloescht' }
+    if (Test-Autostart) { throw 'Autostart-Eintrag WgAutoSwitchGui (HKCU\...\Run) ist nach der Deinstallation noch da' }
 }
 
 'Neuinstallation'; Invoke-Msi '/i' 'msi-install.log'; Assert-Installed $Version
 'Reparatur';       Invoke-Msi '/fa' 'msi-repair.log'; Assert-Installed $Version
-'Deinstallation';  Invoke-Msi '/x' 'msi-uninstall.log'; Assert-Removed
+'Deinstallation';  Set-Autostart; Invoke-Msi '/x' 'msi-uninstall.log'; Assert-Removed
 
 'ZIP-Installation uebernehmen'
 $tmpRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
@@ -115,7 +129,9 @@ Invoke-Msi '/x' 'msi-uninstall2.log'; Assert-Removed
 'Upgrade von Hand bei laufender Oberflaeche'
 Invoke-Msi '/i' 'msi-install3.log'; Assert-Installed $Version
 $null = Start-Gui
+Set-Autostart
 Invoke-Msi '/i' 'msi-upgrade.log' $upd; Assert-Installed $nextVersion
+if (-not (Test-Autostart)) { throw 'Das Upgrade hat den Autostart-Eintrag entfernt' }
 Stop-Gui
 Invoke-Msi '/x' 'msi-uninstall3.log' $upd; Assert-Removed
 
