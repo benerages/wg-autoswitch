@@ -43,6 +43,7 @@ constexpr wchar_t kEvtKey[] = L"SYSTEM\\CurrentControlSet\\Services\\EventLog\\A
 constexpr DWORD    kCtrlReload   = 128;                          // benutzerdefinierter Steuercode
 constexpr LONGLONG kRetryMs[3]   = { 30000, 120000, 600000 };    // Backoff: 30 s, 2 min, 10 min
 constexpr LONGLONG kPipeIdleMs   = 5000;                         // Zeitlimit je Pipe-Verbindung
+constexpr LONGLONG kPipeRetryMs  = 10000;                        // Pipe nicht anlegbar (Name belegt): erneut versuchen
 constexpr DWORD    kMaxConfBytes = 64 * 1024;
 constexpr DWORD    kMaxCfgBytes  = 512 * 1024;                   // config.ini (UTF-16) fuer setconfig
 constexpr DWORD    kAdminLockMs  = 30000;                        // Warten auf andere Admin-Aktion
@@ -1358,6 +1359,44 @@ bool PipeCreate() {
     return true;
 }
 
+// Prozess-ID des Servers einer fremden Pipe gleichen Namens (0 = unbekannt). Verbindet anonym
+// (SECURITY_ANONYMOUS): Der fremde Server kann den Dienst so weder imitieren noch identifizieren.
+DWORD PipeSquatterPid() {
+    const DWORD access[2] = { GENERIC_READ, FILE_READ_ATTRIBUTES };
+    for (DWORD a : access) {
+        HANDLE h = CreateFileW(kPipeName, a, 0, nullptr, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        ULONG pid = 0;
+        if (!GetNamedPipeServerProcessId(h, &pid)) pid = 0;
+        CloseHandle(h);
+        if (pid) return pid;
+    }
+    return 0;
+}
+
+// Legt die Pipe an. Scheitert das (z. B. belegt ein anderer Prozess den Namen schon), einmal protokollieren und
+// alle kPipeRetryMs erneut versuchen (g_tmPipe), bis es gelingt - sonst bliebe die Oberflaeche bis zum
+// naechsten Dienststart ohne Verbindung.
+bool g_pipeErrLogged;
+void PipeTryCreate() {
+    if (PipeCreate()) {
+        if (g_pipeErrLogged) Log(EVENTLOG_INFORMATION_TYPE, T(L"Status-Pipe jetzt verfuegbar."));
+        g_pipeErrLogged = false;
+        return;
+    }
+    const DWORD e = GetLastError();
+    if (!g_pipeErrLogged) {
+        const DWORD pid = PipeSquatterPid();
+        if (pid)
+            Log(EVENTLOG_WARNING_TYPE, T(L"Status-Pipe ist von Prozess %lu belegt (Fehler %lu); Oberflaeche ohne Verbindung. Neuer Versuch alle 10 s."),
+                pid, e);
+        else
+            Log(EVENTLOG_WARNING_TYPE, T(L"Status-Pipe nicht verfuegbar (Fehler %lu); Oberflaeche ohne Verbindung. Neuer Versuch alle 10 s."), e);
+        g_pipeErrLogged = true;
+    }
+    ArmTimer(g_tmPipe, kPipeRetryMs);
+}
+
 // =====================================================================================
 // Dienst: Rahmen
 // =====================================================================================
@@ -1546,7 +1585,8 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
     st.tunListOk = true;
     LoadState(st);
 
-    if (!PipeCreate()) Log(EVENTLOG_WARNING_TYPE, T(L"Status-Pipe nicht verfuegbar (Fehler %lu); Oberflaeche ohne Verbindung."), GetLastError());
+    g_pipeErrLogged = false;
+    PipeTryCreate();
 
     HANDLE hIf = nullptr, hAddr = nullptr, hHint = nullptr;
     const DWORD e1 = NotifyIpInterfaceChange(AF_UNSPEC, OnIpInterface, nullptr, FALSE, &hIf);
@@ -1564,10 +1604,10 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
         g_cfg.ruleCount, TunnelLabel(g_cfg, g_cfg.defaultTunnel));
     Evaluate(st, false);
 
-    // Pipe-Handles zuletzt: ohne Pipe werden sie nicht mitgewartet.
+    // Pipe-Handles immer mitwarten: ohne Pipe bleibt g_evPipe frei, und g_tmPipe weckt fuer den naechsten Versuch.
     HANDLE hs[12] = { g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmCaptive, g_tmPortal,
                       g_tmHealth, g_tmGuard, g_evPipe, g_tmPipe };
-    const DWORD count = g_pipe.h != INVALID_HANDLE_VALUE ? 12 : 10;
+    const DWORD count = _countof(hs);
     DWORD exitCode = NO_ERROR;
     bool run = true;
     while (run) {
@@ -1607,7 +1647,10 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
         case WAIT_OBJECT_0 + 8: HealthTick(st); break;                                // Tunnel-Ueberwachung (B1)
         case WAIT_OBJECT_0 + 9: GuardTimer(st); break;                                // Schutz vor Datenlecks (B2)
         case WAIT_OBJECT_0 + 10: PipeOnEvent(st); break;                              // Pipe
-        case WAIT_OBJECT_0 + 11: PipeReset(); break;                                  // Pipe-Zeitlimit
+        case WAIT_OBJECT_0 + 11:                                                      // Pipe-Zeitlimit bzw. neuer Versuch
+            if (g_pipe.h == INVALID_HANDLE_VALUE) PipeTryCreate();
+            else PipeReset();
+            break;
         default:   // WAIT_FAILED: mit echtem Fehlercode enden, damit der SCM neu startet (M24)
             exitCode = GetLastError();
             if (exitCode == NO_ERROR) exitCode = ERROR_INVALID_HANDLE;

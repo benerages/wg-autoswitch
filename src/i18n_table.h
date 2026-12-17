@@ -168,9 +168,6 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Zustandssignal fuer die Oberflaeche nicht verfuegbar (Fehler %lu); sie zeigt Aenderungen etwas spaeter an.",
       L"Zustandssignal für die Oberfläche nicht verfügbar (Fehler %lu); sie zeigt Änderungen etwas später an.",
       L"State signal for the app not available (error %lu); it will show changes a little later." },
-    { L"Status-Pipe nicht verfuegbar (Fehler %lu); Oberflaeche ohne Verbindung.",
-      L"Status-Pipe nicht verfügbar (Fehler %lu); Oberfläche ohne Verbindung.",
-      L"Status pipe not available (error %lu); the app cannot connect." },
     { L"Netzwerk-Benachrichtigungen unvollstaendig (%lu/%lu/%lu).",
       L"Netzwerk-Benachrichtigungen unvollständig (%lu/%lu/%lu).",
       L"Network notifications incomplete (%lu/%lu/%lu)." },
@@ -1853,6 +1850,15 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Tunnel \"%ls\" eingeschaltet. %ls Schaltdauer: %llu ms.",
       nullptr,
       L"Tunnel \"%ls\" switched on. %ls Switching time: %llu ms." },
+    { L"Status-Pipe jetzt verfuegbar.",
+      L"Status-Pipe jetzt verfügbar.",
+      L"Status pipe now available." },
+    { L"Status-Pipe ist von Prozess %lu belegt (Fehler %lu); Oberflaeche ohne Verbindung. Neuer Versuch alle 10 s.",
+      L"Status-Pipe ist von Prozess %lu belegt (Fehler %lu); Oberfläche ohne Verbindung. Neuer Versuch alle 10 s.",
+      L"Status pipe is taken by process %lu (error %lu); the app cannot connect. Retrying every 10 s." },
+    { L"Status-Pipe nicht verfuegbar (Fehler %lu); Oberflaeche ohne Verbindung. Neuer Versuch alle 10 s.",
+      L"Status-Pipe nicht verfügbar (Fehler %lu); Oberfläche ohne Verbindung. Neuer Versuch alle 10 s.",
+      L"Status pipe not available (error %lu); the app cannot connect. Retrying every 10 s." },
 };
 
 } // namespace wgas
