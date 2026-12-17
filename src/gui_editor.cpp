@@ -138,7 +138,8 @@ bool TunnelFormOk(Form& f) {
     }
     HWND edit = GetDlgItem(h, IDC_F_TEXT);
     const int len = GetWindowTextLengthW(edit);
-    if (len <= 0 || len > 60000) { Msg(h, T(L"Die Konfiguration ist leer oder zu gross."), MB_ICONWARNING); return false; }
+    // Jedes Zeichen braucht in UTF-8 mindestens ein Byte: mehr Zeichen als kMaxTunnelBytes sind sicher zu gross.
+    if (len <= 0 || static_cast<DWORD>(len) > kMaxTunnelBytes) { Msg(h, T(L"Die Konfiguration ist leer oder zu gross."), MB_ICONWARNING); return false; }
 
     if (tf.isNew) {
         SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
@@ -164,24 +165,23 @@ bool TunnelFormOk(Form& f) {
     }
     const int fullLen = text ? StrLen(text) : 0;
     char* utf8 = text ? static_cast<char*>(HeapAlloc(heap, 0, static_cast<size_t>(fullLen) * 3 + 1)) : nullptr;
-    bool ok = false;
+    bool ok = false, tooBig = false;
     if (text && utf8) {
         const int bytes = WideCharToMultiByte(CP_UTF8, 0, text, fullLen, utf8, fullLen * 3, nullptr, nullptr);
+        // Grenze des Dienstes gilt fuer die UTF-8-Bytes (mit den wieder eingesetzten Schluesseln).
+        tooBig = bytes > 0 && static_cast<DWORD>(bytes) > kMaxTunnelBytes;
         // Arbeitskopie im geschuetzten Tunnelordner (nur SYSTEM/Admins, keine Reparse-Points), dann importieren.
         wchar_t dir[MAX_PATH], path[MAX_PATH];
         const bool pathsOk = FormatExact(dir, _countof(dir), L"%ls\\edit", g_paths.tunDir) &&
                              FormatExact(path, _countof(path), L"%ls\\%ls.conf", dir, name);
         bool wrote = false;
-        if (pathsOk) {
-            constexpr wchar_t kAdminSddl[] = L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+        if (pathsOk && !tooBig) {
             wchar_t sid[128] = L"", dataSddl[256];
             const bool haveSid = GetServiceSidString(sid, _countof(sid));
-            const bool sddlOk = haveSid
-                ? FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid)
-                : FormatExact(dataSddl, _countof(dataSddl), L"%ls", kAdminSddl);
-            if (sddlOk && CreateSecureDir(g_paths.dataDir, dataSddl) &&
-                CreateSecureDir(g_paths.tunDir, kAdminSddl) &&
-                CreateSecureDir(dir, kAdminSddl) && !IsReparsePoint(path)) {
+            if (AdminSddl(true, haveSid ? sid : nullptr, dataSddl, _countof(dataSddl)) &&
+                CreateSecureDir(g_paths.dataDir, dataSddl) &&
+                CreateSecureDir(g_paths.tunDir, kSddlAdminDir) &&
+                CreateSecureDir(dir, kSddlAdminDir) && !IsReparsePoint(path)) {
                 HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
                 DWORD w = 0;
                 wrote = file != INVALID_HANDLE_VALUE && bytes > 0 &&
@@ -203,6 +203,8 @@ bool TunnelFormOk(Form& f) {
             } else {
                 Msg(h, T(L"wgas.exe konnte nicht gestartet werden."), MB_ICONERROR);
             }
+        } else if (tooBig) {
+            Msg(h, T(L"Die Konfiguration ist leer oder zu gross."), MB_ICONWARNING);
         } else {
             Msg(h, T(L"Die Arbeitskopie konnte nicht geschrieben werden."), MB_ICONERROR);
         }
@@ -263,7 +265,7 @@ DWORD ReadTextFile(const wchar_t* path, wchar_t*& out) {
     DWORD err = NO_ERROR;
     if (!GetFileSizeEx(f, &size)) err = GetLastError();
     else if (size.QuadPart == 0) err = ERROR_HANDLE_EOF;
-    else if (size.QuadPart > 64 * 1024) err = ERROR_FILE_TOO_LARGE;
+    else if (size.QuadPart > kMaxTunnelBytes) err = ERROR_FILE_TOO_LARGE;
     if (err == NO_ERROR) {
         HANDLE heap = GetProcessHeap();
         const DWORD n = static_cast<DWORD>(size.QuadPart);
@@ -491,7 +493,7 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
             const wchar_t* src = data ? static_cast<const wchar_t*>(GlobalLock(data)) : nullptr;
             if (src) {
                 const size_t n = wcslen(src);
-                if (n < 60000) {
+                if (n <= kMaxTunnelBytes) {
                     text = static_cast<wchar_t*>(HeapAlloc(heap, 0, (n + 1) * sizeof(wchar_t)));
                     if (text) StrCopy(text, n + 1, src);
                 }

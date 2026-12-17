@@ -82,7 +82,7 @@ DWORD ReadServiceLog(bool fullScan) {
             const size_t srcMax = (r->Length - sizeof(EVENTLOGRECORD)) / sizeof(wchar_t);
             size_t srcLen = 0;
             while (srcLen < srcMax && source[srcLen]) ++srcLen;
-            if (srcLen < srcMax && StrIEq(source, L"WgAutoSwitch") && r->NumStrings >= 1 && r->StringOffset < r->Length) {
+            if (srcLen < srcMax && StrIEq(source, kSvcName) && r->NumStrings >= 1 && r->StringOffset < r->Length) {
                 LogEntry& e = fresh[freshN++];
                 const ULONGLONG ft = (static_cast<ULONGLONG>(r->TimeGenerated) + 11644473600ull) * 10000000ull;
                 e.time.dwLowDateTime = static_cast<DWORD>(ft);

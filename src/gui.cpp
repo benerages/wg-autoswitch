@@ -838,7 +838,7 @@ void RestartGui(const wchar_t* path) {
         CloseHandle(pi.hProcess);
         DestroyWindow(g_main);
     } else {
-        g_mutex = CreateMutexW(nullptr, TRUE, L"Local\\WgAutoSwitchGui");
+        g_mutex = CreateMutexW(nullptr, TRUE, kGuiMutex);
         Msg(g_main, T(L"Die Oberfläche konnte nicht neu gestartet werden."), MB_ICONWARNING);
     }
 }
@@ -2262,7 +2262,7 @@ void ApplyConfig() {
     wchar_t v[32];
     GetWindowTextW(Item(IDC_DEBOUNCE), v, _countof(v));
     unsigned ms = 0;
-    if (!ParseSeconds(v, ms) || ms < 500 || ms > 10000) {
+    if (!ParseSeconds(v, ms) || ms < kDebounceMinMs || ms > kDebounceMaxMs) {
         ShowPage(2);
         Msg(g_main, T(L"Wartezeit nach Netzwechsel: 0,5 bis 10 Sekunden."), MB_ICONWARNING);
         return;
@@ -3096,7 +3096,7 @@ bool RegisterClasses() {
 }
 
 int RunMain(bool startHidden) {
-    g_mutex = CreateMutexW(nullptr, TRUE, L"Local\\WgAutoSwitchGui");
+    g_mutex = CreateMutexW(nullptr, TRUE, kGuiMutex);
     if (g_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND other = FindWindowW(kMainClass, nullptr);
         if (other && !startHidden) PostMessageW(other, WM_APP_SHOW, 0, 0);
@@ -3565,7 +3565,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     icc.dwSize = sizeof icc;
     icc.dwICC = ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES;
     InitCommonControlsEx(&icc);
-    if (!InitPaths(g_paths) || !RegisterClasses()) return 1;
+    if (!InitPaths() || !RegisterClasses()) return 1;
     InitLanguage(false);
 
     int argc = 0;

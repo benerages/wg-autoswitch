@@ -15,7 +15,7 @@ Everything WG-AutoSwitch does, with the exact limits and timings. For a short ov
 - Page *Behaviour* shows the detected properties of the current network: type, SSID, BSSID, gateway MAC, DNS suffix, matching rule and connectivity
 - Window laid out like Windows 11 Settings: status tile and navigation on the left, pages *Tunnels*, *Rules*, *Behaviour* and *Log*
 - Light or dark design: follows Windows (*Settings › Personalisation › Colours › app mode*) or fixed via tray menu › *Appearance*; switched live; colour palette inspired by WG Tunnel
-- Page *Log* lists the service's latest 100 state changes (tunnel on/off and why, captive portal, errors) from the Windows event log, with the full text of the selected entry; read only while the page is open and only when there are new entries
+- Page *Log* lists the service's latest 100 state changes (tunnel on/off and why, captive portal, errors, admin actions such as import or restore) from the Windows event log, with the full text of the selected entry; read only while the page is open and only when there are new entries
 - Rules are edited directly in the window (list + form, no dialog); every input is checked immediately. *From current network* (or *Save as trusted* in the flyout) creates a rule with one click; empty fields mean “any”. Changes take effect with *Apply*; *Discard* reverts them.
 - Page *Tunnels*: one row per tunnel with what it is used for and its traffic; click a row for *Connect*/*Disconnect*, *Edit* and *Remove*. A notice bar appears only when something needs attention (service missing, automation paused or switched by hand).
 - Ordered rule list (first match wins) and a default tunnel for unknown networks
@@ -30,9 +30,9 @@ Everything WG-AutoSwitch does, with the exact limits and timings. For a short ov
 
 ## Backup and restore
 
-- Page *Behaviour* › *Backup*: **Back up …** saves rules, settings and all tunnels (with their private keys) to one password-protected `.wgasbackup` file; **Restore …** replaces rules and settings with those from the backup and merges its tunnels: new ones are added, a tunnel with the same name is overwritten, all other tunnels are kept. Also on the command line: `wgas backup` / `wgas restore`.
+- Page *Behaviour* › *Backup*: **Back up …** saves rules, settings and all tunnels stored by WG-AutoSwitch (with their private keys) to one password-protected `.wgasbackup` file; tunnels created only in the WireGuard app are not included, and the backup names them in a warning (import them into WG-AutoSwitch to include them); **Restore …** replaces rules and settings with those from the backup and merges its tunnels: new ones are added, a tunnel with the same name is overwritten, all other tunnels are kept. Also on the command line: `wgas backup` / `wgas restore`.
 - Use it to move to a new PC or after reinstalling Windows: the DPAPI-encrypted tunnel files only work on the PC that wrote them, the backup works anywhere.
-- The password must have at least 8 characters and is asked twice when backing up. Before restoring, the window asks for confirmation; restore checks the configuration and every tunnel in the backup before it changes anything, and a tunnel whose content is unchanged is not reinstalled (a running tunnel is not interrupted). The previous `config.ini` is kept as `config.ini.bak`. See [Security](security.md#security) for the encryption.
+- The password must have at least 8 characters and is asked twice when backing up. Before restoring, the window asks for confirmation; restore checks the configuration and every tunnel in the backup before it changes anything, and a tunnel whose content is unchanged is not reinstalled (a running tunnel is not interrupted). If a tunnel or the configuration cannot be restored, the tunnels already restored are reset to their previous state, so nothing is half done. After restoring, a warning names tunnels the rules use that exist neither on this PC nor in the backup. The previous `config.ini` is kept as `config.ini.bak`. See [Security](security.md#security) for the encryption.
 
 ## Updates
 

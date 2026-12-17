@@ -44,6 +44,9 @@ inline constexpr wchar_t kStateEvent1[]  = L"Global\\WgAutoSwitchState1";  // Pi
 inline constexpr wchar_t kAdminMutex[]   = L"Global\\WgAutoSwitchAdmin";   // serialisiert Admin-Aenderungen
 inline constexpr wchar_t kDpapiSuffix[]  = L".conf.dpapi";   // verschluesselte Tunneldatei (WireGuard-kompatibel)
 inline constexpr wchar_t kPlainSuffix[]  = L".conf";         // Klartext (nur Altbestand <= 1.5.2)
+inline constexpr wchar_t kUserKey[]      = L"Software\\WgAutoSwitch";                        // HKCU: Benutzereinstellungen (Sprache, Oberflaeche)
+inline constexpr wchar_t kRunKey[]       = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+inline constexpr wchar_t kRunValue[]     = L"WgAutoSwitchGui";                               // Autostart der Oberflaeche
 
 constexpr int      kMaxKnown         = 32;            // Tunnel-Dienste insgesamt (Konfiguration + installiert)
 constexpr DWORD    kPipeReqChars     = 512;           // Anfrage an den Dienst (Zeichen)
@@ -56,6 +59,23 @@ constexpr DWORD    kTunnelWaitMs     = 10000;         // Warten auf STOPPED bzw.
 constexpr DWORD    kSwitchBudgetMs   = 3 * kTunnelWaitMs + 10000;      // ein Schaltvorgang, schlimmster Fall
 constexpr DWORD    kPipeClientTimeoutMs = 2 * kSwitchBudgetMs + 10000; // 90 s: Warten auf Antwort bzw. freie Pipe
 
+// Groessengrenzen: je eine Stelle fuer Dienst, Kommandozeile und Oberflaeche.
+constexpr DWORD    kMaxConfigBytes     = 512 * 1024;  // config.ini (UTF-16): setconfig, Sicherung
+constexpr DWORD    kMaxTunnelBytes     = 64 * 1024;   // Tunnelkonfiguration (UTF-8): import, Editor, Sicherung
+constexpr DWORD    kMaxTunnelFileBytes = 256 * 1024;  // verschluesselte .conf.dpapi: Inhalt + DPAPI-Kopf und -Polsterung
+constexpr unsigned kDebounceMinMs      = 500;         // debounce_ms: erlaubter Bereich
+constexpr unsigned kDebounceMaxMs      = 10000;
+
+// ------------------------------------------------------------------ Dateirechte (SDDL)
+// Ordner (vererbend) bzw. einzelne Datei: nur SYSTEM und Administratoren; die Varianten mit %ls geben
+// zusaetzlich der Dienst-SID Lesezugriff (Datenordner, config.ini). Tunnel (private Schluessel) nie.
+inline constexpr wchar_t kSddlAdminDir[]         = L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+inline constexpr wchar_t kSddlAdminDirSvcRead[]  = L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)";
+inline constexpr wchar_t kSddlAdminFile[]        = L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
+inline constexpr wchar_t kSddlAdminFileSvcRead[] = L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;%ls)";
+// Admins, plus Lesen fuer den Dienst, wenn svcSid bekannt ist (nicht leer). dir: vererbend (Ordner).
+bool AdminSddl(bool dir, const wchar_t* svcSid, wchar_t* out, size_t cap);
+
 // ------------------------------------------------------------------ Pfade
 struct Paths {
     wchar_t progDir[MAX_PATH];
@@ -66,8 +86,9 @@ struct Paths {
     wchar_t tunDir[MAX_PATH];
     wchar_t wgExe[MAX_PATH];      // offizielle WireGuard-Installation
 };
-extern Paths g_paths;
-bool InitPaths(Paths& p);
+// Nur lesbar; InitPaths fuellt die Pfade einmal beim Start.
+extern const Paths& g_paths;
+bool InitPaths();
 
 // ------------------------------------------------------------------ Text
 void FormatBuf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...);    // kuerzt bei Ueberlauf, nie Absturz
@@ -84,7 +105,6 @@ const wchar_t* TunnelLabel(const Config& c, int idx);
 bool FileExists(const wchar_t* path);
 ULONGLONG NowFileTime();
 void FormatLocalTime(ULONGLONG t, wchar_t* out, size_t cap);
-void FormatBytes(ULONG64 v, wchar_t* out, size_t cap);
 
 // ------------------------------------------------------------------ Registry
 bool RegWrite(const wchar_t* name, DWORD type, const void* data, DWORD bytes);
@@ -136,8 +156,6 @@ inline constexpr DWORD kBackupHeaderBytes     = 8 + 4 + kBackupSaltBytes + kBack
 inline constexpr DWORD kBackupMaxFileBytes    = 8u * 1024 * 1024;
 inline constexpr int   kBackupMaxEntries      = 1 + 2 * kMaxKnown;   // config.ini + Tunnel
 inline constexpr int   kBackupNameMax         = 64;                  // UTF-16-Zeichen
-inline constexpr DWORD kBackupMaxConfigBytes  = 512 * 1024;          // wie setconfig
-inline constexpr DWORD kBackupMaxTunnelBytes  = 64 * 1024;           // wie import
 inline constexpr int   kMinBackupPasswordChars = 8;
 enum BackupEntryType : BYTE { kBackupConfig = 1, kBackupTunnel = 2 };
 
@@ -224,6 +242,7 @@ bool ParseSha256Sums(const char* text, const wchar_t* fileName, wchar_t* hexOut,
 // Dateinamen im Release (Pruefsummen und deren Signatur).
 inline constexpr wchar_t kSumsName[] = L"SHA256SUMS.txt";
 inline constexpr wchar_t kSigName[]  = L"SHA256SUMS.txt.sig";
+inline constexpr DWORD   kMaxSumsBytes = 64 * 1024;   // Groessengrenze fuer SHA256SUMS.txt
 // SHA-256 einer Datei als 64 Kleinbuchstaben-Hexziffern.
 bool Sha256File(const wchar_t* path, wchar_t* hex, size_t cap);
 // Native Architektur des Geraets ("arm64" oder "x64"), auch wenn ein x64-Build emuliert laeuft.
@@ -327,7 +346,7 @@ bool LaunchPortalBrowser(const wchar_t* path, DWORD& err);
 void ParseStatus(wchar_t* rsp, StatusModel& m);
 
 // Sendet eine Anfrage an den Dienst. Prueft, dass der Pipe-Server wirklich der
-// Dienst WgAutoSwitch ist (Schutz vor vorgetaeuschten Pipes). Zeitlimit 5 s.
+// Dienst WgAutoSwitch ist (Schutz vor vorgetaeuschten Pipes). Zeitlimit kPipeClientTimeoutMs.
 DWORD PipeTransact(const wchar_t* req, wchar_t* resp, DWORD respChars);
 
 } // namespace wgas

@@ -14,18 +14,20 @@
 
 namespace wgas {
 
-Paths g_paths;
-
 namespace {
+Paths g_pathsStore;   // nur InitPaths schreibt; alle anderen lesen ueber g_paths
 constexpr wchar_t kTrustedInstallerSid[] =
     L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 }
+
+const Paths& g_paths = g_pathsStore;
 
 // =====================================================================================
 // Pfade und Text
 // =====================================================================================
 
-bool InitPaths(Paths& p) {
+bool InitPaths() {
+    Paths& p = g_pathsStore;
     wchar_t pf[MAX_PATH], pd[MAX_PATH];
     const DWORD a = ExpandEnvironmentStringsW(L"%ProgramFiles%", pf, MAX_PATH);
     const DWORD b = ExpandEnvironmentStringsW(L"%ProgramData%", pd, MAX_PATH);
@@ -153,13 +155,6 @@ void FormatLocalTime(ULONGLONG t, wchar_t* out, size_t cap) {
         GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &loc, nullptr, out, static_cast<int>(cap)) > 0)
         return;
     FormatBuf(out, cap, L"%02d:%02d", static_cast<int>(loc.wHour), static_cast<int>(loc.wMinute));
-}
-
-void FormatBytes(ULONG64 v, wchar_t* out, size_t cap) {
-    if (v < 1024ull)                    FormatBuf(out, cap, L"%llu B", v);
-    else if (v < 1024ull * 1024)        FormatBuf(out, cap, L"%.1f KB", static_cast<double>(v) / 1024.0);
-    else if (v < 1024ull * 1024 * 1024) FormatBuf(out, cap, L"%.1f MB", static_cast<double>(v) / (1024.0 * 1024.0));
-    else                                FormatBuf(out, cap, L"%.2f GB", static_cast<double>(v) / (1024.0 * 1024.0 * 1024.0));
 }
 
 // =====================================================================================
@@ -357,7 +352,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
     c.defaultTunnel = AddTunnel(c, v);
     if ((r = ReadKey(secBuf, L"debounce_ms", v, 16)) != 0) {
         unsigned ms = 0;
-        if (r < 0 || !ParseUInt(v, ms) || ms < 500 || ms > 10000) {
+        if (r < 0 || !ParseUInt(v, ms) || ms < kDebounceMinMs || ms > kDebounceMaxMs) {
             FormatBuf(err, errCap, T(L"[general] debounce_ms muss zwischen 500 und 10000 liegen."));
             return done(false);
         }
@@ -846,12 +841,11 @@ bool TunnelFilePath(const Paths& p, const wchar_t* name, bool dpapi, wchar_t* ou
 bool ReadTunnelConfig(const Paths& p, const wchar_t* name, BYTE*& out, DWORD& outLen) {
     out = nullptr;
     outLen = 0;
-    constexpr DWORD kMaxTunnelFile = 256 * 1024;
     wchar_t path[MAX_PATH];
     if (!TunnelFilePath(p, name, true, path, MAX_PATH)) return false;
     BYTE* enc = nullptr;
     DWORD encLen = 0;
-    if (ReadSmallFile(path, kMaxTunnelFile, true, enc, encLen)) {
+    if (ReadSmallFile(path, kMaxTunnelFileBytes, true, enc, encLen)) {
         const bool ok = UnprotectTunnelData(enc, encLen, name, out, outLen);
         const DWORD e = ok ? NO_ERROR : GetLastError();
         SecureZeroMemory(enc, encLen);
@@ -863,7 +857,7 @@ bool ReadTunnelConfig(const Paths& p, const wchar_t* name, BYTE*& out, DWORD& ou
     if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) { SetLastError(e); return false; }
     // Altbestand (<= 1.5.2): Klartext
     if (!TunnelFilePath(p, name, false, path, MAX_PATH)) return false;
-    if (ReadSmallFile(path, kMaxTunnelFile, true, out, outLen)) return true;
+    if (ReadSmallFile(path, kMaxTunnelBytes, true, out, outLen)) return true;
     e = GetLastError();
     SetLastError(e == ERROR_PATH_NOT_FOUND ? ERROR_FILE_NOT_FOUND : e);
     return false;
@@ -893,14 +887,18 @@ bool GetServiceSidString(wchar_t* out, size_t cap) {
 // Tunnelordner (private Schluessel): nur SYSTEM + Admins.
 bool SecureDataDir(const Paths& p, const wchar_t* svcSid) {
     wchar_t sddl[256];
-    if (!FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", svcSid)) return false;
+    if (!svcSid || !svcSid[0] || !AdminSddl(true, svcSid, sddl, _countof(sddl))) return false;
     bool ok = ApplySddl(p.dataDir, sddl);
-    if (FileExists(p.cfg)) {
-        ok = FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;%ls)", svcSid) &&
-             ApplySddl(p.cfg, sddl) && ok;
-    }
-    ok = ApplySddl(p.tunDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") && ok;
+    if (FileExists(p.cfg))
+        ok = AdminSddl(false, svcSid, sddl, _countof(sddl)) && ApplySddl(p.cfg, sddl) && ok;
+    ok = ApplySddl(p.tunDir, kSddlAdminDir) && ok;
     return ok;
+}
+
+bool AdminSddl(bool dir, const wchar_t* svcSid, wchar_t* out, size_t cap) {
+    if (svcSid && svcSid[0])
+        return FormatExact(out, cap, dir ? kSddlAdminDirSvcRead : kSddlAdminFileSvcRead, svcSid);
+    return FormatExact(out, cap, L"%ls", dir ? kSddlAdminDir : kSddlAdminFile);
 }
 
 // =====================================================================================
@@ -1616,7 +1614,7 @@ NTSTATUS AesGcm(bool encrypt, const BYTE* key, const BYTE* nonce, const BYTE* aa
 
 bool BackupAddEntry(BackupBuf& b, BYTE type, const wchar_t* name, const BYTE* data, DWORD dataLen) {
     const int nameLen = name ? StrLen(name) : 0;
-    const DWORD maxData = type == kBackupConfig ? kBackupMaxConfigBytes : kBackupMaxTunnelBytes;
+    const DWORD maxData = type == kBackupConfig ? kMaxConfigBytes : kMaxTunnelBytes;
     if ((type != kBackupConfig && type != kBackupTunnel) || nameLen <= 0 || nameLen > kBackupNameMax || !data ||
         dataLen == 0 || dataLen > maxData || (type == kBackupTunnel && !IsValidTunnelName(name)) ||
         (b.len && GetU32(b.p) >= static_cast<DWORD>(kBackupMaxEntries))) {
@@ -1684,9 +1682,9 @@ bool BackupParse(const BYTE* plain, DWORD len, BackupEntry* out, int cap, int& c
         pos += e.len;
         if (static_cast<unsigned>(StrLen(e.name)) != nameLen || e.len == 0) { ok = false; break; }   // kein NUL im Namen
         if (e.type == kBackupConfig) {
-            ok = ++configs == 1 && e.len <= kBackupMaxConfigBytes;
+            ok = ++configs == 1 && e.len <= kMaxConfigBytes;
         } else if (e.type == kBackupTunnel) {
-            ok = IsValidTunnelName(e.name) && e.len <= kBackupMaxTunnelBytes;
+            ok = IsValidTunnelName(e.name) && e.len <= kMaxTunnelBytes;
             for (DWORD j = 0; j < i && ok; ++j)
                 if (out[j].type == kBackupTunnel && StrIEq(out[j].name, e.name)) ok = false;
         } else {
