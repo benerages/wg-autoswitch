@@ -3,6 +3,7 @@
 // Linux:    g++ -std=c++20 -Wall -Wextra -Werror tests/test_decide.cpp -o test && ./test
 #include "../src/decide.h"
 #include <cstdio>
+#include <cstring>
 
 using namespace wgas;
 
@@ -13,39 +14,48 @@ static const unsigned char kHomeMac[6]   = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 
 static const unsigned char kOfficeMac[6] = { 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
 static const unsigned char kOtherMac[6]  = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
 
-static Config g_cfg;
-
 static void Mac(unsigned char* dst, const unsigned char* src) { for (int i = 0; i < 6; ++i) dst[i] = src[i]; }
 
-// Tunnel 0 = wg-home (Standard), 1 = wg-office
-static void SetupConfig() {
-    ResetConfig(g_cfg);
-    StrCopy(g_cfg.tunnels[0], kNameLen, L"wg-home");
-    StrCopy(g_cfg.tunnels[1], kNameLen, L"wg-office");
-    g_cfg.tunnelCount = 2;
-    g_cfg.defaultTunnel = 0;
+// Grundkonfiguration der Tests: Tunnel 0 = wg-home (Standard), 1 = wg-office.
+// Jeder Block, der etwas daran aendert, baut sich mit FreshConfig() eine frische Kopie; die gemeinsame
+// Grundkonfiguration ist nur lesend erreichbar (const). So kann keine Aenderung in spaetere Bloecke
+// durchsickern, auch wenn ein Block das Zuruecksetzen vergisst oder vorzeitig endet.
+static void MakeBaseConfig(Config& c) {
+    ResetConfig(c);
+    StrCopy(c.tunnels[0], kNameLen, L"wg-home");
+    StrCopy(c.tunnels[1], kNameLen, L"wg-office");
+    c.tunnelCount = 2;
+    c.defaultTunnel = 0;
 
-    Rule& lan = g_cfg.rules[0];             // Zuhause LAN -> kein Tunnel
+    Rule& lan = c.rules[0];             // Zuhause LAN -> kein Tunnel
     StrCopy(lan.name, kRuleLen, L"home-lan");
     lan.hasKind = true; lan.kind = IfKind::Ethernet;
     lan.hasMac = true;  Mac(lan.gwMac, kHomeMac);
     lan.hasDns = true;  StrCopy(lan.dnsSuffix, kDnsLen, L"home.lan");
     lan.tunnel = kNoTunnel;
 
-    Rule& wlan = g_cfg.rules[1];            // Zuhause WLAN -> kein Tunnel
+    Rule& wlan = c.rules[1];            // Zuhause WLAN -> kein Tunnel
     StrCopy(wlan.name, kRuleLen, L"home-wlan");
     wlan.hasKind = true; wlan.kind = IfKind::Wifi;
     wlan.hasSsid = true; StrCopy(wlan.ssid, kSsidLen, L"MeinWLAN");
     wlan.hasMac = true;  Mac(wlan.gwMac, kHomeMac);
     wlan.tunnel = kNoTunnel;
 
-    Rule& office = g_cfg.rules[2];          // Buero -> wg-office
+    Rule& office = c.rules[2];          // Buero -> wg-office
     StrCopy(office.name, kRuleLen, L"office");
     office.hasMac = true; Mac(office.gwMac, kOfficeMac);
     office.hasDns = true; StrCopy(office.dnsSuffix, kDnsLen, L"corp.example");
     office.tunnel = 1;
 
-    g_cfg.ruleCount = 3;
+    c.ruleCount = 3;
+}
+
+// Config ist gross (Regeln mit Textfeldern): statischer Speicher statt je Block eine Kopie auf dem Stack.
+static Config g_baseStore, g_freshStore;
+static const Config& BaseConfig() { return g_baseStore; }
+static Config& FreshConfig() {
+    MakeBaseConfig(g_freshStore);
+    return g_freshStore;
 }
 
 static IfInfo MakeIf(IfKind k, const unsigned char* mac, const wchar_t* dns, const wchar_t* ssid) {
@@ -59,87 +69,88 @@ static IfInfo MakeIf(IfKind k, const unsigned char* mac, const wchar_t* dns, con
 }
 
 int main() {
-    SetupConfig();
+    MakeBaseConfig(g_baseStore);
+    const Config& base = BaseConfig();
     const auto Inet = Connectivity::Internet;
 
     // F3: kein Netz -> aus; no_network=on -> an
     {
-        Decision d = Decide(g_cfg, nullptr, 0, Connectivity::None, true);
+        Decision d = Decide(base, nullptr, 0, Connectivity::None, true);
         CHECK(d.tunnel == kNoTunnel);
-        g_cfg.noNetworkOn = true;
-        d = Decide(g_cfg, nullptr, 0, Connectivity::None, true);
+        Config& c = FreshConfig();
+        c.noNetworkOn = true;
+        d = Decide(c, nullptr, 0, Connectivity::None, true);
         CHECK(d.tunnel == 0);
-        g_cfg.noNetworkOn = false;
     }
     // Zuhause LAN -> aus
     {
         IfInfo f[1] = { MakeIf(IfKind::Ethernet, kHomeMac, L"home.lan", nullptr) };
-        CHECK(Decide(g_cfg, f, 1, Inet, true).tunnel == kNoTunnel);
+        CHECK(Decide(base, f, 1, Inet, true).tunnel == kNoTunnel);
     }
     // DNS-Suffix ohne Gross-/Kleinschreibung
     {
         IfInfo f[1] = { MakeIf(IfKind::Ethernet, kHomeMac, L"HOME.Lan", nullptr) };
-        CHECK(Decide(g_cfg, f, 1, Inet, true).tunnel == kNoTunnel);
+        CHECK(Decide(base, f, 1, Inet, true).tunnel == kNoTunnel);
     }
     // Gefaelschtes Netz: gleicher DNS-Suffix, andere Gateway-MAC -> Standardtunnel
     {
         IfInfo f[1] = { MakeIf(IfKind::Ethernet, kOtherMac, L"home.lan", nullptr) };
-        CHECK(Decide(g_cfg, f, 1, Inet, true).tunnel == 0);
+        CHECK(Decide(base, f, 1, Inet, true).tunnel == 0);
     }
     // Gefaelschte SSID ohne passende MAC -> Standardtunnel
     {
         IfInfo f[1] = { MakeIf(IfKind::Wifi, kOtherMac, L"", L"MeinWLAN") };
-        CHECK(Decide(g_cfg, f, 1, Inet, true).tunnel == 0);
+        CHECK(Decide(base, f, 1, Inet, true).tunnel == 0);
     }
     // MAC nicht ermittelbar (F4) -> Standardtunnel
     {
         IfInfo f[1] = { MakeIf(IfKind::Wifi, nullptr, L"", L"MeinWLAN") };
-        CHECK(Decide(g_cfg, f, 1, Inet, true).tunnel == 0);
+        CHECK(Decide(base, f, 1, Inet, true).tunnel == 0);
     }
     // SSID ist case-sensitiv
     {
         IfInfo f[1] = { MakeIf(IfKind::Wifi, kHomeMac, L"", L"meinwlan") };
-        CHECK(Decide(g_cfg, f, 1, Inet, true).tunnel == 0);
+        CHECK(Decide(base, f, 1, Inet, true).tunnel == 0);
     }
     // Zuhause WLAN -> aus
     {
         IfInfo f[1] = { MakeIf(IfKind::Wifi, kHomeMac, L"", L"MeinWLAN") };
-        CHECK(Decide(g_cfg, f, 1, Inet, true).tunnel == kNoTunnel);
+        CHECK(Decide(base, f, 1, Inet, true).tunnel == kNoTunnel);
     }
     // F5: Docking zuhause (LAN + WLAN vertraut) -> aus
     {
         IfInfo f[2] = { MakeIf(IfKind::Ethernet, kHomeMac, L"home.lan", nullptr),
                         MakeIf(IfKind::Wifi, kHomeMac, L"", L"MeinWLAN") };
-        CHECK(Decide(g_cfg, f, 2, Inet, true).tunnel == kNoTunnel);
+        CHECK(Decide(base, f, 2, Inet, true).tunnel == kNoTunnel);
     }
     // F5: LAN vertraut + WLAN unbekannt -> Standardtunnel
     {
         IfInfo f[2] = { MakeIf(IfKind::Ethernet, kHomeMac, L"home.lan", nullptr),
                         MakeIf(IfKind::Wifi, kOtherMac, L"", L"Hotel") };
-        CHECK(Decide(g_cfg, f, 2, Inet, true).tunnel == 0);
+        CHECK(Decide(base, f, 2, Inet, true).tunnel == 0);
     }
     // Buero -> wg-office
     {
         IfInfo f[1] = { MakeIf(IfKind::Ethernet, kOfficeMac, L"corp.example", nullptr) };
-        CHECK(Decide(g_cfg, f, 1, Inet, true).tunnel == 1);
+        CHECK(Decide(base, f, 1, Inet, true).tunnel == 1);
     }
     // Buero + vertrautes Heimnetz -> wg-office
     {
         IfInfo f[2] = { MakeIf(IfKind::Ethernet, kOfficeMac, L"corp.example", nullptr),
                         MakeIf(IfKind::Wifi, kHomeMac, L"", L"MeinWLAN") };
-        CHECK(Decide(g_cfg, f, 2, Inet, true).tunnel == 1);
+        CHECK(Decide(base, f, 2, Inet, true).tunnel == 1);
     }
     // Konflikt Buero + unbekannt -> Standardtunnel (conflict == true)
     {
         IfInfo f[2] = { MakeIf(IfKind::Ethernet, kOfficeMac, L"corp.example", nullptr),
                         MakeIf(IfKind::Mobile, kOtherMac, L"", nullptr) };
-        Decision d = Decide(g_cfg, f, 2, Inet, true);
+        Decision d = Decide(base, f, 2, Inet, true);
         CHECK(d.tunnel == 0 && d.conflict && !d.failSafe);
     }
     // F4: Zustand unbekannt -> Standardtunnel, failSafe
     {
         IfInfo f[1] = { MakeIf(IfKind::Ethernet, kHomeMac, L"home.lan", nullptr) };
-        Decision d = Decide(g_cfg, f, 1, Inet, false);
+        Decision d = Decide(base, f, 1, Inet, false);
         CHECK(d.tunnel == 0 && d.failSafe);
     }
     // Captive Portal: Vorgabe "ignore" -> Tunnel bleibt auch bei eingeschraenkter Konnektivitaet an
@@ -148,31 +159,32 @@ int main() {
         ResetConfig(def);
         CHECK(!def.captiveWait);
         IfInfo f[1] = { MakeIf(IfKind::Wifi, kOtherMac, L"", L"Hotel-Gast") };
-        CHECK(!g_cfg.captiveWait);
-        Decision d = Decide(g_cfg, f, 1, Connectivity::Constrained, true);
+        CHECK(!base.captiveWait);
+        Decision d = Decide(base, f, 1, Connectivity::Constrained, true);
         CHECK(d.tunnel == 0 && !d.captiveHold);
     }
     // Captive Portal mit "wait": unbekanntes Netz, eingeschraenkt -> warten, aber nur bis zum Ablauf
     {
-        g_cfg.captiveWait = true;
+        Config& c = FreshConfig();
+        c.captiveWait = true;
         IfInfo f[1] = { MakeIf(IfKind::Wifi, kOtherMac, L"", L"Hotel-Gast") };
-        Decision d = Decide(g_cfg, f, 1, Connectivity::Constrained, true);
+        Decision d = Decide(c, f, 1, Connectivity::Constrained, true);
         CHECK(d.tunnel == kNoTunnel && d.captiveHold);
-        d = Decide(g_cfg, f, 1, Connectivity::Internet, true);
+        d = Decide(c, f, 1, Connectivity::Internet, true);
         CHECK(d.tunnel == 0 && !d.captiveHold);
-        d = Decide(g_cfg, f, 1, Connectivity::Constrained, true, true);   // Wartezeit abgelaufen
+        d = Decide(c, f, 1, Connectivity::Constrained, true, true);   // Wartezeit abgelaufen
         CHECK(d.tunnel == 0 && !d.captiveHold);
-        g_cfg.captiveWait = false;
-        d = Decide(g_cfg, f, 1, Connectivity::Constrained, true);
+        c.captiveWait = false;
+        d = Decide(c, f, 1, Connectivity::Constrained, true);
         CHECK(d.tunnel == 0 && !d.captiveHold);
     }
     // Captive-Status ist irrelevant, wenn Tunnel ohnehin aus
     {
-        g_cfg.captiveWait = true;
+        Config& c = FreshConfig();
+        c.captiveWait = true;
         IfInfo f[1] = { MakeIf(IfKind::Ethernet, kHomeMac, L"home.lan", nullptr) };
-        Decision d = Decide(g_cfg, f, 1, Connectivity::Constrained, true);
+        Decision d = Decide(c, f, 1, Connectivity::Constrained, true);
         CHECK(d.tunnel == kNoTunnel && !d.captiveHold);
-        g_cfg.captiveWait = false;
     }
     // Captive-Episode: hoechstens 5 Minuten je Netz, Ende bei Netzwechsel oder Internet
     {
@@ -197,7 +209,7 @@ int main() {
     // Hotspot vom Handy (Mobilfunk/USB) -> unbekannt -> Standardtunnel
     {
         IfInfo f[1] = { MakeIf(IfKind::Ethernet, kOtherMac, L"", nullptr) };
-        CHECK(Decide(g_cfg, f, 1, Connectivity::Local, true).tunnel == 0);
+        CHECK(Decide(base, f, 1, Connectivity::Local, true).tunnel == 0);
     }
     // ParseMac
     {
@@ -681,25 +693,25 @@ int main() {
         int idx = 99;
         // Tunnel an: Regel, deren Tunnel dem Soll entspricht
         StrCopy(ifRule[0], kRuleLen, L"office");
-        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"wg-office", idx) == SwitchReason::TunnelOn && idx == 0);
-        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"WG-Office", idx) == SwitchReason::TunnelOn && idx == 0);
+        CHECK(SwitchNoteReason(base, ifRule, 1, L"wg-office", idx) == SwitchReason::TunnelOn && idx == 0);
+        CHECK(SwitchNoteReason(base, ifRule, 1, L"WG-Office", idx) == SwitchReason::TunnelOn && idx == 0);
         // Tunnel an, Regel verlangt einen anderen Tunnel (z. B. Konflikt -> Standardtunnel): unbekanntes Netz
-        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"wg-home", idx) == SwitchReason::TunnelOn && idx == -1);
+        CHECK(SwitchNoteReason(base, ifRule, 1, L"wg-home", idx) == SwitchReason::TunnelOn && idx == -1);
         // Tunnel an ohne Regel
         ifRule[0][0] = 0;
-        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"wg-home", idx) == SwitchReason::TunnelOn && idx == -1);
+        CHECK(SwitchNoteReason(base, ifRule, 1, L"wg-home", idx) == SwitchReason::TunnelOn && idx == -1);
         // Tunnel aus: vertrautes Netz (zweite Schnittstelle)
         StrCopy(ifRule[1], kRuleLen, L"home-lan");
-        CHECK(SwitchNoteReason(g_cfg, ifRule, 2, L"", idx) == SwitchReason::OffTrusted && idx == 1);
+        CHECK(SwitchNoteReason(base, ifRule, 2, L"", idx) == SwitchReason::OffTrusted && idx == 1);
         // Tunnel aus ohne Netz
-        CHECK(SwitchNoteReason(g_cfg, ifRule, 0, L"", idx) == SwitchReason::OffNoNetwork && idx == -1);
+        CHECK(SwitchNoteReason(base, ifRule, 0, L"", idx) == SwitchReason::OffNoNetwork && idx == -1);
         // Tunnel aus, Regel "none" fehlt (kein Standardtunnel): unbekanntes Netz
         ifRule[1][0] = 0;
-        CHECK(SwitchNoteReason(g_cfg, ifRule, 2, L"", idx) == SwitchReason::OffUnknown && idx == -1);
+        CHECK(SwitchNoteReason(base, ifRule, 2, L"", idx) == SwitchReason::OffUnknown && idx == -1);
         // Regelname, den die Konfiguration nicht kennt (Status unvollstaendig)
         StrCopy(ifRule[0], kRuleLen, L"gibt-es-nicht");
-        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"", idx) == SwitchReason::OffUnknown && idx == -1);
-        CHECK(SwitchNoteReason(g_cfg, ifRule, 1, L"wg-office", idx) == SwitchReason::TunnelOn && idx == -1);
+        CHECK(SwitchNoteReason(base, ifRule, 1, L"", idx) == SwitchReason::OffUnknown && idx == -1);
+        CHECK(SwitchNoteReason(base, ifRule, 1, L"wg-office", idx) == SwitchReason::TunnelOn && idx == -1);
     }
 
     // Standorthinweis (B5): WLAN ohne SSID und BSSID, erst nach 10 s ununterbrochen
@@ -729,6 +741,9 @@ int main() {
         CHECK(!LocationHintUpdate(h, false, true, 73000));        // Dienst weg: kein Hinweis, Frist von vorn
         CHECK(!LocationHintUpdate(h, true, true, 74000));
     }
+
+    // Die lesend genutzte Grundkonfiguration ist nach allen Bloecken noch dieselbe wie eine frisch gebaute.
+    CHECK(std::memcmp(&base, &FreshConfig(), sizeof(Config)) == 0);
 
     std::printf("%d Pruefungen, %d Fehler\n", g_run, g_fail);
     return g_fail ? 1 : 0;
