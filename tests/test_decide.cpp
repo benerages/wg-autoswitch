@@ -73,7 +73,7 @@ int main() {
     const Config& base = BaseConfig();
     const auto Inet = Connectivity::Internet;
 
-    // F3: kein Netz -> aus; no_network=on -> an
+    // Kein Netz -> aus; no_network=on -> an
     {
         Decision d = Decide(base, nullptr, 0, Connectivity::None, true);
         CHECK(d.tunnel == kNoTunnel);
@@ -102,7 +102,7 @@ int main() {
         IfInfo f[1] = { MakeIf(IfKind::Wifi, kOtherMac, L"", L"MeinWLAN") };
         CHECK(Decide(base, f, 1, Inet, true).tunnel == 0);
     }
-    // MAC nicht ermittelbar (F4) -> Standardtunnel
+    // MAC nicht ermittelbar -> Standardtunnel
     {
         IfInfo f[1] = { MakeIf(IfKind::Wifi, nullptr, L"", L"MeinWLAN") };
         CHECK(Decide(base, f, 1, Inet, true).tunnel == 0);
@@ -117,13 +117,13 @@ int main() {
         IfInfo f[1] = { MakeIf(IfKind::Wifi, kHomeMac, L"", L"MeinWLAN") };
         CHECK(Decide(base, f, 1, Inet, true).tunnel == kNoTunnel);
     }
-    // F5: Docking zuhause (LAN + WLAN vertraut) -> aus
+    // Docking zuhause (LAN + WLAN vertraut) -> aus
     {
         IfInfo f[2] = { MakeIf(IfKind::Ethernet, kHomeMac, L"home.lan", nullptr),
                         MakeIf(IfKind::Wifi, kHomeMac, L"", L"MeinWLAN") };
         CHECK(Decide(base, f, 2, Inet, true).tunnel == kNoTunnel);
     }
-    // F5: LAN vertraut + WLAN unbekannt -> Standardtunnel
+    // LAN vertraut + WLAN unbekannt -> Standardtunnel
     {
         IfInfo f[2] = { MakeIf(IfKind::Ethernet, kHomeMac, L"home.lan", nullptr),
                         MakeIf(IfKind::Wifi, kOtherMac, L"", L"Hotel") };
@@ -147,7 +147,7 @@ int main() {
         Decision d = Decide(base, f, 2, Inet, true);
         CHECK(d.tunnel == 0 && d.conflict && !d.failSafe);
     }
-    // F4: Zustand unbekannt -> Standardtunnel, failSafe
+    // Zustand unbekannt -> Standardtunnel, failSafe
     {
         IfInfo f[1] = { MakeIf(IfKind::Ethernet, kHomeMac, L"home.lan", nullptr) };
         Decision d = Decide(base, f, 1, Inet, false);
@@ -331,7 +331,7 @@ int main() {
         CHECK(!ParseVersion(L"", a));
     }
 
-    // Toter Tunnel (B1): Voreinstellungen
+    // Toter Tunnel: Voreinstellungen
     {
         Config c;
         ResetConfig(c);
@@ -549,7 +549,7 @@ int main() {
         CHECK(HealthBackoffMs(50) == 900000ull);
     }
 
-    // Schutz vor Datenlecks (B2): Voreinstellung
+    // Schutz vor Datenlecks: Voreinstellung
     {
         Config c;
         ResetConfig(c);
@@ -629,7 +629,7 @@ int main() {
         CHECK(kGuardSwitchMs == 30000ull);
     }
 
-    // Hinweis bei Tunnelwechsel (B4): Ausgangsstand, Entprellung, Endstand
+    // Hinweis bei Tunnelwechsel: Ausgangsstand, Entprellung, Endstand
     {
         auto view = [](const wchar_t* target, unsigned long long seq = 5, bool automatic = true, bool fallback = false) {
             SwitchView v{ true, automatic, fallback, seq, target };
@@ -699,7 +699,7 @@ int main() {
         CHECK(SwitchNoteOnStatus(n, view(L"", 2), 120000));
     }
 
-    // Hinweis bei Tunnelwechsel (B4): Grund aus den Regeln je Schnittstelle
+    // Hinweis bei Tunnelwechsel: Grund aus den Regeln je Schnittstelle
     {
         wchar_t ifRule[3][kRuleLen] = {};
         int idx = 99;
@@ -726,7 +726,7 @@ int main() {
         CHECK(SwitchNoteReason(base, ifRule, 1, L"wg-office", idx) == SwitchReason::TunnelOn && idx == -1);
     }
 
-    // Standorthinweis (B5): WLAN ohne SSID und BSSID, erst nach 10 s ununterbrochen
+    // Standorthinweis: WLAN ohne SSID und BSSID, erst nach 10 s ununterbrochen
     {
         IfInfo f[2] = { MakeIf(IfKind::Ethernet, kHomeMac, L"home.lan", nullptr), MakeIf(IfKind::Wifi, kOtherMac, L"", nullptr) };
         CHECK(WifiNameMissing(f, 2));

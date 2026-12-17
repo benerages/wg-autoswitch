@@ -22,7 +22,7 @@ DWORD PortalFwStart(const wchar_t* browserPath, const wchar_t* wgExe);
 void  PortalFwStop();     // Handle schliessen -> alle Filter weg
 bool  PortalFwActive();
 
-// Schutz vor Datenlecks (B2): eigener WFP-Filtersatz in einer eigenen dynamischen Sitzung. Erlaubt nur
+// Schutz vor Datenlecks: eigener WFP-Filtersatz in einer eigenen dynamischen Sitzung. Erlaubt nur
 // Loopback, DHCP, DNS zu den DNS-Servern des Netzes, IPv6-Nachbarerkennung, wireguard.exe als SYSTEM
 // (Tunneldienst: Handshake) und - wenn tunnelLuid != 0 - allen Verkehr ueber diesen Tunnel-Adapter; alles andere
 // ist an ALE connect/accept (IPv4/IPv6) gesperrt. Baut nur neu auf, wenn sich DNS-Server oder LUID

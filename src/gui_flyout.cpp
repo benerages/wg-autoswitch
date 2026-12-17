@@ -142,7 +142,7 @@ void FlyoutLayout() {
     y += ch + gap;
 
     if (g_m.connected) {
-        // Standorthinweis (B5): Infozeile unter dem Netznamen, darunter "Standorteinstellungen oeffnen"
+        // Standorthinweis: Infozeile unter dem Netznamen, darunter "Standorteinstellungen oeffnen"
         const int lth = g_fs.locHint ? TextHeight(g_ffSmall, LocTextWidth(inner), LocationHintText()) : 0;
         const int top = g_fm.netTopH, linkH = g_fm.linkH;
         const int nh = top + (g_fs.locHint ? FS(8) + lth + FS(2) + linkH + FS(6) : 0);
@@ -471,7 +471,7 @@ void BuildFlyState(FlyState& s) {
         // Ein Tunnel ist vorgesehen, laeuft aber nicht (Start fehlgeschlagen, Wiederholung steht aus, ...).
         const bool unprotected = !run && !paused && !manual && !g_m.captive && g_m.target[0];
         const TunInfo* target = g_m.target[0] ? FindTun(g_m.target) : nullptr;
-        const bool blocked = g_m.guardActive && !run && !paused;   // B2: Sperre aktiv, Tunnel steht noch nicht
+        const bool blocked = g_m.guardActive && !run && !paused;   // Sperre aktiv, Tunnel steht noch nicht
         if (run) {
             s.card = fc::Blue;
             FormatBuf(s.head, _countof(s.head), T(L"Geschützt – %ls"), run->name);
@@ -761,7 +761,7 @@ bool CreateFlyout() {
     make(IDF_GEAR, T(L"Einstellungen und mehr"));
     make(IDF_MAIN, L"");
     make(IDF_TRUST, T(L"Als vertraut speichern"));
-    make(IDF_LOCATION, T(L"Standorteinstellungen öffnen"));   // Standorthinweis in der Netzkarte (B5)
+    make(IDF_LOCATION, T(L"Standorteinstellungen öffnen"));   // Standorthinweis in der Netzkarte
     for (int i = 0; i < kFlyMaxTun; ++i) make(IDF_TUN0 + i, L"");
     make(IDF_MORE, L"");
     make(IDF_P15, T(L"15 Minuten"));    // Name fuer Bildschirmleser; gezeichnet wird die Kurzform

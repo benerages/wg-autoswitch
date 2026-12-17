@@ -36,7 +36,7 @@ enum : UINT {
 };
 enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_RECONNECT = 2, TIMER_UPDATE = 3, TIMER_PENDING = 4, TIMER_ORPHAN = 5,
                    TIMER_PORTAL = 6,     // Sekundentakt fuer den Countdown der Portal-Anmeldung
-                   TIMER_SWITCHNOTE = 7 };   // Hinweis bei Tunnelwechsel: Entprellung (B4)
+                   TIMER_SWITCHNOTE = 7 };   // Hinweis bei Tunnelwechsel: Entprellung
 inline constexpr UINT kNinBalloonUserClick = WM_USER + 5;   // NIN_BALLOONUSERCLICK
 inline constexpr int  kFlyMaxTun           = 6;
 
@@ -103,7 +103,7 @@ struct FlyState {
     bool     showPause;
     bool     busy;               // ein Befehl an den Dienst laeuft: Schaltknoepfe gesperrt
     bool     trustOk;            // "Als vertraut speichern" moeglich
-    bool     locHint;            // Standorthinweis in der Netzkarte (B5)
+    bool     locHint;            // Standorthinweis in der Netzkarte
 };
 
 extern StatusModel     g_m;
@@ -226,7 +226,7 @@ void  StartPortalLogin();
 void  StopPortalLogin();
 // Schnittstelle, fuer die "Als vertraut speichern" eine gueltige Regel ergaebe (-1 = keine; why = Grund).
 int   TrustCandidate(const wchar_t** why);
-// Standorthinweis (B5): eine verbundene WLAN-Schnittstelle liefert seit mindestens 10 s weder SSID noch BSSID.
+// Standorthinweis: eine verbundene WLAN-Schnittstelle liefert seit mindestens 10 s weder SSID noch BSSID.
 bool  LocationHintActive();
 const wchar_t* LocationHintText();
 void  OpenLocationSettings();   // ms-settings:privacy-location

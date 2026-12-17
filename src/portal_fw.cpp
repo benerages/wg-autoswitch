@@ -465,7 +465,7 @@ void PortalFwStop() {
 
 bool PortalFwActive() { return g_engine != nullptr; }
 
-// ------------------------------------------------------------ Schutz vor Datenlecks (B2)
+// ------------------------------------------------------------ Schutz vor Datenlecks
 namespace {
 
 // Eingaben des aktiven Satzes: gleiche Eingaben -> kein Neuaufbau.

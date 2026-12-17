@@ -150,7 +150,7 @@ void FormatLocalTime(ULONGLONG t, wchar_t* out, size_t cap) {
         FormatBuf(out, cap, L"?");
         return;
     }
-    // L14: Uhrzeit nach dem Gebietsschema (12/24 h); Ersatz HH:MM.
+    // Uhrzeit nach dem Gebietsschema (12/24 h); Ersatz HH:MM.
     if (cap > 0 && cap <= 0x7FFFFFFF &&
         GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &loc, nullptr, out, static_cast<int>(cap)) > 0)
         return;
@@ -372,7 +372,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
         else if (r > 0 && StrIEq(v, L"off")) c.healthCheck = false;
         else { FormatBuf(err, errCap, T(L"[general] health_check: on oder off.")); return done(false); }
     }
-    // Ersatztunnel (B1): leer oder "none" = keiner. Ob er installiert ist, prueft wgas check (wie bei Regeln).
+    // Ersatztunnel: leer oder "none" = keiner. Ob er installiert ist, prueft wgas check (wie bei Regeln).
     if ((r = ReadKey(secBuf, L"fallback_tunnel", v, kNameLen)) != 0 && !(r > 0 && (!v[0] || StrIEq(v, L"none")))) {
         if (r < 0 || !IsValidTunnelName(v)) {
             FormatBuf(err, errCap, T(L"[general] fallback_tunnel: ungültiger Tunnelname (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen) oder none."));
@@ -381,7 +381,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
         c.fallbackTunnel = AddTunnel(c, v);
         if (c.fallbackTunnel < 0) { FormatBuf(err, errCap, T(L"Mehr als %d Tunnel."), kMaxTunnels); return done(false); }
     }
-    // Schutz vor Datenlecks (B2)
+    // Schutz vor Datenlecks
     if ((r = ReadKey(secBuf, L"leak_protection", v, 16)) != 0) {
         if (r > 0 && StrIEq(v, L"switching")) c.leakMode = LeakMode::Switching;
         else if (r > 0 && StrIEq(v, L"strict")) c.leakMode = LeakMode::Strict;
@@ -994,7 +994,7 @@ bool CollectInterfaces(const Config* cfg, Snapshot& s, bool resolveMac) {
         if (a->OperStatus != IfOperStatusUp) continue;
         if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL) continue;
         if (!a->FirstGatewayAddress) continue;
-        if (a->Description && ContainsI(a->Description, L"WireGuard")) continue;  // F7
+        if (a->Description && ContainsI(a->Description, L"WireGuard")) continue;  // eigene Tunnel-Adapter sind kein Netz
         if (cfg && a->FriendlyName && IsManagedAlias(*cfg, a->FriendlyName)) continue;
 
         IfInfo& f = s.ifs[s.n];
@@ -1375,7 +1375,7 @@ DWORD PipeTransact(const wchar_t* req, wchar_t* resp, DWORD respChars) {
     if (!pid) return ERROR_SERVICE_NOT_ACTIVE;
 
     HANDLE h = INVALID_HANDLE_VALUE;
-    const ULONGLONG busyDeadline = GetTickCount64() + kPipeClientTimeoutMs;   // M40: eine Frist fuer alle Versuche
+    const ULONGLONG busyDeadline = GetTickCount64() + kPipeClientTimeoutMs;   // eine Frist fuer alle Versuche
     for (int attempt = 0; attempt < 2; ++attempt) {
         // SECURITY_IDENTIFICATION: ein fremder Server koennte uns hoechstens identifizieren, nicht imitieren.
         h = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
@@ -1408,7 +1408,7 @@ DWORD PipeTransact(const wchar_t* req, wchar_t* resp, DWORD respChars) {
     if (!TransactNamedPipe(h, const_cast<wchar_t*>(req), reqBytes, resp, static_cast<DWORD>((respChars - 1) * sizeof(wchar_t)), &n, &ov)) {
         e = GetLastError();
         if (e == ERROR_IO_PENDING) {
-            if (WaitForSingleObject(ov.hEvent, kPipeClientTimeoutMs) == WAIT_OBJECT_0) {   // M40
+            if (WaitForSingleObject(ov.hEvent, kPipeClientTimeoutMs) == WAIT_OBJECT_0) {   // Client-Zeitlimit, siehe Zeitbudgets in common.h
                 e = GetOverlappedResult(h, &ov, &n, FALSE) ? NO_ERROR : GetLastError();
             } else {
                 CancelIo(h);

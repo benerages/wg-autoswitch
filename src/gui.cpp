@@ -39,7 +39,7 @@ HANDLE     g_stateEv[2];
 HANDLE     g_mutex;
 UpdateInfo g_upd;
 bool       g_updChecking, g_updDownloading, g_cmdBusy;
-bool       g_statusQueued;               // Refresh waehrend einer laufenden Abfrage: danach erneut abfragen (L1)
+bool       g_statusQueued;               // Refresh waehrend einer laufenden Abfrage: danach erneut abfragen
 ULONGLONG  g_statusSince;                // Start der laufenden Abfrage (GetTickCount64)
 bool       g_applyPending;               // ein "setconfig"-Lauf steht aus: Bearbeiten gesperrt
 bool       g_haveStatus;                 // mindestens eine Statusabfrage ist abgeschlossen
@@ -55,8 +55,8 @@ bool       g_guardSeqKnown;              // guardSeq schon einmal gesehen (erste
 unsigned   g_lastGuardSeq;               // zuletzt gesehenes guardSeq (Schutz vor Datenlecks)
 bool       g_iconic;                     // Hauptfenster minimiert
 int        g_balloon;                    // letzter Tray-Hinweis: 0 keiner, 1 Update, 2 Captive Portal/Tunnel-Ueberwachung/-wechsel
-SwitchNotifier g_switchNote;             // Hinweis bei Tunnelwechsel (B4): Ausgangsstand und Entprellung
-LocationHint   g_locTrack;               // Standorthinweis (B5): seit wann SSID und BSSID fehlen
+SwitchNotifier g_switchNote;             // Hinweis bei Tunnelwechsel: Ausgangsstand und Entprellung
+LocationHint   g_locTrack;               // Standorthinweis: seit wann SSID und BSSID fehlen
 bool       g_locHint;                    // Standorthinweis wird angezeigt
 
 // Hintergrund-Threads: Handles bleiben bis zum Ende bzw. bis zur Meldung erhalten (sauberes Beenden).
@@ -277,8 +277,8 @@ void CleanupPwDir(const wchar_t* dir) {
     RemoveDirectoryW(dir);
 }
 
-// M21: "wgas setconfig" loescht seine Quelldatei nicht; die Oberflaeche raeumt sie nach dem Ende
-// des Admin-Prozesses (Erfolg, Fehler oder UAC-Abbruch) selbst weg. Ebenso den Passwortordner (B3).
+// "wgas setconfig" loescht seine Quelldatei nicht; die Oberflaeche raeumt sie nach dem Ende
+// des Admin-Prozesses (Erfolg, Fehler oder UAC-Abbruch) selbst weg. Ebenso den Passwortordner.
 void CleanupOpTemp(Op op, const wchar_t* tmp) {
     if (!tmp || !tmp[0]) return;
     if (op == Op::SetConfig) DeleteFileW(tmp);
@@ -1617,7 +1617,7 @@ void LayoutOptions() {
     const int locW = LocTextWidth(w);
     int locH = 0;
     if (g_locHint) {
-        // Standorthinweis (B5) statt des Einleitungstexts
+        // Standorthinweis statt des Einleitungstexts
         locH = locW > 0 ? TextHeight(g_font, locW, LocationHintText()) : 0;
         int barH = locH + S(16) > S(52) ? locH + S(16) : S(52);
         if (barH < bh + S(16)) barH = bh + S(16);
@@ -2949,7 +2949,7 @@ void OnSwitchNoteTimer() {
 // Ergebnis einer Statusabfrage uebernehmen (Fenster-Thread). Gibt r frei.
 void OnStatusResult(StatusResult* r) {
     g_statusInFlight = false;
-    // L1: Kam waehrend der Abfrage ein weiterer Anstoss (Zustandsereignis, Befehl), erneut abfragen -
+    // Kam waehrend der Abfrage ein weiterer Anstoss (Zustandsereignis, Befehl), erneut abfragen -
     // die gerade gelieferte Antwort kann den Stand davor zeigen. Sequenz und Zustand werden so nach
     // jedem Wecken frisch gelesen; die Warteschleife wartet danach auf das Ereignis zu SEQ+1.
     const bool again = g_statusQueued;
@@ -2993,14 +2993,14 @@ void OnStatusResult(StatusResult* r) {
     }
     if (!g_m.connected || !g_stateEv[0] || !g_stateEv[1]) SetTimer(g_main, TIMER_RECONNECT, 30000, nullptr);
     else KillTimer(g_main, TIMER_RECONNECT);
-    // Standorthinweis (B5): erst, wenn SSID und BSSID 10 s lang fehlen (nicht beim Verbinden oder Roaming)
+    // Standorthinweis: erst, wenn SSID und BSSID 10 s lang fehlen (nicht beim Verbinden oder Roaming)
     const ULONGLONG nowMs = GetTickCount64();
     const bool loc = LocationHintUpdate(g_locTrack, g_m.connected, g_m.connected && WifiNameMissing(g_m.ifs, g_m.nIf), nowMs);
     if (loc != g_locHint) {
         g_locHint = loc;
         if (g_built) Layout();
     }
-    // Hinweis bei Tunnelwechsel (B4): Ausgangsstand beim Start/Wiederverbinden, danach entprellt (TIMER_SWITCHNOTE)
+    // Hinweis bei Tunnelwechsel: Ausgangsstand beim Start/Wiederverbinden, danach entprellt (TIMER_SWITCHNOTE)
     if (SwitchNoteOnStatus(g_switchNote, CurrentSwitchView(), nowMs))
         SetTimer(g_main, TIMER_SWITCHNOTE, static_cast<UINT>(g_switchNote.dueMs > nowMs ? g_switchNote.dueMs - nowMs : 1), nullptr);
     else if (!g_switchNote.pending)
@@ -3024,7 +3024,7 @@ void OnStatusResult(StatusResult* r) {
         }
         g_portalEndKnown = true;
         g_lastPortalEnd = g_m.portalEndSeq;   // auch kleiner (Dienst neu gestartet): nur merken
-        // Tunnel-Ueberwachung (B1): ein Hinweis je neuem Ereignis, nicht fuer den Stand beim Start der Oberflaeche.
+        // Tunnel-Ueberwachung: ein Hinweis je neuem Ereignis, nicht fuer den Stand beim Start der Oberflaeche.
         if (g_healthKnown && g_m.healthSeq > g_lastHealthSeq && g_m.healthTunnel[0]) {
             wchar_t text[256];
             const wchar_t* fmt = g_m.healthEvent == kHealthRestarted ? T(L"Tunnel %ls hat nicht geantwortet und wurde neu gestartet.")
@@ -3040,7 +3040,7 @@ void OnStatusResult(StatusResult* r) {
         }
         g_healthKnown = true;
         g_lastHealthSeq = g_m.healthSeq;
-        // Schutz vor Datenlecks (B2): Hinweis je neuem Ereignis, nicht fuer den Stand beim Start der Oberflaeche.
+        // Schutz vor Datenlecks: Hinweis je neuem Ereignis, nicht fuer den Stand beim Start der Oberflaeche.
         if (g_guardSeqKnown && g_m.guardSeq > g_lastGuardSeq && g_m.guardEvent == kGuardUnprotected) {
             wchar_t text[256];
             if (g_m.target[0])

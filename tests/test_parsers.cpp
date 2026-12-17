@@ -115,7 +115,7 @@ static bool LoadIniText(const wchar_t* tag, const wchar_t* text, Config& c) {
     return ok;
 }
 
-// captive_portal: Voreinstellung ignore (1.5.3, H3); "wait" muss ausdruecklich gesetzt werden.
+// captive_portal: Voreinstellung ignore (1.5.3); "wait" muss ausdruecklich gesetzt werden.
 static void TestConfigCaptiveDefault() {
     Config c;
     ResetConfig(c);
@@ -133,7 +133,7 @@ static void TestConfigCaptiveDefault() {
     CHECK(!LoadIniText(L"captive-bad", L"[general]\r\ndefault_tunnel = wg-home\r\ncaptive_portal = sometimes\r\n", c));
 }
 
-// B1: health_check (Voreinstellung on) und fallback_tunnel (optional, gueltiger Tunnelname).
+// health_check (Voreinstellung on) und fallback_tunnel (optional, gueltiger Tunnelname).
 static void TestConfigHealth() {
     Config c;
     CHECK(LoadIniText(L"health-none", L"[general]\r\ndefault_tunnel = wg-home\r\n", c));
@@ -194,7 +194,7 @@ static void TestConfigHealth() {
     CHECK(!WriteConfigText(w, text, _countof(text)));
 }
 
-// B2: leak_protection (Voreinstellung switching); geschrieben nur abweichend von der Voreinstellung.
+// leak_protection (Voreinstellung switching); geschrieben nur abweichend von der Voreinstellung.
 static void TestConfigLeak() {
     Config c;
     CHECK(LoadIniText(L"leak-none", L"[general]\r\ndefault_tunnel = wg-home\r\n", c));
@@ -301,7 +301,7 @@ static void TestParseStatusCaptiveTags() {
     CHECK(m.snapOk);
 }
 
-// B1: OPT2 <health> <ersatztunnel> und HEALTH <seq> <ereignis> <tunnel>.
+// OPT2 <health> <ersatztunnel> und HEALTH <seq> <ereignis> <tunnel>.
 static void TestParseStatusHealth() {
     wchar_t buf[512];
     StatusModel m;
@@ -336,7 +336,7 @@ static void TestParseStatusHealth() {
     CHECK(!m.fallbackActive && m.fallbackFrom[0] == 0);
 }
 
-// B4/B5: Grund des Tunnelwechsels und Standorthinweis aus einer echten Statusantwort (IF- und RULE-Zeilen).
+// Grund des Tunnelwechsels und Standorthinweis aus einer echten Statusantwort (IF- und RULE-Zeilen).
 static void TestParseStatusSwitchNote() {
     wchar_t buf[2048];
     StatusModel m;
@@ -384,7 +384,7 @@ static void TestParseStatusSwitchNote() {
     CHECK(SwitchNoteReason(m.cfg, m.ifRule, m.nIf, m.target, k) == SwitchReason::OffNoNetwork);
 }
 
-// B2: GUARD <aktiv> <modus> <seq> <ereignis>.
+// GUARD <aktiv> <modus> <seq> <ereignis>.
 static void TestParseStatusGuard() {
     wchar_t buf[512];
     StatusModel m;
@@ -727,7 +727,7 @@ static void TestSha256Sums() {
 }
 
 // 1.7.1: Tunnel-Editor zeigt private Schluessel und PresharedKeys als "(hidden)" und setzt sie beim Speichern ein.
-// 1.8.0 (B3): Sicherungsdatei - Rundweg, falsches Passwort, gekuerzte/defekte/veraenderte Dateien.
+// 1.8.0: Sicherungsdatei - Rundweg, falsches Passwort, gekuerzte/defekte/veraenderte Dateien.
 namespace {
 const char kPw[] = "richtiges Pferd 9";
 const char kTun1[] = "[Interface]\nPrivateKey = aaaa\n\n[Peer]\nPublicKey = bbbb\nAllowedIPs = 0.0.0.0/0\n";

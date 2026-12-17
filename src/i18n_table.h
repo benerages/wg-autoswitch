@@ -1458,7 +1458,7 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Captive Portal erkannt. Zum Anmelden erhält nur dein Browser für höchstens 5 Minuten Netzzugang.",
       nullptr,
       L"Captive portal detected. To sign in, only your browser gets network access for at most 5 minutes." },
-    // --- 1.8.0 Tunnel-Ueberwachung (B1) ---
+    // --- 1.8.0 Tunnel-Ueberwachung ---
     { L"Kein Ersatztunnel",
       nullptr,
       L"No fallback tunnel" },
@@ -1543,7 +1543,7 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Ersatztunnel «%ls» ist nicht installiert (wgas import <datei>.conf).",
       nullptr,
       L"Fallback tunnel \"%ls\" is not installed (wgas import <file>.conf)." },
-    // --- 1.8.0 Schutz vor Datenlecks (B2) ---
+    // --- 1.8.0 Schutz vor Datenlecks ---
     { L"[general] leak_protection: switching, strict oder off.",
       nullptr,
       L"[general] leak_protection: switching, strict or off." },
@@ -1613,7 +1613,7 @@ inline constexpr TrEntry kTrTable[] = {
     { L" – Sperre aktiv: nur Tunnel, wireguard.exe, DHCP und DNS dürfen ins Netz",
       nullptr,
       L" - block active: only the tunnel, wireguard.exe, DHCP and DNS may use the network" },
-    // B3: Sicherung und Wiederherstellung
+    // Sicherung und Wiederherstellung
     { L"Regeln, Einstellungen und Tunnel (mit privaten Schlüsseln) in einer passwortgeschützten Datei.",
       nullptr,
       L"Rules, settings and tunnels (with private keys) in one password-protected file." },
@@ -1770,7 +1770,7 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Fehler: Der Inhalt der Sicherung ist ungültig.\n",
       nullptr,
       L"Error: The contents of the backup are invalid.\n" },
-    // --- 1.8.0 Hinweis bei Tunnelwechsel (B4) ---
+    // --- 1.8.0 Hinweis bei Tunnelwechsel ---
     { L"Benachrichtigung bei Tunnelwechsel",
       nullptr,
       L"Notify when the tunnel changes" },
@@ -1789,7 +1789,7 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Tunnel aus – unbekanntes Netz",
       nullptr,
       L"Tunnel off – unknown network" },
-    // --- 1.8.0 Standorthinweis (B5) ---
+    // --- 1.8.0 Standorthinweis ---
     { L"WLAN-Name nicht lesbar – vermutlich ist der Standortzugriff in Windows aus. WLAN-Regeln greifen dann nicht.",
       nullptr,
       L"Wi-Fi name not readable – location access is probably turned off in Windows. Wi-Fi rules do not apply then." },

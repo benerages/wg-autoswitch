@@ -53,7 +53,7 @@ constexpr int      kMaxKnown         = 32;            // Tunnel-Dienste insgesam
 constexpr DWORD    kPipeReqChars     = 512;           // Anfrage an den Dienst (Zeichen)
 constexpr DWORD    kPipeRspChars     = 32768;         // Antwort des Dienstes (Zeichen)
 constexpr LONGLONG kCaptiveTimeoutMs = 5LL * 60 * 1000; // max. Wartezeit auf Captive-Portal-Anmeldung (5 Min.)
-// M40: Zeitbudgets aufeinander abgestimmt. Ein Schaltvorgang des Dienstes: alle Stopps parallel mit
+// Zeitbudgets aufeinander abgestimmt. Ein Schaltvorgang des Dienstes: alle Stopps parallel mit
 // gemeinsamer Frist (kTunnelWaitMs) + Start (Rest-Stopp kTunnelWaitMs + Start kTunnelWaitMs) + Netzabfrage.
 // Eine Pipe-Anfrage kann hinter einem laufenden Schaltvorgang warten -> Client-Zeitlimit > 2 Budgets.
 constexpr DWORD    kTunnelWaitMs     = 10000;         // Warten auf STOPPED bzw. RUNNING je Phase
