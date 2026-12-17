@@ -22,9 +22,7 @@ namespace wgas::gui {
 inline constexpr wchar_t kMainClass[]   = L"WgAutoSwitchGui";
 inline constexpr wchar_t kFormClass[]   = L"WgAutoSwitchForm";
 inline constexpr wchar_t kFlyoutClass[] = L"WgAutoSwitchFlyout";
-inline constexpr wchar_t kRunKey[]      = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-inline constexpr wchar_t kRunValue[]    = L"WgAutoSwitchGui";
-inline constexpr wchar_t kUserKey[]     = L"Software\\WgAutoSwitch";
+inline constexpr wchar_t kGuiMutex[]    = L"Local\\WgAutoSwitchGui";   // eine Oberflaeche je Sitzung
 inline constexpr wchar_t kTitle[]       = L"WG-AutoSwitch";
 
 enum : UINT {

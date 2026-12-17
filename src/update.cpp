@@ -11,7 +11,6 @@ namespace {
 
 constexpr DWORD kMaxApiBytes = 512 * 1024;
 constexpr DWORD kMaxPkgBytes = 32 * 1024 * 1024;   // MSI-Paket
-constexpr DWORD kMaxSumsBytes = 64 * 1024;
 
 HANDLE g_cancelEv = nullptr;   // siehe SetUpdateCancelEvent
 

@@ -43,11 +43,7 @@ constexpr wchar_t kEvtKey[] = L"SYSTEM\\CurrentControlSet\\Services\\EventLog\\A
 constexpr DWORD    kCtrlReload   = 128;                          // benutzerdefinierter Steuercode
 constexpr LONGLONG kRetryMs[3]   = { 30000, 120000, 600000 };    // Backoff: 30 s, 2 min, 10 min
 constexpr LONGLONG kPipeIdleMs   = 5000;                         // Zeitlimit je Pipe-Verbindung
-constexpr DWORD    kMaxConfBytes = 64 * 1024;
-constexpr DWORD    kMaxCfgBytes  = 512 * 1024;                   // config.ini (UTF-16) fuer setconfig
 constexpr DWORD    kAdminLockMs  = 30000;                        // Warten auf andere Admin-Aktion
-// Tunneldateien (private Schluessel, auch verschluesselt): nur SYSTEM + Administratoren.
-constexpr wchar_t  kTunFileSddl[] = L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
 Config       g_cfg;
 Snapshot     g_snap;
@@ -1063,7 +1059,7 @@ void PipeStartWrite() {
         PipeReset();
 }
 
-// Statusantwort: Tab-getrennte Zeilen (Format siehe gui.cpp, ParseStatus).
+// Statusantwort: Tab-getrennte Zeilen (Format siehe common.cpp, ParseStatus).
 void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     out[0] = 0;
     const wchar_t* mode = st.pausedUntil ? L"paused" : st.manual ? L"manual" : L"auto";
@@ -1377,7 +1373,7 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
     InitLanguage(true);   // Ereignisprotokoll in der Systemsprache
     EnterLowPowerMode();
 
-    if (!InitPaths(g_paths)) {
+    if (!InitPaths()) {
         Log(EVENTLOG_ERROR_TYPE, T(L"Dienst kann nicht starten: %ls (Fehler %lu)."), T(L"Programmpfade"), ERROR_ENVVAR_NOT_FOUND);
         ShutdownService(ERROR_ENVVAR_NOT_FOUND, nullptr, nullptr, nullptr, false);
         return;
@@ -1954,14 +1950,14 @@ bool WriteTunnelDpapi(const wchar_t* stem, const BYTE* plain, DWORD len, const w
     BYTE* enc = nullptr;
     DWORD encLen = 0;
     if (!ProtectTunnelData(plain, len, stem, enc, encLen)) return false;
-    const bool wrote = WriteNewSecureFile(path, enc, encLen, kTunFileSddl);
+    const bool wrote = WriteNewSecureFile(path, enc, encLen, kSddlAdminFile);
     DWORD err = wrote ? NO_ERROR : GetLastError();
     LocalFree(enc);
     bool verified = false;
     if (wrote) {
         BYTE* raw = nullptr;
         DWORD rawLen = 0;
-        if (!ReadSmallFile(path, 1024 * 1024, true, raw, rawLen)) {
+        if (!ReadSmallFile(path, kMaxTunnelFileBytes, true, raw, rawLen)) {
             err = GetLastError();
         } else {
             BYTE* back = nullptr;
@@ -2117,7 +2113,7 @@ bool MigrateLegacyTunnels(const wchar_t* sid) {
         }
         BYTE* plain = nullptr;
         DWORD len = 0;
-        if (!ReadSmallFile(legacy, kMaxConfBytes, true, plain, len)) {
+        if (!ReadSmallFile(legacy, kMaxTunnelBytes, true, plain, len)) {
             PrintError(legacy, GetLastError());
             ok = false;
             continue;
@@ -2153,9 +2149,7 @@ bool MigrateLegacyTunnels(const wchar_t* sid) {
 // config.ini.bak sichern, atomar mit Write-Through tauschen. Bei Erfolg steht die neue Konfiguration in cfg.
 bool CommitConfigBytes(const BYTE* data, DWORD len, const wchar_t* sid, Config& cfg) {
     wchar_t staged[MAX_PATH], bak[MAX_PATH], sddl[256];
-    const bool sddlOk = sid && sid[0]
-        ? FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;%ls)", sid)
-        : FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)");
+    const bool sddlOk = AdminSddl(false, sid, sddl, _countof(sddl));
     if (!sddlOk || !FormatExact(staged, _countof(staged), L"%ls.tmp", g_paths.cfg) ||
         !FormatExact(bak, _countof(bak), L"%ls.bak", g_paths.cfg)) {
         PrintError(T(L"config.ini schreiben"), ERROR_FILENAME_EXCED_RANGE);
@@ -2321,9 +2315,8 @@ int CmdInstall() {
     wchar_t sid[128];
     if (!GetServiceSidString(sid, _countof(sid))) { PrintError(T(L"Dienst-SID ermitteln"), GetLastError()); return fail(); }
     wchar_t dataSddl[256];
-    if (!FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid) ||
-        !CreateSecureDir(g_paths.dataDir, dataSddl) ||
-        !CreateSecureDir(g_paths.tunDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
+    if (!AdminSddl(true, sid, dataSddl, _countof(dataSddl)) || !CreateSecureDir(g_paths.dataDir, dataSddl) ||
+        !CreateSecureDir(g_paths.tunDir, kSddlAdminDir)) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
         return fail();
     }
@@ -2493,8 +2486,8 @@ int CmdUninstall(bool purge, bool keepFiles) {
     if (rs != ERROR_SUCCESS && rs != ERROR_FILE_NOT_FOUND)
         Warn(T(L"WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"), kRegKey, static_cast<DWORD>(rs));
     HKEY run;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &run) == ERROR_SUCCESS) {
-        RegDeleteValueW(run, L"WgAutoSwitchGui");
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &run) == ERROR_SUCCESS) {
+        RegDeleteValueW(run, kRunValue);
         RegCloseKey(run);
     }
 
@@ -2597,16 +2590,16 @@ bool ReadTunnelConf(const wchar_t* path, unsigned char* buf, DWORD& len) {
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) { PrintError(path, GetLastError()); return false; }
     LARGE_INTEGER size;
-    const bool ok = GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart <= kMaxConfBytes &&
+    const bool ok = GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart <= kMaxTunnelBytes &&
                     ReadFile(f, buf, static_cast<DWORD>(size.QuadPart), &len, nullptr) && len == size.QuadPart;
     CloseHandle(f);
     if (!ok) {
-        SecureZeroMemory(buf, kMaxConfBytes);
+        SecureZeroMemory(buf, kMaxTunnelBytes);
         Err(T(L"Fehler: %ls ist leer, zu gross oder nicht lesbar.\n"), path);
         return false;
     }
     if (!CheckTunnelConf(path, buf, len)) {
-        SecureZeroMemory(buf, kMaxConfBytes);
+        SecureZeroMemory(buf, kMaxTunnelBytes);
         return false;
     }
     return true;
@@ -2634,7 +2627,7 @@ bool ReadTunnelDpapi(const wchar_t* path, const wchar_t* stem, unsigned char* bu
     len = 0;
     BYTE* enc = nullptr;
     DWORD encLen = 0;
-    if (!ReadSmallFile(path, 1024 * 1024, false, enc, encLen)) { PrintError(path, GetLastError()); return false; }
+    if (!ReadSmallFile(path, kMaxTunnelFileBytes, false, enc, encLen)) { PrintError(path, GetLastError()); return false; }
     BYTE* plain = nullptr;
     DWORD plainLen = 0;
     const bool ok = UnprotectTunnelData(enc, encLen, stem, plain, plainLen);
@@ -2645,7 +2638,7 @@ bool ReadTunnelDpapi(const wchar_t* path, const wchar_t* stem, unsigned char* bu
             path, ue);
         return false;
     }
-    const bool fits = plainLen > 0 && plainLen <= kMaxConfBytes;
+    const bool fits = plainLen > 0 && plainLen <= kMaxTunnelBytes;
     if (fits) {
         memcpy(buf, plain, plainLen);
         len = plainLen;
@@ -2657,7 +2650,7 @@ bool ReadTunnelDpapi(const wchar_t* path, const wchar_t* stem, unsigned char* bu
         return false;
     }
     if (!CheckTunnelConf(path, buf, len)) {
-        SecureZeroMemory(buf, kMaxConfBytes);
+        SecureZeroMemory(buf, kMaxTunnelBytes);
         len = 0;
         return false;
     }
@@ -2718,18 +2711,16 @@ int CmdImport(int count, wchar_t** files) {
     wchar_t sid[128] = L"";
     const bool haveSid = GetServiceSidString(sid, _countof(sid));
     wchar_t dataSddl[256];
-    const bool sddlOk = haveSid
-        ? FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid)
-        : FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    const bool sddlOk = AdminSddl(true, haveSid ? sid : nullptr, dataSddl, _countof(dataSddl));
     if (!sddlOk || !CreateSecureDir(g_paths.dataDir, dataSddl) ||
-        !CreateSecureDir(g_paths.tunDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
+        !CreateSecureDir(g_paths.tunDir, kSddlAdminDir)) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
         return 1;
     }
 
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) { PrintError(T(L"Dienststeuerung oeffnen"), GetLastError()); return 1; }
-    static unsigned char buf[kMaxConfBytes];
+    static unsigned char buf[kMaxTunnelBytes];
     wchar_t firstImported[kNameLen] = L"";
     int failures = 0;
     bool anyPlain = false;
@@ -2819,9 +2810,7 @@ int CmdSetConfig(const wchar_t* src, bool force) {
     wchar_t sid[128] = L"";
     const bool haveSid = GetServiceSidString(sid, _countof(sid));
     wchar_t dataSddl[256];
-    const bool sddlOk = haveSid
-        ? FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid)
-        : FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    const bool sddlOk = AdminSddl(true, haveSid ? sid : nullptr, dataSddl, _countof(dataSddl));
     if (!sddlOk || !CreateSecureDir(g_paths.dataDir, dataSddl)) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
         return 1;
@@ -2836,7 +2825,7 @@ int CmdSetConfig(const wchar_t* src, bool force) {
     }
     BYTE* data = nullptr;
     DWORD len = 0;
-    if (!ReadSmallFile(src, kMaxCfgBytes, true, data, len)) {
+    if (!ReadSmallFile(src, kMaxConfigBytes, true, data, len)) {
         PrintError(src, GetLastError());
         return 1;
     }
@@ -3064,7 +3053,7 @@ bool CollectBackup(BackupBuf& b, int& tunnels) {
     }
     BYTE* cfg = nullptr;
     DWORD cfgLen = 0;
-    if (!ReadSmallFile(g_paths.cfg, kBackupMaxConfigBytes, true, cfg, cfgLen)) {
+    if (!ReadSmallFile(g_paths.cfg, kMaxConfigBytes, true, cfg, cfgLen)) {
         PrintError(g_paths.cfg, GetLastError());
         return false;
     }
@@ -3114,7 +3103,7 @@ bool CollectBackup(BackupBuf& b, int& tunnels) {
         DWORD len = 0;
         DWORD e = NO_ERROR;
         if (!ReadTunnelConfig(g_paths, names[i], plain, len)) e = GetLastError();
-        else if (!BackupAddEntry(b, kBackupTunnel, names[i], plain, len)) e = len > kBackupMaxTunnelBytes ? ERROR_FILE_TOO_LARGE : GetLastError();
+        else if (!BackupAddEntry(b, kBackupTunnel, names[i], plain, len)) e = len > kMaxTunnelBytes ? ERROR_FILE_TOO_LARGE : GetLastError();
         if (plain) {
             SecureZeroMemory(plain, len);
             LocalFree(plain);
@@ -3200,9 +3189,7 @@ int CmdBackup(const wchar_t* file, const Password& pw) {
 // Prueft config.ini-Inhalt wie setconfig (gleicher Parser), ohne die aktive Datei anzufassen.
 bool CheckRestoreConfig(const BYTE* data, DWORD len, const wchar_t* sid) {
     wchar_t staged[MAX_PATH], sddl[256];
-    const bool sddlOk = sid && sid[0]
-        ? FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;%ls)", sid)
-        : FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)");
+    const bool sddlOk = AdminSddl(false, sid, sddl, _countof(sddl));
     if (!sddlOk || !FormatExact(staged, _countof(staged), L"%ls.restore.tmp", g_paths.cfg)) {
         PrintError(T(L"config.ini schreiben"), ERROR_FILENAME_EXCED_RANGE);
         return false;
@@ -3239,11 +3226,9 @@ int RestoreEntries(const BackupEntry* e, int n) {
     wchar_t sid[128] = L"";
     const bool haveSid = GetServiceSidString(sid, _countof(sid));
     wchar_t dataSddl[256];
-    const bool sddlOk = haveSid
-        ? FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid)
-        : FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    const bool sddlOk = AdminSddl(true, haveSid ? sid : nullptr, dataSddl, _countof(dataSddl));
     if (!sddlOk || !CreateSecureDir(g_paths.dataDir, dataSddl) ||
-        !CreateSecureDir(g_paths.tunDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
+        !CreateSecureDir(g_paths.tunDir, kSddlAdminDir)) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
         return 1;
     }
@@ -3490,11 +3475,9 @@ int CmdUpdate(const wchar_t* srcDir) {
     wchar_t sid[128] = L"";
     const bool haveSid = GetServiceSidString(sid, _countof(sid));
     wchar_t dataSddl[256];
-    const bool sddlOk = haveSid
-        ? FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid)
-        : FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    const bool sddlOk = AdminSddl(true, haveSid ? sid : nullptr, dataSddl, _countof(dataSddl));
     if (!sddlOk || !CreateSecureDir(g_paths.dataDir, dataSddl) ||
-        !CreateSecureDir(staging, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
+        !CreateSecureDir(staging, kSddlAdminDir)) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
         return 1;
     }
@@ -3532,7 +3515,7 @@ int CmdUpdate(const wchar_t* srcDir) {
     BYTE* sums = nullptr;
     BYTE* sig = nullptr;
     DWORD sumsLen = 0, sigLen = 0;
-    bool verified = ReadSmallFile(staged[0], 64 * 1024, true, sums, sumsLen) &&
+    bool verified = ReadSmallFile(staged[0], kMaxSumsBytes, true, sums, sumsLen) &&
                     ReadSmallFile(staged[1], 1024, true, sig, sigLen) &&
                     VerifyReleaseSignature(sums, sumsLen, sig, sigLen);
     wchar_t want[80] = L"", actual[80] = L"";
@@ -3977,7 +3960,7 @@ int wmain(int argc, wchar_t** argv) {
         _setmode(_fileno(stdout), _O_U16TEXT);
         _setmode(_fileno(stderr), _O_U16TEXT);
     }
-    if (!InitPaths(g_paths)) {
+    if (!InitPaths()) {
         Err(T(L"Umgebungsvariablen ProgramFiles/ProgramData fehlen.\n"));
         return 1;
     }

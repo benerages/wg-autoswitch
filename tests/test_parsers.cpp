@@ -731,7 +731,7 @@ static void TestBackupContainer() {
     CHECK(!BackupAddEntry(c, kBackupTunnel, L"wg-x", Bytes(kTun1), 0));
     CHECK(!BackupAddEntry(c, kBackupTunnel, L"wg-x", nullptr, 4));
     CHECK(!BackupAddEntry(c, 3, L"wg-x", Bytes(kTun1), 4));
-    CHECK(!BackupAddEntry(c, kBackupTunnel, L"wg-x", Bytes(kTun1), kBackupMaxTunnelBytes + 1));
+    CHECK(!BackupAddEntry(c, kBackupTunnel, L"wg-x", Bytes(kTun1), kMaxTunnelBytes + 1));
     CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
     for (int i = 0; i < kBackupMaxEntries - 1; ++i) {
         wchar_t name[16];
