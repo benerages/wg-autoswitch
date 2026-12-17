@@ -289,7 +289,7 @@ DWORD ReadTextFile(const wchar_t* path, wchar_t*& out) {
 // Meldung zu einem Lesefehler einer Konfigurationsdatei.
 void MsgReadError(DWORD e) {
     if (e == ERROR_HANDLE_EOF) Msg(nullptr, T(L"Die Datei ist leer."), MB_ICONERROR);
-    else if (e == ERROR_FILE_TOO_LARGE) Msg(nullptr, T(L"Die Datei ist zu groß für eine WireGuard-Konfiguration (höchstens 64 KB)."), MB_ICONERROR);
+    else if (e == ERROR_FILE_TOO_LARGE) Msg(nullptr, T(L"Die Datei ist zu gross für eine WireGuard-Konfiguration (höchstens 64 KB)."), MB_ICONERROR);
     else if (e == ERROR_NOT_ENOUGH_MEMORY) Msg(nullptr, T(L"Nicht genug Speicher."), MB_ICONERROR);
     else MsgError(nullptr, T(L"Die Datei konnte nicht gelesen werden: %ls"), e);
 }

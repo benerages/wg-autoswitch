@@ -1523,7 +1523,7 @@ const wchar_t* OptDesc(int i) {
          : i == 1 ? T(L"Im Hotel oder Zug bleibt der Tunnel bis zur Anmeldung im Browser aus – höchstens 5 Minuten, danach ist er wieder an.")
          : i == 3 ? T(L"Kommt 30 Sekunden lang nichts an, obwohl gesendet wird, startet der Dienst den Tunnel neu.")
          : i == 4 ? T(L"Wird verwendet, wenn der Tunnel nach zwei Neustarts weiter nicht antwortet – bis zum nächsten Netzwechsel.")
-         : i == 5 ? T(L"Sperrt in fremden Netzen alles außer dem Tunnel, bis er steht (höchstens 30 Sekunden). Streng: immer, auch wenn er ausfällt.")
+         : i == 5 ? T(L"Sperrt in fremden Netzen alles ausser dem Tunnel, bis er steht (höchstens 30 Sekunden). Streng: immer, auch wenn er ausfällt.")
                   : T(L"Verhindert Hin- und Herschalten beim Wechsel zwischen Access Points oder beim Andocken.");
 }
 const wchar_t* BackupDesc() {

@@ -2,6 +2,8 @@
 //   * Platzhalter (%ls, %lu, %d, ...) muessen in Schluessel, Deutsch und Englisch
 //     in derselben Reihenfolge vorkommen - sonst liest swprintf falsche Argumente.
 //   * Schluessel eindeutig, keine leeren Texte, de immer nullptr (Schluessel = deutscher Text).
+//   * Deutsche Texte in Schweizer Schreibweise: ss statt Eszett, Guillemets statt unterer/oberer oder
+//     gerader Anfuehrungszeichen (Ausnahme: config.ini-Vorlage).
 //   * Abdeckung: Werden Quelldateien uebergeben, muss jeder Schluessel aus T(L"...") in kTrTable
 //     stehen (T() liefert sonst still den deutschen Text). Tabelleneintraege, die nirgends als
 //     T(L"...") vorkommen, werden nur als Warnung gemeldet (manche Schluessel laufen ueber Variablen).
@@ -65,6 +67,9 @@ static void Specs(const wchar_t* s, wchar_t* out, int cap) {
     }
 }
 
+// Anfang der config.ini-Vorlage (kExampleConfig in wgas.cpp), von der Schreibweise-Pruefung ausgenommen.
+static const wchar_t kConfigTemplatePrefix[] = L"; WG-AutoSwitch - Konfiguration\r\n";
+
 static int CheckTable() {
     int fails = 0, n = 0;
     for (const TrEntry& e : kTrTable) {
@@ -82,6 +87,14 @@ static int CheckTable() {
         if (!e.key[0] || !e.en[0] || (e.de && !e.de[0])) { std::printf("FEHLER leer: "); PutW(e.key); std::printf("\n"); ++fails; }
         // Schluessel = angezeigter deutscher Text; eine abweichende de-Fassung waere eine zweite Konvention.
         if (e.de) { std::printf("FEHLER de gesetzt (Schluessel muss der deutsche Text sein): "); PutW(e.key); std::printf("\n"); ++fails; }
+        // Schweizer Schreibweise: ss statt Eszett, Guillemets statt unterer/oberer oder gerader Anfuehrungszeichen.
+        // Ausnahme: die config.ini-Vorlage ist Dateiinhalt (bewusst ASCII, "..." wie in INI-Kommentaren).
+        const wchar_t* de = e.de ? e.de : e.key;
+        if (std::wcsncmp(e.key, kConfigTemplatePrefix, std::wcslen(kConfigTemplatePrefix)) != 0 &&
+            std::wcspbrk(de, L"\u00DF\u201E\u201C\"")) {   // Eszett, unteres/oberes, gerades Anfuehrungszeichen
+            std::printf("FEHLER Schreibweise (ss statt Eszett, Guillemets als Anfuehrungszeichen): ");
+            PutW(de); std::printf("\n"); ++fails;
+        }
         for (const TrEntry& o : kTrTable)
             if (&o != &e && std::wcscmp(o.key, e.key) == 0) { std::printf("FEHLER doppelt: "); PutW(e.key); std::printf("\n"); ++fails; break; }
     }

@@ -251,11 +251,11 @@ bool CheckKeys(const wchar_t* sec, const wchar_t* secBuf, const wchar_t* const* 
         int idx = -1;
         for (int i = 0; i < nAllowed; ++i) if (StrIEq(key, allowed[i])) { idx = i; break; }
         if (idx < 0) {
-            FormatBuf(err, errCap, T(L"Unbekannter Schlüssel \"%ls\" in [%ls]."), key, sec);
+            FormatBuf(err, errCap, T(L"Unbekannter Schlüssel «%ls» in [%ls]."), key, sec);
             return false;
         }
         if (idx < static_cast<int>(_countof(seen)) && seen[idx]) {
-            FormatBuf(err, errCap, T(L"Doppelter Schlüssel \"%ls\" in [%ls]."), key, sec);
+            FormatBuf(err, errCap, T(L"Doppelter Schlüssel «%ls» in [%ls]."), key, sec);
             return false;
         }
         if (idx < static_cast<int>(_countof(seen))) seen[idx] = true;
@@ -346,7 +346,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
     wchar_t v[kDnsLen];
     int r = ReadKey(secBuf, L"default_tunnel", v, kNameLen);
     if (r != 1 || !IsValidTunnelName(v)) {
-        FormatBuf(err, errCap, T(L"[general] default_tunnel fehlt oder ist ungültig (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen, nicht \"none\")."));
+        FormatBuf(err, errCap, T(L"[general] default_tunnel fehlt oder ist ungültig (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen, nicht «none»)."));
         return done(false);
     }
     c.defaultTunnel = AddTunnel(c, v);
