@@ -1228,7 +1228,7 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
     m.healthTunnel[0] = 0;
     m.fallbackActive = false;
     m.fallbackFrom[0] = 0;
-    m.guardKnown = m.guardActive = false;   // aeltere Dienste senden GUARD nicht
+    m.guardKnown = m.guardActive = m.guardFailed = false;   // aeltere Dienste senden GUARD nicht
     m.guardSeq = 0;
     m.guardEvent = 0;
     m.snapOk = m.tunListOk = true;   // aeltere Dienste senden SNAP/TUNOK nicht
@@ -1275,6 +1275,7 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
             if (mode >= 0 && mode <= 2) m.cfg.leakMode = static_cast<LeakMode>(mode);
             m.guardSeq = static_cast<unsigned>(wcstoul(NextField(p), nullptr, 10));
             m.guardEvent = _wtoi(NextField(p));
+            m.guardFailed = _wtoi(NextField(p)) == 1;   // fehlt bei aelteren Diensten: 0
         } else if (StrEq(tag, L"FALLBACK")) {
             m.fallbackActive = _wtoi(NextField(p)) == 1;
             StrCopy(m.fallbackFrom, _countof(m.fallbackFrom), NextField(p));

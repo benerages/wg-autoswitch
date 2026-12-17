@@ -481,9 +481,12 @@ void GuardSync(SvcState& st) {
         } else {
             // Eine Sperre ohne Tunnel-Freigabe wuerde auch den laufenden Tunnel blockieren: fail-open.
             if (was) GuardFwStop();
-            if (!st.guardErrLogged)
+            if (!st.guardErrLogged) {
                 Log(EVENTLOG_WARNING_TYPE, T(L"Schutz vor Datenlecks: Adapter des Tunnels \"%ls\" nicht gefunden. Sperre aufgehoben, der Tunnel laeuft ohne sie weiter."),
                     st.guardTarget);
+                ++st.guardSeq;   // Oberflaeche: Hinweis, dass der Schutz ausgefallen ist (auch bei strict)
+                st.guardEvent = kGuardFailed;
+            }
             st.guardErrLogged = true;
             return;
         }
@@ -492,9 +495,12 @@ void GuardSync(SvcState& st) {
     }
     const DWORD e = GuardFwApply(g_paths.wgExe, luid);
     if (e != NO_ERROR) {   // GuardFwApply hat dann keinen Filtersatz aktiv gelassen
-        if (!st.guardErrLogged)
+        if (!st.guardErrLogged) {
             Log(EVENTLOG_WARNING_TYPE, T(L"Schutz vor Datenlecks: Firewall-Regeln konnten nicht gesetzt werden (Fehler 0x%08lX). Es wird ohne Sperre weiter geschaltet.%ls"),
                 e, e == ERROR_ACCESS_DENIED ? T(L" Abhilfe: \"wgas install\" als Administrator erneut ausfuehren.") : L"");
+            ++st.guardSeq;
+            st.guardEvent = kGuardFailed;
+        }
         st.guardErrLogged = true;
         return;
     }
@@ -1090,9 +1096,10 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     Appendf(out, cap, L"HEALTH\t%u\t%d\t%ls\n", st.healthSeq, st.healthEvent, st.healthEventTunnel);
     // Ersatztunnel aktiv (Soll-Tunnel in TARGET) und der ausgefallene Tunnel
     Appendf(out, cap, L"FALLBACK\t%d\t%ls\n", st.fallbackActive ? 1 : 0, st.fallbackActive ? st.fallbackFrom : L"");
-    // Schutz vor Datenlecks (B2): Sperre aktiv, Modus (0 aus, 1 beim Umschalten, 2 streng), Ereigniszaehler, Ereignis
-    Appendf(out, cap, L"GUARD\t%d\t%d\t%u\t%d\n", GuardFwActive() ? 1 : 0, static_cast<int>(g_cfg.leakMode), st.guardSeq,
-            st.guardEvent);
+    // Schutz vor Datenlecks (B2): Sperre aktiv, Modus (0 aus, 1 beim Umschalten, 2 streng), Ereigniszaehler, Ereignis,
+    // Sperre noetig, aber nicht setzbar (ausgefallen)
+    Appendf(out, cap, L"GUARD\t%d\t%d\t%u\t%d\t%d\n", GuardFwActive() ? 1 : 0, static_cast<int>(g_cfg.leakMode), st.guardSeq,
+            st.guardEvent, st.guardErrLogged ? 1 : 0);
 
     for (int i = 0; i < g_snap.n; ++i) {
         const IfInfo& f = g_snap.ifs[i];

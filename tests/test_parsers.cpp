@@ -389,6 +389,12 @@ static void TestParseStatusGuard() {
     ParseStatus(buf, m);
     CHECK(m.guardKnown && m.guardActive && m.cfg.leakMode == LeakMode::Strict);
     CHECK(m.guardSeq == 5 && m.guardEvent == kGuardUnprotected);
+    CHECK(!m.guardFailed);   // 5. Feld fehlt (aelterer Dienst): nicht ausgefallen
+
+    // Sperre noetig, aber nicht setzbar
+    StrCopy(buf, _countof(buf), L"V\t2\nGUARD\t0\t2\t6\t2\t1\n");
+    ParseStatus(buf, m);
+    CHECK(m.guardKnown && !m.guardActive && m.guardFailed && m.guardSeq == 6 && m.guardEvent == kGuardFailed);
 
     StrCopy(buf, _countof(buf), L"V\t2\nGUARD\t0\t0\t0\t0\n");
     ParseStatus(buf, m);
@@ -402,7 +408,7 @@ static void TestParseStatusGuard() {
     // Wiederverwendetes Modell wird zurueckgesetzt
     StrCopy(buf, _countof(buf), L"V\t2\nCONN\t4\n");
     ParseStatus(buf, m);
-    CHECK(!m.guardKnown && !m.guardActive && m.guardSeq == 0 && m.guardEvent == 0);
+    CHECK(!m.guardKnown && !m.guardActive && !m.guardFailed && m.guardSeq == 0 && m.guardEvent == 0);
 }
 
 // Portal-Anmeldemodus: PLOGIN <Restsekunden> und PLEND <seq> <grund>.

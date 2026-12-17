@@ -2749,6 +2749,8 @@ void OnStatusResult(StatusResult* r) {
             else
                 StrCopy(text, _countof(text), T(L"Der Tunnel steht nach 30 Sekunden noch nicht – die Sperre ist aufgehoben, der Datenverkehr ist ungeschützt."));
             ShowBalloon(2, kTitle, text);
+        } else if (g_guardSeqKnown && g_m.guardSeq > g_lastGuardSeq && g_m.guardEvent == kGuardFailed) {
+            ShowBalloon(2, kTitle, T(L"Schutz vor Datenlecks ausgefallen – die Sperre lässt sich nicht setzen. Datenverkehr ausserhalb des Tunnels wird nicht blockiert. Details im Protokoll."));
         }
         g_guardSeqKnown = true;
         g_lastGuardSeq = g_m.guardSeq;

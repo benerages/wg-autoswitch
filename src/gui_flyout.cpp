@@ -500,6 +500,11 @@ void BuildFlyState(FlyState& s) {
                 s.actionCmd = 2;
             }
         }
+        // Schutz vor Datenlecks noetig, aber nicht setzbar: "Geschuetzt" nicht ohne Warnung stehen lassen.
+        if (g_m.guardFailed && run && !paused) {
+            s.card = fc::Orange;
+            StrCopy(s.reason, _countof(s.reason), T(L"Schutz vor Datenlecks ausgefallen – Datenverkehr ausserhalb des Tunnels wird nicht blockiert."));
+        }
         // Captive Portal: Anmeldung, bei der nur der Browser kurz Netzzugang erhaelt (ersetzt "Trennen" usw.).
         if (PortalLoginActive()) {
             const int left = PortalLoginLeft();

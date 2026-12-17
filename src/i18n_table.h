@@ -1837,6 +1837,13 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Standorteinstellungen öffnen",
       nullptr,
       L"Open location settings" },
+    // --- 1.9.0 WP-B Dienst und Leckschutz ---
+    { L"Schutz vor Datenlecks ausgefallen – die Sperre lässt sich nicht setzen. Datenverkehr ausserhalb des Tunnels wird nicht blockiert. Details im Protokoll.",
+      nullptr,
+      L"Leak protection failed – the block cannot be set. Traffic outside the tunnel is not blocked. Details in the log." },
+    { L"Schutz vor Datenlecks ausgefallen – Datenverkehr ausserhalb des Tunnels wird nicht blockiert.",
+      nullptr,
+      L"Leak protection failed – traffic outside the tunnel is not blocked." },
 };
 
 } // namespace wgas

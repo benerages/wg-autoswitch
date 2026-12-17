@@ -266,6 +266,7 @@ enum HealthEvent : int {
 // Ereignisse des Schutzes vor Datenlecks (Statuszeile GUARD <aktiv> <modus> <seq> <ereignis>).
 enum GuardEvent : int {
     kGuardUnprotected = 1,  // Tunnel lief nach 30 s Umschaltung noch nicht: Sperre aufgehoben
+    kGuardFailed      = 2,  // Sperre liess sich nicht setzen (WFP-Fehler, Tunnel-Adapter nicht gefunden): ohne Sperre
 };
 
 struct TunInfo {
@@ -299,6 +300,7 @@ struct StatusModel {
     wchar_t   fallbackFrom[kNameLen];   // ausgefallener Tunnel
     bool      guardKnown;       // Dienst sendet GUARD (sonst: aelterer Dienst ohne Schutz vor Datenlecks)
     bool      guardActive;      // Sperre (WFP-Filter) gerade aktiv
+    bool      guardFailed;      // Sperre waere noetig, liess sich aber nicht setzen (GUARD, 5. Feld)
     unsigned  guardSeq;         // zaehlt Ereignisse des Schutzes (GUARD)
     int       guardEvent;       // GuardEvent; 0 solange guardSeq == 0
     int       conn;
