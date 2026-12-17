@@ -213,6 +213,7 @@ struct SvcState {
     unsigned long long guardCapFp;
     int       guardLuidTries;            // strict: Tunnel-Adapter (LUID) noch nicht gefunden, erneute Versuche
     bool      guardErrLogged;            // Fehler beim Setzen schon protokolliert (einmal je Fehlerphase)
+    unsigned long long guardBeforeFp;    // Netz des letzten GuardBefore (Vorpruefung: nichts Neues -> nichts tun)
     unsigned  guardSeq;                  // GUARD: zaehlt Ereignisse
     int       guardEvent;                // GuardEvent (common.h)
 };
@@ -533,6 +534,7 @@ void GuardSwitchStart(SvcState& st, unsigned long long fp) {
 
 // Vor dem Schalten: Sicht der Sperre setzen und - falls der Soll-Tunnel erst startet - sperren.
 void GuardBefore(SvcState& st, const wchar_t* target, bool untrusted, unsigned long long fp) {
+    st.guardBeforeFp = fp;
     StrCopy(st.guardTarget, kNameLen, target);
     st.guardUntrusted = untrusted;
     st.guardTunnelUp = TunnelRunning(target);
@@ -575,7 +577,9 @@ void GuardTimer(SvcState& st) {
 void GuardPreCheck(SvcState& st) {
     if (g_cfg.leakMode == LeakMode::Off || st.pausedUntil || st.portalActive || st.portalEndPending) return;
     static Snapshot snap;   // eigener Puffer: g_snap gehoert zur letzten Bewertung (Status)
-    const bool ok = CollectInterfaces(&g_cfg, snap);
+    // Gateway-MAC nur aus dem Nachbar-Cache: keine blockierende ARP/ND-Aufloesung je Netzereignis. Fehlt sie, gilt
+    // das Netz als unbekannt (Standardtunnel) - das verschaerft hoechstens; Evaluate entscheidet danach genau.
+    const bool ok = CollectInterfaces(&g_cfg, snap, false);
     const Connectivity conn = QueryConnectivity();
     const int n = ok ? snap.n : 0;
     const unsigned long long fp = NetFingerprint(snap.ifs, n);
@@ -588,6 +592,11 @@ void GuardPreCheck(SvcState& st) {
     const wchar_t* target = useManual ? st.manualTunnel
                           : useFallback ? g_cfg.tunnels[g_cfg.fallbackTunnel] : g_cfg.tunnels[d.tunnel];
     if (!target[0]) return;   // manuell getrennt
+    // Nichts Neues: Sperre fuer dieses Netz und diesen Tunnel steht schon. Laeuft der Tunnel schon, sperrt switching
+    // nicht, und strict behaelt eine bestehende Sperre samt Freigabe (Evaluate gleicht nach der Entprellung an).
+    const bool blockSet = GuardFwActive() && st.guardUntrusted && StrIEq(target, st.guardTarget);
+    if (blockSet && fp == st.guardBeforeFp) return;
+    if ((g_cfg.leakMode == LeakMode::Switching || blockSet) && TunnelRunning(target)) return;
     const bool was = GuardFwActive();
     const unsigned seq = st.guardSeq;
     GuardBefore(st, target, true, fp);

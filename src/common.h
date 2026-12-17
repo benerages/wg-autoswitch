@@ -189,7 +189,8 @@ struct Snapshot {
     int    n;
     IfInfo ifs[kMaxIfs];
 };
-bool CollectInterfaces(const Config* cfg, Snapshot& s);
+// resolveMac = false: Gateway-MAC nur aus dem Nachbar-Cache, keine (blockierende) ARP/ND-Aufloesung.
+bool CollectInterfaces(const Config* cfg, Snapshot& s, bool resolveMac = true);
 Connectivity QueryConnectivity();
 
 // ------------------------------------------------------------------ Tunnel-Dienste

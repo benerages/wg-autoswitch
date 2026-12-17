@@ -915,10 +915,10 @@ bool IsManagedAlias(const Config& c, const wchar_t* alias) {
     return false;
 }
 
-bool GatewayMac(const NET_LUID& luid, const SOCKADDR* sa, unsigned char mac[6]) {
+bool GatewayMac(const NET_LUID& luid, const SOCKADDR* sa, unsigned char mac[6], bool resolve) {
     if (!sa || (sa->sa_family != AF_INET && sa->sa_family != AF_INET6)) return false;
     MIB_IPNET_ROW2 row;
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    for (int attempt = 0; attempt < (resolve ? 2 : 1); ++attempt) {
         ZeroMemory(&row, sizeof row);
         row.InterfaceLuid = luid;
         if (sa->sa_family == AF_INET) row.Address.Ipv4 = *reinterpret_cast<const SOCKADDR_IN*>(sa);
@@ -962,7 +962,7 @@ void QueryWlan(HANDLE& wlan, const NET_LUID& luid, IfInfo& f) {
 
 } // namespace
 
-bool CollectInterfaces(const Config* cfg, Snapshot& s) {
+bool CollectInterfaces(const Config* cfg, Snapshot& s, bool resolveMac) {
     s.ok = false;
     s.n = 0;
     // Kein GAA_FLAG_SKIP_DNS_SERVER: damit bleibt DnsSuffix leer, wenn das Netz den Suffix nur per
@@ -1007,7 +1007,7 @@ bool CollectInterfaces(const Config* cfg, Snapshot& s) {
                 for (const IP_ADAPTER_GATEWAY_ADDRESS_LH* g = a->FirstGatewayAddress; g && !f.hasMac; g = g->Next) {
                     if (!g->Address.lpSockaddr) continue;
                     const bool isV4 = g->Address.lpSockaddr->sa_family == AF_INET;
-                    if ((pass == 0) == isV4) f.hasMac = GatewayMac(a->Luid, g->Address.lpSockaddr, f.gwMac);
+                    if ((pass == 0) == isV4) f.hasMac = GatewayMac(a->Luid, g->Address.lpSockaddr, f.gwMac, resolveMac);
                 }
             }
         }
