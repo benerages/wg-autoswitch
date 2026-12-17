@@ -126,9 +126,6 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Tunnel \"%ls\" liess sich nicht stoppen (Fehler %lu).",
       nullptr,
       L"Tunnel \"%ls\" could not be stopped (error %lu)." },
-    { L"Tunnel \"%ls\" eingeschaltet. %ls",
-      nullptr,
-      L"Tunnel \"%ls\" switched on. %ls" },
     { L"Netzwerkzustand nicht lesbar. ",
       nullptr,
       L"Network state not readable. " },
@@ -1853,6 +1850,9 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Bearbeiten gesperrt: Der Dienst ist neuer als diese Oberfläche. Bitte die Oberfläche neu starten.",
       nullptr,
       L"Editing locked: the service is newer than this app. Please restart the app." },
+    { L"Tunnel \"%ls\" eingeschaltet. %ls Schaltdauer: %llu ms.",
+      nullptr,
+      L"Tunnel \"%ls\" switched on. %ls Switching time: %llu ms." },
 };
 
 } // namespace wgas

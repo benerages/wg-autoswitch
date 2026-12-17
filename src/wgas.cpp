@@ -176,8 +176,11 @@ struct SvcState {
     bool      manual;                    // Benutzer hat manuell geschaltet
     wchar_t   manualTunnel[kNameLen];    // "" = manuell getrennt
     unsigned long long manualFp;         // gilt bis sich dieses Netz aendert
+    bool      manualFpPending;           // Netz beim Schalten unbekannt: naechstes bekanntes Netz uebernehmen
     // zuletzt bewertet (fuer "status")
     unsigned long long lastFp;
+    bool         lastFpValid;            // lastFp stammt aus einer gelungenen Netzabfrage
+    ULONGLONG    switchT0;               // GetTickCount64 des ausloesenden Netzereignisses; 0 = keins offen
     Connectivity lastConn;
     Decision     lastDecision;
     wchar_t      lastTarget[kNameLen];
@@ -202,6 +205,7 @@ struct SvcState {
     wchar_t   healthEventTunnel[kNameLen];
     bool      fallbackActive;            // Ersatztunnel statt des Tunnels aus den Regeln
     unsigned long long fallbackFp;       // gilt bis sich dieses Netz aendert (wie manualFp)
+    bool      fallbackFpPending;         // wie manualFpPending
     wchar_t   fallbackFrom[kNameLen];    // ausgefallener Tunnel (Protokoll, WHY)
     // Schutz vor Datenlecks (B2). Sicht der Sperre auf den Soll-Zustand; gesetzt von Evaluate, der
     // Vorpruefung bei Netzereignissen, manuellem Schalten und Neustarts. GuardSync leitet daraus ab.
@@ -282,17 +286,19 @@ void RefreshWireGuardLuids() {
 }
 
 // Setzt den Soll-Zustand: hoechstens ein Tunnel aktiv. Protokolliert nur echte Wechsel (F9).
-// want == nullptr oder "" -> alle Tunnel aus.
-DWORD ApplyTunnel(SvcState& st, const wchar_t* want, const wchar_t* why) {
+// want == nullptr oder "" -> alle Tunnel aus. t0: Zeitpunkt des Ausloesers (Netzereignis, Anfrage) fuer die
+// Schaltdauer im Protokoll; 0 = ab jetzt. Rueckgabe: Fehler beim Schalten selbst. Eine unvollstaendige
+// Dienstliste ist KEIN Schaltfehler (der Soll-Tunnel kann laufen); sie steht in st.tunListOk (Wiederholung).
+DWORD ApplyTunnel(SvcState& st, const wchar_t* want, const wchar_t* why, ULONGLONG t0 = 0) {
+    if (!t0) t0 = GetTickCount64();
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
     if (!scm) return GetLastError();
-    // L27: Unvollstaendige Dienstliste ist ein Fehler (Protokoll + Wiederholung). Der gewuenschte
+    // L27: Unvollstaendige Dienstliste: Protokoll + Wiederholung durch den Aufrufer. Der gewuenschte
     // Tunnel wird trotzdem geschaltet: Schutz geht vor; nicht gelistete Tunnel bleiben unberuehrt.
-    DWORD enumErr = NO_ERROR;
     st.tunListOk = EnumTunnels(scm, &g_cfg, g_known);
     st.knownAt = GetTickCount64();
     if (!st.tunListOk) {
-        enumErr = GetLastError();
+        DWORD enumErr = GetLastError();
         if (enumErr == NO_ERROR) enumErr = ERROR_NOT_ENOUGH_MEMORY;
         Log(EVENTLOG_WARNING_TYPE, T(L"Liste der Tunnel-Dienste unvollstaendig (Fehler %lu)."), enumErr);
     }
@@ -333,10 +339,12 @@ DWORD ApplyTunnel(SvcState& st, const wchar_t* want, const wchar_t* why) {
         else if (s != TState::Running) {
             // M23: StartTunnel wartet begrenzt auf RUNNING und meldet sonst den Fehler des Dienstes.
             err = StartTunnel(scm, want);
-            if (err == NO_ERROR) Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" eingeschaltet. %ls"), want, why);
+            if (err == NO_ERROR) {
+                const ULONGLONG ms = GetTickCount64() - t0;
+                Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" eingeschaltet. %ls Schaltdauer: %llu ms."), want, why, ms);
+            }
         }
     }
-    if (err == NO_ERROR) err = enumErr;
     RefreshWireGuardLuids();
     g_applyingTunnel.Store(0);
     CloseServiceHandle(scm);
@@ -589,8 +597,10 @@ void GuardPreCheck(SvcState& st) {
     const Decision d = Decide(g_cfg, snap.ifs, n, conn, known, fp == st.captive.fp && st.captive.expired);
     if (d.tunnel < 0) return;
     // Soll wie in Evaluate: manuelle Wahl und Ersatztunnel gelten nur im selben Netz.
-    const bool useManual = st.manual && known && fp == st.manualFp;
-    const bool useFallback = !useManual && st.fallbackActive && known && fp == st.fallbackFp && g_cfg.fallbackTunnel >= 0;
+    // Pending: Das Netz beim Schalten war unbekannt; Evaluate uebernimmt das naechste bekannte (also dieses).
+    const bool useManual = st.manual && known && (st.manualFpPending || fp == st.manualFp);
+    const bool useFallback = !useManual && st.fallbackActive && known && (st.fallbackFpPending || fp == st.fallbackFp) &&
+                             g_cfg.fallbackTunnel >= 0;
     const wchar_t* target = useManual ? st.manualTunnel
                           : useFallback ? g_cfg.tunnels[g_cfg.fallbackTunnel] : g_cfg.tunnels[d.tunnel];
     if (!target[0]) return;   // manuell getrennt
@@ -641,7 +651,11 @@ void Evaluate(SvcState& st, bool fromRetry) {
     const Connectivity conn = QueryConnectivity();
     const unsigned long long fp = NetFingerprint(g_snap.ifs, ok ? g_snap.n : 0);
     st.lastFp = fp;
+    st.lastFpValid = ok;   // sonst ist fp nur der Fingerabdruck "kein Netz" und taugt nicht als Bezug
     st.lastConn = conn;
+    // Schaltdauer: ab dem ersten Netzereignis seit der letzten Bewertung (sonst ab jetzt)
+    const ULONGLONG t0 = st.switchT0;
+    st.switchT0 = 0;
     Describe(g_cfg, g_snap, conn, st.lastWhy, _countof(st.lastWhy));
 
     // H3: Captive Portal. Windows-Meldung unabhaengig vom Modus merken; mit "wait" den Tunnel
@@ -666,6 +680,16 @@ void Evaluate(SvcState& st, bool fromRetry) {
 
     // Manuelle Wahl gilt bis zum naechsten echten Netzwechsel; bei unklarem Zustand gewinnt Fail-safe.
     const bool stateKnown = ok && st.cfgValid;
+    // Manuelle Wahl bzw. Ersatztunnel ohne gueltigen Netzbezug (Netzabfrage beim Schalten gescheitert): das erste
+    // bekannte Netz uebernehmen statt zu vergleichen - sonst hiesse das falsch "Netzwechsel".
+    if (st.manual && stateKnown && st.manualFpPending) {
+        st.manualFp = fp;
+        st.manualFpPending = false;
+    }
+    if (st.fallbackActive && stateKnown && st.fallbackFpPending) {
+        st.fallbackFp = fp;
+        st.fallbackFpPending = false;
+    }
     if (st.manual && stateKnown && fp != st.manualFp) {
         st.manual = false;
         Log(EVENTLOG_INFORMATION_TYPE, T(L"Netzwechsel: manuelle Wahl aufgehoben, Automatik entscheidet wieder."));
@@ -707,21 +731,23 @@ void Evaluate(SvcState& st, bool fromRetry) {
     // B2: vor dem Schalten sperren, wenn der Soll-Tunnel erst noch startet (bzw. strict: immer im fremden Netz).
     GuardBefore(st, target, d.tunnel >= 0, fp);
     const DWORD err = ApplyTunnel(st, target, st.portalActive ? T(L"Portal-Anmeldung")
-                                              : useManual ? T(L"(manuell)") : st.lastWhy);
+                                              : useManual ? T(L"(manuell)") : st.lastWhy, t0);
     // Ende-Reihenfolge: erst Zieltunnel gestartet (wireguard.exe ist freigegeben), dann Filter weg.
     if (st.portalEndPending) PortalFinish(st);
     GuardAfter(st);   // nach PortalFinish: Portal-Filter und Sperre nie gleichzeitig
     if (err == NO_ERROR) HealthFollow(st, target, useManual);
     else HealthStop(st);   // Startfehler: Wiederholungen unten (g_tmRetry), danach erneut HealthFollow
     PulseState();
-    if (err == NO_ERROR) { st.retryStage = 0; return; }
+    if (err == NO_ERROR && st.tunListOk) { st.retryStage = 0; return; }
+    // Wiederholen bei Startfehler und bei unvollstaendiger Dienstliste (nicht gelistete Tunnel koennten noch laufen);
+    // gemeldet als Startfehler wird nur ein echter.
     if (st.retryStage < 3) {
-        if (st.retryStage == 0)
+        if (st.retryStage == 0 && err != NO_ERROR)
             Log(EVENTLOG_ERROR_TYPE, T(L"Tunnel \"%ls\" konnte nicht gestartet werden (Fehler %lu). Neue Versuche nach 30 s, 2 min, 10 min. %ls"),
                 target, err, st.lastWhy);
         ArmTimer(g_tmRetry, kRetryMs[st.retryStage]);
         ++st.retryStage;
-    } else {
+    } else if (err != NO_ERROR) {
         Log(EVENTLOG_ERROR_TYPE, T(L"Tunnel \"%ls\" weiterhin nicht startbar (Fehler %lu). Naechster Versuch beim naechsten Netzwechsel."),
             target, err);
     }
@@ -983,6 +1009,7 @@ void HealthTick(SvcState& st) {
             name, fb);
         st.fallbackActive = true;
         st.fallbackFp = st.lastFp;
+        st.fallbackFpPending = !st.lastFpValid;
         StrCopy(st.fallbackFrom, kNameLen, name);
         HealthRaise(st, kHealthFallback, fb);
         HealthStop(st);
@@ -1221,6 +1248,7 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
     }
 
     if (StrEq(cmd, L"connect") || StrEq(cmd, L"disconnect")) {
+        const ULONGLONG t0 = GetTickCount64();
         const bool connect = StrEq(cmd, L"connect");
         if (connect) {
             SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
@@ -1234,6 +1262,7 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
         FallbackClear(st);
         st.manual = true;
         st.manualFp = st.lastFp;
+        st.manualFpPending = !st.lastFpValid;
         StrCopy(st.manualTunnel, kNameLen, connect ? arg : L"");
         StrCopy(st.lastTarget, kNameLen, st.manualTunnel);
         if (connect) Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell verbunden: \"%ls\" (gilt bis zum naechsten Netzwechsel). Benutzer: %ls"),
@@ -1242,10 +1271,16 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
         CancelWaitableTimer(g_tmCaptive);
         // B2: Trennen hebt die Sperre auf; Verbinden sperrt im fremden Netz, bis der Tunnel laeuft (switching).
         GuardBefore(st, st.manualTunnel, st.lastDecision.tunnel >= 0, st.lastFp);
-        const DWORD e = ApplyTunnel(st, st.manualTunnel, T(L"(manuell)"));
+        const DWORD e = ApplyTunnel(st, st.manualTunnel, T(L"(manuell)"), t0);
         GuardAfter(st);
         if (e == NO_ERROR) HealthFollow(st, st.manualTunnel, true);
         else HealthStop(st);
+        // Unvollstaendige Dienstliste: geschaltet ist trotzdem (OK), aber spaeter erneut, damit auch nicht gelistete
+        // Tunnel sicher aus sind (Evaluate wendet die manuelle Wahl wieder an).
+        if (e == NO_ERROR && !st.tunListOk && st.retryStage < 3) {
+            ArmTimer(g_tmRetry, kRetryMs[st.retryStage]);
+            ++st.retryStage;
+        }
         if (e == NO_ERROR) FormatBuf(rsp, cap, L"OK");
         else SwitchErrorText(e, rsp, cap);
         PulseState();
@@ -1542,6 +1577,7 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
         case WAIT_OBJECT_0 + 0: run = false; break;                                   // Stopp
         case WAIT_OBJECT_0 + 1:                                                       // F6: entprellen
             if (!st.pausedUntil) {
+                if (!st.switchT0) st.switchT0 = GetTickCount64();   // Beginn fuer die Schaltdauer im Protokoll
                 GuardPreCheck(st);   // B2: schon vor der Entprellung sperren, wenn gleich ein Tunnel startet
                 if (!ArmTimer(g_tmDebounce, g_cfg.debounceMs)) Evaluate(st, false);
             }
