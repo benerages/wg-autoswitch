@@ -608,7 +608,7 @@ bool IsSecureObject(const wchar_t* path) {
 
 bool ConfigIsSecure(const Paths& p, wchar_t* err, size_t errCap) {
     if (!IsSecureObject(p.dataDir) || !IsSecureObject(p.cfg)) {
-        FormatBuf(err, errCap, T(L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren duerfen schreiben). Bitte Datei pruefen und ueber die Oberflaeche oder \"wgas setconfig\" neu uebernehmen."), p.cfg);
+        FormatBuf(err, errCap, T(L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren duerfen schreiben). Bitte Datei pruefen und als Administrator mit \"wgas setconfig <Datei>\" neu uebernehmen; das setzt auch die Rechte neu."), p.cfg);
         return false;
     }
     return true;
