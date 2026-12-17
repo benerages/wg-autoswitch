@@ -37,6 +37,9 @@ struct IfInfo {
     unsigned char gwMac[6];
     bool          hasSsid;
     wchar_t       ssid[kSsidLen];
+    // SSID ist kein gueltiges UTF-8: ssid enthaelt dann nur eine Anzeige mit Ersatzzeichen, hasSsid bleibt
+    // false. Verschiedene Netze koennten sonst dieselbe Anzeige ergeben - nie fuer Vergleiche oder Regeln.
+    bool          ssidLossy;
     bool          hasBssid;              // MAC des WLAN-Access-Points
     unsigned char bssid[6];
     wchar_t       dnsSuffix[kDnsLen];
