@@ -4,6 +4,9 @@ rem   build.cmd         Release fuer ARM64  -> build\arm64\wgas.exe + wgas-gui.e
 rem   build.cmd x64     Release fuer x64    -> build\x64\wgas.exe
 rem   build.cmd test    Unit-Tests (Entscheidungslogik, Uebersetzungen, Parser) bauen und ausfuehren
 rem   build.cmd test asan  dieselben Tests mit AddressSanitizer (nur auf x64-Rechnern) -> build\asan\
+rem   build.cmd analyze  statische Analyse (/analyze) aller Quellen; Formatfehler brechen ab -> build\analyze\
+rem   build.cmd fuzz [s]  Fuzz-Test der Parser mit libFuzzer + AddressSanitizer, s Sekunden (Standard 60;
+rem                      nur auf x64-Rechnern) -> build\fuzz\
 rem Optional: set WGAS_SIGN_THUMB=<SHA1-Fingerabdruck> signiert mit einem Zertifikat aus dem Speicher.
 rem Optional: set WGAS_NOWX=1 macht Warnungen nicht zu Fehlern (die von /sdl gemeldeten bleiben Fehler).
 rem Optional: set WGAS_SPECTRE=1 baut zusaetzlich mit /Qspectre (Spectre-Variante-1-Schutz; siehe README).
@@ -18,7 +21,18 @@ rem Systembibliotheken fuer wgas.exe/common.cpp - auch fuer die Tests, damit bei
 set "SYSLIBS=iphlpapi.lib wlanapi.lib advapi32.lib user32.lib crypt32.lib bcrypt.lib shlwapi.lib"
 if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "HOSTARCH=arm64"
 
+rem --- Gemeinsame Compileroptionen fuer Release, Tests, Analyse und Fuzzing: Sprache, Warnungen, Haertung und
+rem Defines sind ueberall gleich, damit die Tests den Code so pruefen, wie er ausgeliefert wird (z. B. ohne
+rem C++-Ausnahmen und RTTI). Nur Optimierung, Laufzeitbibliothek und Sanitizer unterscheiden sich je Ziel.
+rem Haertung: /GS /sdl (zusaetzliche Sicherheitspruefungen und -warnungen als Fehler),
+rem _MSVC_STL_HARDENING=1 (wirkt nur, falls je STL-Header genutzt werden).
+set "BASEFLAGS=/nologo /std:c++20 /utf-8 /W4 /permissive- /GS /sdl /EHs-c- /GR- /Zc:inline"
+set "BASEFLAGS=%BASEFLAGS% /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A00000C /D_MSVC_STL_HARDENING=1"
+if not defined WGAS_NOWX set "BASEFLAGS=%BASEFLAGS% /WX"
+
 if /i "%~1"=="test" goto :test
+if /i "%~1"=="analyze" goto :analyze
+if /i "%~1"=="fuzz" goto :fuzz
 set "ARCH=arm64"
 if /i "%~1"=="x64" set "ARCH=x64"
 
@@ -41,13 +55,10 @@ rc /nologo /i . /i ..\..\src /fo wgas.res ..\..\src\wgas.rc || goto :fail_pop
 rc /nologo /i ..\..\src /fo gui.res ..\..\src\gui.rc || goto :fail_pop
 popd
 
-rem --- Compiler/Linker gemaess Projektvorgaben
+rem --- Compiler/Linker gemaess Projektvorgaben (BASEFLAGS siehe oben)
 rem /MT + /NODEFAULTLIB:libucrt.lib ucrt.lib = statische vcruntime, dynamische UCRT (Teil von Windows 11)
-rem Haertung: /GS /guard:cf /sdl (zusaetzliche Sicherheitspruefungen und -warnungen als Fehler),
-rem _MSVC_STL_HARDENING=1 (wirkt nur, falls je STL-Header genutzt werden), /CETCOMPAT auf x64.
-set "CFLAGS=/nologo /std:c++20 /utf-8 /O1 /GL /GS /guard:cf /sdl /W4 /permissive- /EHs-c- /GR- /MT /Zc:inline"
-set "CFLAGS=%CFLAGS% /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A00000C /D_MSVC_STL_HARDENING=1"
-if not defined WGAS_NOWX set "CFLAGS=%CFLAGS% /WX"
+rem Zusaetzliche Haertung nur im Release: /guard:cf, /CETCOMPAT auf x64.
+set "CFLAGS=%BASEFLAGS% /O1 /GL /guard:cf /MT"
 rem /Qspectre nur auf Wunsch: braucht keine Spectre-Bibliotheken, ist fuer ARM64 aber noch nicht in CI erprobt.
 if defined WGAS_SPECTRE set "CFLAGS=%CFLAGS% /Qspectre"
 if defined WGAS_TEST_KEY_DIR set "CFLAGS=%CFLAGS% /DWGAS_TEST_RELEASE_KEY /I "%WGAS_TEST_KEY_DIR%""
@@ -72,20 +83,24 @@ exit /b 0
 :test
 call :vsenv %HOSTARCH% || exit /b 1
 set "TOUT=build"
-set "TFLAGS=/nologo /std:c++20 /utf-8 /W4 /WX /EHsc"
+rem Release-Optionen (BASEFLAGS) plus /O1 wie im Release: manche Fehler (z. B. undefiniertes Verhalten,
+rem das der Optimierer ausnutzt) zeigen sich erst optimiert. Laufzeit /MT ist die Voreinstellung von cl.
+set "TFLAGS=%BASEFLAGS% /O1"
 set "TLINK=/NOLOGO"
 if /i not "%~2"=="asan" goto :test_build
 rem AddressSanitizer (MSVC: nur x64/x86). Laufzeit-DLL clang_rt.asan_dynamic-x86_64.dll liegt neben cl.exe;
 rem der Ordner wird ausdruecklich vorn in PATH gesetzt, damit die Tests sie sicher finden.
-rem HeapAlloc wird nur mit ASAN_OPTIONS=windows_hook_rtl_allocators=true ueberwacht (nicht voreingestellt).
 if /i not "%HOSTARCH%"=="x64" (
   echo AddressSanitizer-Tests laufen nur auf x64-Rechnern.
   exit /b 1
 )
 set "TOUT=build\asan"
-set "TFLAGS=%TFLAGS% /fsanitize=address /Zi /Od /MD /Fdbuild\asan\"
+set "TFLAGS=%BASEFLAGS% /fsanitize=address /Zi /Od /MD /Fdbuild\asan\"
 set "TLINK=%TLINK% /INCREMENTAL:NO"
 set "PATH=%VCToolsInstallDir%bin\Hostx64\x64;%PATH%"
+rem HeapAlloc/LocalAlloc (fast der ganze Speicher des Projekts) ueberwacht ASan nur mit dieser Option;
+rem ohne sie saehe es nur malloc/new. Die uebrigen Optionen bleiben auf der Voreinstellung.
+set "ASAN_OPTIONS=windows_hook_rtl_allocators=true"
 :test_build
 if not exist "%TOUT%" mkdir "%TOUT%"
 rem Alle Quelldateien fuer die Pruefung, ob jeder T(L"...")-Schluessel in src\i18n_table.h steht
@@ -93,7 +108,7 @@ set "I18N_SRCS="
 for %%F in (src\*.cpp src\*.h) do call :addsrc "%%F"
 cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_decide.exe tests\test_decide.cpp /link %TLINK% || goto :fail
 cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_i18n.exe tests\test_i18n.cpp /link %TLINK% || goto :fail
-cl %TFLAGS% /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A00000C /Fo%TOUT%\ /Fe%TOUT%\test_parsers.exe tests\test_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link %TLINK% %SYSLIBS% winhttp.lib shell32.lib ole32.lib || goto :fail
+cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_parsers.exe tests\test_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link %TLINK% %SYSLIBS% winhttp.lib shell32.lib ole32.lib || goto :fail
 %TOUT%\test_decide.exe || goto :fail
 %TOUT%\test_i18n.exe %I18N_SRCS% || goto :fail
 %TOUT%\test_parsers.exe || goto :fail
@@ -101,6 +116,60 @@ exit /b 0
 
 :addsrc
 set "I18N_SRCS=%I18N_SRCS% %~1"
+exit /b 0
+
+rem --- Statische Analyse (MSVC /analyze) aller Quellen beider Programme, nur uebersetzen (/c).
+rem WGAS_FMTCHECK macht T(L"...") zum Literal (src\i18n.h), damit /analyze die Formatzeichen von FormatBuf,
+rem Out, Log usw. (_Printf_format_string_) mit den Argumenten vergleicht; i18n.cpp (Definition von T)
+rem wird ohne uebersetzt. /analyze:WX-: Analysewarnungen bleiben Warnungen (stehen im Protokoll);
+rem Abbruch nur bei Formatfehlern (Liste unten) und bei normalen Compilerfehlern bzw. -warnungen (/WX).
+:analyze
+call :vsenv %HOSTARCH% || exit /b 1
+set "AOUT=build\analyze"
+if not exist "%AOUT%" mkdir "%AOUT%"
+pushd "%AOUT%"
+mc -U ..\..\src\wgas_msg.mc || goto :fail_pop
+popd
+set "AFLAGS=%BASEFLAGS% /c /analyze /analyze:WX- /analyze:external- /external:anglebrackets /external:W0 /I %AOUT% /Fo%AOUT%\"
+set "ALOG=%AOUT%\analyze.log"
+type nul > "%ALOG%"
+cl %AFLAGS% /DWGAS_FMTCHECK src\wgas.cpp src\common.cpp src\portal_fw.cpp src\update.cpp src\gui.cpp src\gui_theme.cpp src\gui_editor.cpp src\gui_eventlog.cpp src\gui_flyout.cpp >> "%ALOG%" 2>&1
+set "ARC1=%ERRORLEVEL%"
+cl %AFLAGS% src\i18n.cpp >> "%ALOG%" 2>&1
+set "ARC2=%ERRORLEVEL%"
+type "%ALOG%"
+rem Formatfehler: fehlende/ueberzaehlige Argumente (C6063 C6064 C6270 C6271), falscher Typ (C6066 C6067
+rem C6272 C6273 C6274 C6284), schmal/breit vertauscht (C6302 C6303), falsche Groesse (C6328).
+findstr /l /c:"C6063:" /c:"C6064:" /c:"C6066:" /c:"C6067:" /c:"C6270:" /c:"C6271:" /c:"C6272:" /c:"C6273:" /c:"C6274:" /c:"C6284:" /c:"C6302:" /c:"C6303:" /c:"C6328:" "%ALOG%" > "%AOUT%\format.log"
+if not errorlevel 1 (
+  echo.
+  echo Formatzeichen passen nicht zu den Argumenten:
+  type "%AOUT%\format.log"
+  goto :fail
+)
+if not "%ARC1%"=="0" goto :fail
+if not "%ARC2%"=="0" goto :fail
+echo.
+echo OK: keine Formatfehler, Protokoll in %ALOG%
+exit /b 0
+
+rem --- Fuzz-Test der Parser (tests\fuzz_parsers.cpp) mit libFuzzer und AddressSanitizer (MSVC: nur x64).
+rem Neue Eingaben landen in build\fuzz\corpus, die Startbeispiele in tests\fuzz_corpus bleiben unveraendert;
+rem ein Absturz hinterlaesst build\fuzz\crash-* (mit "build\fuzz\fuzz_parsers.exe <datei>" nachstellen).
+:fuzz
+if /i not "%HOSTARCH%"=="x64" (
+  echo Fuzz-Tests laufen nur auf x64-Rechnern.
+  exit /b 1
+)
+call :vsenv x64 || exit /b 1
+set "FOUT=build\fuzz"
+if not exist "%FOUT%\corpus" mkdir "%FOUT%\corpus"
+set "FUZZSECS=60"
+if not "%~2"=="" set "FUZZSECS=%~2"
+set "PATH=%VCToolsInstallDir%bin\Hostx64\x64;%PATH%"
+cl %BASEFLAGS% /fsanitize=address /fsanitize=fuzzer /Zi /Od /MD /Fd%FOUT%\ /Fo%FOUT%\ /Fe%FOUT%\fuzz_parsers.exe tests\fuzz_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link /NOLOGO /INCREMENTAL:NO %SYSLIBS% winhttp.lib shell32.lib ole32.lib || goto :fail
+set "ASAN_OPTIONS=windows_hook_rtl_allocators=true"
+%FOUT%\fuzz_parsers.exe -max_total_time=%FUZZSECS% -timeout=10 -artifact_prefix=%FOUT%\ %FOUT%\corpus tests\fuzz_corpus || goto :fail
 exit /b 0
 
 rem --- Visual-Studio-Umgebung laden, falls cl.exe nicht schon fuer das Ziel bereit ist

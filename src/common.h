@@ -21,6 +21,7 @@
 #include <wlanapi.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <sal.h>      // _Printf_format_string_: /analyze prueft Formatzeichen gegen die Argumente
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -94,9 +95,9 @@ extern const Paths& g_paths;
 bool InitPaths();
 
 // ------------------------------------------------------------------ Text
-void FormatBuf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...);    // kuerzt bei Ueberlauf, nie Absturz
-bool FormatExact(wchar_t* buf, size_t cap, const wchar_t* fmt, ...);  // false bei Ueberlauf (fuer Pfade/Befehle)
-void Appendf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...);
+void FormatBuf(wchar_t* buf, size_t cap, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...);    // kuerzt bei Ueberlauf, nie Absturz
+bool FormatExact(wchar_t* buf, size_t cap, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...);  // false bei Ueberlauf (fuer Pfade/Befehle)
+void Appendf(wchar_t* buf, size_t cap, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...);
 void MacToStr(const unsigned char* m, wchar_t* out, size_t cap);
 void SanitizeField(const wchar_t* in, wchar_t* out, size_t cap);   // Tab/Zeilenumbruch -> '?'
 wchar_t* NextField(wchar_t*& p);                                    // Tab-getrennt, zerlegt in place

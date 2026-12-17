@@ -13,6 +13,8 @@
       (Dienstkonto, Rechte, Datenordner, Start) - Tunnel und Regeln bleiben erhalten;
     * Deinstallation: "wgas uninstall /nofiles" entfernt Dienst und Firewall-Rechte; Tunnel und
       Konfiguration in %ProgramData%\WgAutoSwitch bleiben (alles loeschen: vorher "wgas uninstall /purge").
+      Den Autostart-Eintrag der Oberflaeche (HKCU\...\Run, WgAutoSwitchGui) entfernt ein eigener Schritt
+      als deinstallierender Benutzer; Eintraege anderer Benutzer bleiben (siehe docs/installation.md).
     * Eine aeltere Installation aus dem ZIP (gleicher Ordner) wird uebernommen.
 
   WGAS_INAPP_UPDATE=1 setzt nur "wgas update" (Update aus der Oberflaeche): Die laufende Oberflaeche wird
@@ -106,10 +108,22 @@
     <CustomAction Id="WgasUninstall" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
                   Execute="deferred" Impersonate="no" Return="ignore" />
 
+    <!-- Autostart-Eintrag der Oberflaeche (gui.cpp, SetAutostart) liegt in HKCU des Benutzers. WgasUninstall laeuft
+         als SYSTEM und erreicht ihn nicht; dieser Schritt laeuft deshalb als der Benutzer, der deinstalliert
+         (Impersonate="yes", eigener Prozess mit seinem Profil). reg.exe meldet einen Fehler, wenn es den Eintrag
+         nicht gibt: Return="ignore". System64Folder: das native reg.exe auch auf ARM64. -->
+    <SetProperty Id="WgasRemoveAutostart"
+                 Value="&quot;[System64Folder]reg.exe&quot; delete &quot;HKCU\Software\Microsoft\Windows\CurrentVersion\Run&quot; /v WgAutoSwitchGui /f"
+                 Before="WgasRemoveAutostart" Sequence="execute" />
+    <CustomAction Id="WgasRemoveAutostart" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+
     <InstallExecuteSequence>
       <Custom Action="WgasInstallRollback" Before="WgasInstall" Condition="NOT REMOVE AND NOT WGAS_SVC_EXISTED" />
       <Custom Action="WgasInstall" Before="InstallFinalize" Condition="NOT REMOVE" />
       <Custom Action="WgasUninstall" Before="RemoveFiles"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="WgasRemoveAutostart" After="WgasUninstall"
               Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 

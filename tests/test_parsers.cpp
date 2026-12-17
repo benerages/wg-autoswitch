@@ -768,13 +768,21 @@ static void TestBackupContainer() {
 
     static BackupEntry e[kBackupMaxEntries];
     int count = 0;
-    CHECK(BackupParse(b.p, b.len, e, kBackupMaxEntries, count) && count == 3);
-    CHECK(e[0].type == kBackupConfig && StrEq(e[0].name, L"config.ini") && e[0].len == sizeof kCfg - 2 &&
-          std::memcmp(e[0].data, kCfg, e[0].len) == 0);
-    CHECK(e[1].type == kBackupTunnel && StrEq(e[1].name, L"wg-home") && e[1].len == sizeof kTun1 - 1 &&
-          std::memcmp(e[1].data, kTun1, e[1].len) == 0);
-    CHECK(e[2].type == kBackupTunnel && StrEq(e[2].name, L"wg-office.2") && e[2].len == sizeof kTun2 - 1 &&
-          std::memcmp(e[2].data, kTun2, e[2].len) == 0);
+    const bool parsed = BackupParse(b.p, b.len, e, kBackupMaxEntries, count);
+    CHECK(parsed);
+    CHECK(count == 3);
+    CHECK(e[0].type == kBackupConfig);
+    CHECK(StrEq(e[0].name, L"config.ini"));
+    CHECK(e[0].len == sizeof kCfg - 2);
+    CHECK(e[0].len == sizeof kCfg - 2 && std::memcmp(e[0].data, kCfg, e[0].len) == 0);
+    CHECK(e[1].type == kBackupTunnel);
+    CHECK(StrEq(e[1].name, L"wg-home"));
+    CHECK(e[1].len == sizeof kTun1 - 1);
+    CHECK(e[1].len == sizeof kTun1 - 1 && std::memcmp(e[1].data, kTun1, e[1].len) == 0);
+    CHECK(e[2].type == kBackupTunnel);
+    CHECK(StrEq(e[2].name, L"wg-office.2"));
+    CHECK(e[2].len == sizeof kTun2 - 1);
+    CHECK(e[2].len == sizeof kTun2 - 1 && std::memcmp(e[2].data, kTun2, e[2].len) == 0);
     BackupBufFree(b);
     CHECK(b.p == nullptr && b.len == 0);
 
@@ -852,11 +860,17 @@ static void TestBackupCrypto() {
     BYTE* plain = nullptr;
     DWORD plainLen = 0;
     CHECK(BackupDecrypt(file, fileLen, Bytes(kPw), PwLen(kPw), plain, plainLen));
+    CHECK(plain != nullptr);
+    CHECK(plainLen == b.len);
     CHECK(plain && plainLen == b.len && std::memcmp(plain, b.p, b.len) == 0);
     static BackupEntry e[kBackupMaxEntries];
     int count = 0;
-    CHECK(plain && BackupParse(plain, plainLen, e, kBackupMaxEntries, count) && count == 3 &&
-          StrEq(e[2].name, L"wg-office") && e[2].len == sizeof kTun2 - 1 && std::memcmp(e[2].data, kTun2, e[2].len) == 0);
+    const bool parsed = plain && BackupParse(plain, plainLen, e, kBackupMaxEntries, count);
+    CHECK(parsed);
+    CHECK(count == 3);
+    CHECK(parsed && StrEq(e[2].name, L"wg-office"));
+    CHECK(parsed && e[2].len == sizeof kTun2 - 1);
+    CHECK(parsed && e[2].len == sizeof kTun2 - 1 && std::memcmp(e[2].data, kTun2, e[2].len) == 0);
     BackupFreeBytes(plain, plainLen);
     CHECK(plain == nullptr);
 
@@ -1080,6 +1094,266 @@ void TestPortalBrowser() {
     CHECK(!LaunchPortalBrowser(L"C:\\does-not-exist\\firefox.exe", e) && e == ERROR_FILE_NOT_FOUND);
 }
 
+// Sicherheitsrelevante Hilfsfunktionen: Pfade der Tunneldateien, Felder des Pipe-Protokolls, DPAPI,
+// Dateirechte und das strikte Lesen von Dateien aus fremd beschreibbaren Ordnern.
+
+// Unter Wine stimmen Dateirechte, Besitzer und Reparse-Points nicht mit Windows ueberein: Diese Pruefungen
+// laufen nur auf echtem Windows (CI-Runner).
+static bool RunningOnWine() {
+    const HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    return nt && GetProcAddress(nt, "wine_get_version") != nullptr;
+}
+
+static void Skipped(const char* what) { std::printf("Hinweis: %s uebersprungen\n", what); }
+
+static void MakeTempPath(wchar_t* out, size_t cap, const wchar_t* tag) {
+    wchar_t dir[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir);
+    FormatExact(out, cap, L"%lswgas-test-%ls-%lu", dir, tag, GetCurrentProcessId());
+}
+
+static void TestTunnelFilePath() {
+    Paths p;
+    ZeroMemory(&p, sizeof p);
+    StrCopy(p.tunDir, MAX_PATH, L"C:\\ProgramData\\WgAutoSwitch\\tunnels");
+    wchar_t out[MAX_PATH];
+    CHECK(TunnelFilePath(p, L"wg-home", true, out, _countof(out)));
+    CHECK(StrEq(out, L"C:\\ProgramData\\WgAutoSwitch\\tunnels\\wg-home.conf.dpapi"));
+    CHECK(TunnelFilePath(p, L"wg_office.2", false, out, _countof(out)));
+    CHECK(StrEq(out, L"C:\\ProgramData\\WgAutoSwitch\\tunnels\\wg_office.2.conf"));
+    // Namen, die aus dem Tunnelordner hinausfuehren oder Windows-Sonderfaelle sind, ergeben keinen Pfad.
+    const wchar_t* bad[] = { L"..\\x", L"..", L".", L"a/b", L"a\\b", L"C:x", L"wg:stream", L"wg home", L"wg.",
+                             L"", L"none", L"CON", L"nul.txt", L"COM1", L"Büro",
+                             L"a234567890123456789012345678901234567890123456789012345678901234" };
+    for (const wchar_t* name : bad) {
+        out[0] = L'X';
+        SetLastError(0);
+        const bool ok = TunnelFilePath(p, name, true, out, _countof(out));
+        CHECK(!ok);
+        CHECK(GetLastError() == ERROR_INVALID_NAME);
+    }
+    CHECK(!TunnelFilePath(p, nullptr, true, out, _countof(out)));
+    // Zu kleiner Puffer: Fehler statt gekuerzter Pfad
+    CHECK(!TunnelFilePath(p, L"wg-home", true, out, 20));
+    CHECK(GetLastError() == ERROR_FILENAME_EXCED_RANGE);
+}
+
+static void TestSanitizeField() {
+    wchar_t out[64];
+    SanitizeField(L"a\tb\r\nc\x7F" L"d", out, _countof(out));
+    CHECK(StrEq(out, L"a?b??c?d"));                 // Tab/Zeilenumbruch koennen keine Felder/Zeilen einschleusen
+    SanitizeField(L"Caf\u00e9 \u00ab1\u00bb", out, _countof(out));
+    CHECK(StrEq(out, L"Caf\u00e9 \u00ab1\u00bb"));  // Nicht-ASCII bleibt
+    SanitizeField(L"\x01\x1F", out, _countof(out));
+    CHECK(StrEq(out, L"??"));
+    SanitizeField(L"abcdef", out, 4);
+    CHECK(StrEq(out, L"abc"));                      // gekuerzt, immer mit NUL
+    SanitizeField(L"abcdef", out, 1);
+    CHECK(out[0] == 0);
+    SanitizeField(L"", out, _countof(out));
+    CHECK(out[0] == 0);
+}
+
+static void TestNextField() {
+    wchar_t line[] = L"STATUS\tauto\t\tlast";
+    wchar_t* p = line;
+    CHECK(StrEq(NextField(p), L"STATUS"));
+    CHECK(StrEq(NextField(p), L"auto"));
+    CHECK(StrEq(NextField(p), L""));                // leeres Feld zwischen zwei Tabs
+    CHECK(StrEq(NextField(p), L"last"));
+    const wchar_t* end = p;
+    CHECK(*end == 0);
+    CHECK(StrEq(NextField(p), L""));                // nach dem Ende: leer, kein Lesen hinter dem NUL
+    CHECK(p == end);
+    wchar_t one[] = L"x";
+    p = one;
+    CHECK(StrEq(NextField(p), L"x"));
+    CHECK(*p == 0);
+    wchar_t tabEnd[] = L"a\t";
+    p = tabEnd;
+    CHECK(StrEq(NextField(p), L"a"));
+    CHECK(StrEq(NextField(p), L""));
+    CHECK(*p == 0);
+}
+
+static void TestDpapi() {
+    const char conf[] = "[Interface]\nPrivateKey = aaaa\n";
+    const BYTE* plain = reinterpret_cast<const BYTE*>(conf);
+    const DWORD plainLen = static_cast<DWORD>(sizeof conf - 1);
+    BYTE* enc = nullptr;
+    DWORD encLen = 0;
+    CHECK(ProtectTunnelData(plain, plainLen, L"wg-home", enc, encLen));
+    CHECK(enc != nullptr);
+    if (!enc) return;
+    CHECK(encLen > plainLen);
+    BYTE* dec = nullptr;
+    DWORD decLen = 0;
+    CHECK(UnprotectTunnelData(enc, encLen, L"wg-home", dec, decLen));
+    CHECK(dec != nullptr);
+    CHECK(decLen == plainLen);
+    CHECK(dec && decLen == plainLen && std::memcmp(dec, conf, plainLen) == 0);
+    if (dec) { SecureZeroMemory(dec, decLen); LocalFree(dec); dec = nullptr; }
+
+    // Datei eines anderen Tunnels (umbenannt oder untergeschoben): abgelehnt, nichts zurueckgegeben
+    decLen = 123;
+    SetLastError(0);
+    CHECK(!UnprotectTunnelData(enc, encLen, L"wg-office", dec, decLen));
+    CHECK(GetLastError() == ERROR_INVALID_DATA);
+    CHECK(dec == nullptr);
+    CHECK(decLen == 0);
+    CHECK(!UnprotectTunnelData(enc, encLen, L"WG-HOME", dec, decLen));   // Name exakt, nicht nur ohne Gross/klein
+
+    // Veraendertes Chiffrat
+    enc[encLen - 1] = static_cast<BYTE>(enc[encLen - 1] ^ 0x01);
+    CHECK(!UnprotectTunnelData(enc, encLen, L"wg-home", dec, decLen));
+    CHECK(dec == nullptr);
+    enc[encLen - 1] = static_cast<BYTE>(enc[encLen - 1] ^ 0x01);
+    CHECK(!UnprotectTunnelData(enc, encLen / 2, L"wg-home", dec, decLen));   // gekuerzt
+    CHECK(dec == nullptr);
+
+    // Ungueltige Parameter
+    BYTE* out = nullptr;
+    DWORD outLen = 0;
+    SetLastError(0);
+    CHECK(!ProtectTunnelData(plain, 0, L"wg-home", out, outLen));
+    CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!ProtectTunnelData(plain, plainLen, L"", out, outLen));
+    CHECK(!ProtectTunnelData(nullptr, plainLen, L"wg-home", out, outLen));
+    CHECK(!UnprotectTunnelData(enc, encLen, nullptr, out, outLen));
+    CHECK(!UnprotectTunnelData(nullptr, encLen, L"wg-home", out, outLen));
+    CHECK(out == nullptr);
+    LocalFree(enc);
+}
+
+static void TestSecureObject() {
+    // Frisch angelegte Datei im Temp-Ordner: der Benutzer darf schreiben (bzw. ist Besitzer) -> unsicher.
+    wchar_t file[MAX_PATH];
+    MakeTempPath(file, _countof(file), L"acl.ini");
+    const char data[] = "x";
+    CHECK(WriteRawFile(file, data, 1));
+    CHECK(!IsSecureObject(L"C:\\does-not-exist\\wgas-test.ini"));
+    if (RunningOnWine()) {
+        Skipped("Dateirechte (Wine)");
+        DeleteFileW(file);
+        return;
+    }
+    CHECK(!IsSecureObject(file));
+    if (!IsElevatedAdmin()) {
+        // Besitzer "Administratoren" setzen geht nur mit Adminrechten (CI-Runner haben sie).
+        Skipped("Dateirechte mit Besitzer Administratoren (keine Adminrechte)");
+        DeleteFileW(file);
+        return;
+    }
+    const wchar_t kAdminOnly[] = L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
+    CHECK(ApplySddl(file, kAdminOnly));
+    CHECK(IsSecureObject(file));
+    CHECK(ApplySddl(file, L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;WD)"));   // Lesen fuer alle: sicher
+    CHECK(IsSecureObject(file));
+    CHECK(ApplySddl(file, L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FW;;;WD)"));   // Schreiben fuer alle
+    CHECK(!IsSecureObject(file));
+    CHECK(ApplySddl(file, L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x00010000;;;BU)"));   // nur DELETE fuer Benutzer
+    CHECK(!IsSecureObject(file));
+    CHECK(ApplySddl(file, L"O:BUD:P(A;;FA;;;SY)(A;;FA;;;BA)"));   // Besitzer "Benutzer"
+    CHECK(!IsSecureObject(file));
+
+    // ConfigIsSecure: Datenordner und config.ini muessen beide sicher sein.
+    Paths p;
+    ZeroMemory(&p, sizeof p);
+    MakeTempPath(p.dataDir, MAX_PATH, L"acldir");
+    CHECK(CreateSecureDir(p.dataDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+    CHECK(FormatExact(p.cfg, MAX_PATH, L"%ls\\config.ini", p.dataDir));
+    CHECK(WriteRawFile(p.cfg, data, 1));
+    CHECK(ApplySddl(p.cfg, kAdminOnly));
+    wchar_t err[512] = L"";
+    CHECK(ConfigIsSecure(p, err, _countof(err)));
+    CHECK(err[0] == 0);
+    CHECK(ApplySddl(p.cfg, L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FW;;;WD)"));
+    CHECK(!ConfigIsSecure(p, err, _countof(err)));
+    CHECK(wcsstr(err, p.cfg) != nullptr);           // Meldung nennt die Datei
+    CHECK(ApplySddl(p.cfg, kAdminOnly));
+    CHECK(ApplySddl(p.dataDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)"));   // Ordner unsicher
+    err[0] = 0;
+    CHECK(!ConfigIsSecure(p, err, _countof(err)));
+    CHECK(err[0] != 0);
+    DeleteFileW(p.cfg);
+    RemoveDirectoryW(p.dataDir);
+    DeleteFileW(file);
+}
+
+static void TestReadSmallFileStrict() {
+    wchar_t file[MAX_PATH], link[MAX_PATH], sym[MAX_PATH], empty[MAX_PATH], dir[MAX_PATH];
+    MakeTempPath(file, _countof(file), L"read.conf");
+    MakeTempPath(link, _countof(link), L"read-hardlink.conf");
+    MakeTempPath(sym, _countof(sym), L"read-symlink.conf");
+    MakeTempPath(empty, _countof(empty), L"read-empty.conf");
+    MakeTempPath(dir, _countof(dir), L"read-dir");
+    DeleteFileW(link);
+    DeleteFileW(sym);
+    const char data[] = "[Interface]\n";
+    const DWORD n = static_cast<DWORD>(sizeof data - 1);
+    CHECK(WriteRawFile(file, data, n));
+    CHECK(WriteRawFile(empty, data, 0));
+    CHECK(CreateDirectoryW(dir, nullptr));
+
+    BYTE* out = nullptr;
+    DWORD outLen = 0;
+    CHECK(ReadSmallFile(file, 1024, true, out, outLen));
+    CHECK(outLen == n);
+    CHECK(out && outLen == n && std::memcmp(out, data, n) == 0);
+    if (out) { LocalFree(out); out = nullptr; }
+    // Groessengrenzen: leer und zu gross sind ungueltig, genau maxBytes passt
+    CHECK(!ReadSmallFile(file, n - 1, true, out, outLen));
+    CHECK(GetLastError() == ERROR_INVALID_DATA);
+    CHECK(out == nullptr);
+    CHECK(outLen == 0);
+    CHECK(ReadSmallFile(file, n, true, out, outLen));
+    if (out) { LocalFree(out); out = nullptr; }
+    CHECK(!ReadSmallFile(empty, 1024, false, out, outLen));
+    CHECK(GetLastError() == ERROR_INVALID_DATA);
+    CHECK(!ReadSmallFile(dir, 1024, false, out, outLen));
+    CHECK(!ReadSmallFile(L"C:\\does-not-exist\\wgas.conf", 1024, false, out, outLen));
+    CHECK(out == nullptr);
+
+    // Harter Link: dieselbe Datei unter zweitem Namen (z. B. von einem Benutzer auf eine geschuetzte Datei
+    // gesetzt) - strikt abgelehnt, sonst lesbar. Harte Links gehen auf NTFS immer (Temp-Ordner).
+    const bool linked = CreateHardLinkW(link, file, nullptr) != FALSE;
+    CHECK(linked);
+    if (linked) {
+        SetLastError(0);
+        CHECK(!ReadSmallFile(file, 1024, true, out, outLen));
+        CHECK(GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(!ReadSmallFile(link, 1024, true, out, outLen));
+        CHECK(out == nullptr);
+        CHECK(ReadSmallFile(link, 1024, false, out, outLen));
+        if (out) { LocalFree(out); out = nullptr; }
+        DeleteFileW(link);
+        CHECK(ReadSmallFile(file, 1024, true, out, outLen));   // wieder nur ein Link
+        if (out) { LocalFree(out); out = nullptr; }
+    }
+
+    // Symbolischer Link (Reparse-Point): strikt abgelehnt, ohne strict folgt das Lesen dem Ziel.
+    // Anlegen braucht Adminrechte oder den Entwicklermodus.
+    if (RunningOnWine()) {
+        Skipped("Reparse-Points (Wine)");
+    } else if (CreateSymbolicLinkW(sym, file, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+        CHECK(IsReparsePoint(sym));
+        CHECK(!IsReparsePoint(file));
+        SetLastError(0);
+        CHECK(!ReadSmallFile(sym, 1024, true, out, outLen));
+        CHECK(GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(out == nullptr);
+        CHECK(ReadSmallFile(sym, 1024, false, out, outLen));
+        CHECK(outLen == n);
+        if (out) { LocalFree(out); out = nullptr; }
+        DeleteFileW(sym);
+    } else {
+        Skipped("Reparse-Points (symbolischer Link nicht erlaubt)");
+    }
+    RemoveDirectoryW(dir);
+    DeleteFileW(empty);
+    DeleteFileW(file);
+}
+
 int main() {
     // Sprache bewusst NICHT aus Registry/System lesen (InitLanguage): die Tests laufen fest auf Englisch
     // (Voreinstellung in i18n.cpp) und haengen so nicht von der Rechnereinstellung ab.
@@ -1109,6 +1383,12 @@ int main() {
     TestHiddenKeys();
     TestBackupContainer();
     TestBackupCrypto();
+    TestTunnelFilePath();
+    TestSanitizeField();
+    TestNextField();
+    TestDpapi();
+    TestSecureObject();
+    TestReadSmallFileStrict();
     std::printf("%d Parser-Pruefungen, %d Fehler\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }
