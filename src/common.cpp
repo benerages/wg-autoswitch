@@ -43,7 +43,7 @@ bool InitPaths() {
            FormatExact(p.wgExe,   MAX_PATH, L"%ls\\WireGuard\\wireguard.exe", pf);
 }
 
-void FormatBuf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
+void FormatBuf(wchar_t* buf, size_t cap, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...) {
     if (!cap) return;
     buf[0] = 0;
     va_list ap;
@@ -52,7 +52,7 @@ void FormatBuf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
     va_end(ap);
 }
 
-bool FormatExact(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
+bool FormatExact(wchar_t* buf, size_t cap, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...) {
     if (!cap) return false;
     buf[0] = 0;
     va_list ap;
@@ -62,7 +62,7 @@ bool FormatExact(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
     return n >= 0;
 }
 
-void Appendf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
+void Appendf(wchar_t* buf, size_t cap, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...) {
     const size_t used = wcslen(buf);
     if (used + 1 >= cap) return;
     va_list ap;
@@ -1894,6 +1894,14 @@ void AppendN(wchar_t* out, size_t cap, size_t& o, const wchar_t* src, size_t n) 
 
 } // namespace
 
+// Anzahl Zeilen (fuer die Puffergroesse beim Ein-/Ausblenden der Schluessel).
+static size_t ConfLineCount(const wchar_t* text) {
+    size_t n = 1;
+    for (const wchar_t* q = text; *q; ++q)
+        if (*q == L'\n') ++n;
+    return n;
+}
+
 // Ersetzt PrivateKey und die PresharedKeys (nur bei Peers mit PublicKey) durch "(hidden)" und merkt sich die
 // Werte. Rueckgabe: neuer Text (HeapAlloc) oder nullptr.
 wchar_t* HideTunnelKeys(const wchar_t* text, HiddenKeys& k) {
@@ -1908,7 +1916,9 @@ wchar_t* HideTunnelKeys(const wchar_t* text, HiddenKeys& k) {
             if (section + 1 > k.nPeers) k.nPeers = section + 1;
         }
     });
-    const size_t cap = wcslen(text) + 64 * 8 + 1;
+    // Jede Zeile kann hoechstens einen Schluessel enthalten: Platz fuer "(hidden)" je Zeile reicht immer
+    // (frueher fest 512 Zeichen Reserve: viele kurze Schluessel wurden still abgeschnitten).
+    const size_t cap = wcslen(text) + ConfLineCount(text) * _countof(kHiddenKey) + 1;
     wchar_t* out = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, cap * sizeof(wchar_t)));
     if (!out) return nullptr;
     size_t o = 0;
@@ -1943,7 +1953,7 @@ wchar_t* RestoreTunnelKeys(const wchar_t* text, const HiddenKeys& k, bool& unkno
             l.valLen > 0 && l.valLen < kHiddenKeyChars)
             StrCopy(pubs[section], static_cast<size_t>(l.valLen) + 1, l.val);
     });
-    const size_t cap = wcslen(text) + static_cast<size_t>(kHiddenMaxPeers + 1) * kHiddenKeyChars + 1;
+    const size_t cap = wcslen(text) + ConfLineCount(text) * kHiddenKeyChars + 1;   // je Zeile hoechstens ein Schluessel
     wchar_t* out = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, cap * sizeof(wchar_t)));
     if (!out) return nullptr;
     size_t o = 0;

@@ -512,6 +512,17 @@ static void ParseJson(const char* js, const wchar_t* arch, UpdateInfo& u) {
     ParseReleaseJson(js, std::strlen(js), arch, u);
 }
 
+// Verirrtes '}' im assets-Array lief frueher endlos (vom Fuzzer gefunden): muss enden, Rest wird gelesen.
+static void TestReleaseJsonStrayBrace() {
+    const char json[] =
+        "{\"tag_name\": \"v1.6.0\", \"assets\":[ \"x\": \"y\" } , }"
+        " {\"browser_download_url\": \"" REL_BASE "SHA256SUMS.txt\"} ]}";
+    UpdateInfo u;
+    ParseJson(json, L"x64", u);
+    CHECK(StrEq(u.tag, L"v1.6.0"));
+    CHECK(StrEq(u.sumsUrl, kRealSums));
+}
+
 static void TestReleaseJsonValid() {
     const char json[] =
         "{"
@@ -991,6 +1002,20 @@ static void TestHiddenKeys() {
         HeapFree(GetProcessHeap(), 0, back);
     }
 
+    // Viele kurze Schluessel: nichts darf abgeschnitten werden (frueher feste Reserve von 512 Zeichen)
+    {
+        static wchar_t many[2048];
+        StrCopy(many, _countof(many), L"[Interface]\n");
+        for (int i = 0; i < 100; ++i) wcscat_s(many, _countof(many), L"PrivateKey = a\n");
+        HiddenKeys k2;
+        wchar_t* h = HideTunnelKeys(many, k2);
+        CHECK(h != nullptr);
+        if (h) {
+            CHECK(wcslen(h) == wcslen(L"[Interface]\n") + 100 * wcslen(L"PrivateKey = (hidden)\n"));
+            HeapFree(GetProcessHeap(), 0, h);
+        }
+    }
+
     // Neuer Schluessel eingetragen: bleibt, wie er ist
     back = RestoreTunnelKeys(L"[Interface]\nPrivateKey = NEWKEY=\n", k, unknown);
     CHECK(back && !unknown && StrEq(back, L"[Interface]\nPrivateKey = NEWKEY=\n"));
@@ -1370,6 +1395,7 @@ int main() {
     TestParseStatusVersionAndRanges();
     TestParseStatusSwitchNote();
     TestReleaseJsonValid();
+    TestReleaseJsonStrayBrace();
     TestReleaseJsonForeignZipSameArch();
     TestReleaseJsonOnlyForeign();
     TestReleaseJsonForeignSums();
