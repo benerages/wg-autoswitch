@@ -1,7 +1,7 @@
 // test_i18n.cpp - prueft die Uebersetzungstabelle (ohne Windows-APIs).
 //   * Platzhalter (%ls, %lu, %d, ...) muessen in Schluessel, Deutsch und Englisch
 //     in derselben Reihenfolge vorkommen - sonst liest swprintf falsche Argumente.
-//   * Schluessel eindeutig, keine leeren Texte.
+//   * Schluessel eindeutig, keine leeren Texte, de immer nullptr (Schluessel = deutscher Text).
 //   * Abdeckung: Werden Quelldateien uebergeben, muss jeder Schluessel aus T(L"...") in kTrTable
 //     stehen (T() liefert sonst still den deutschen Text). Tabelleneintraege, die nirgends als
 //     T(L"...") vorkommen, werden nur als Warnung gemeldet (manche Schluessel laufen ueber Variablen).
@@ -80,6 +80,8 @@ static int CheckTable() {
             ++fails;
         }
         if (!e.key[0] || !e.en[0] || (e.de && !e.de[0])) { std::printf("FEHLER leer: "); PutW(e.key); std::printf("\n"); ++fails; }
+        // Schluessel = angezeigter deutscher Text; eine abweichende de-Fassung waere eine zweite Konvention.
+        if (e.de) { std::printf("FEHLER de gesetzt (Schluessel muss der deutsche Text sein): "); PutW(e.key); std::printf("\n"); ++fails; }
         for (const TrEntry& o : kTrTable)
             if (&o != &e && std::wcscmp(o.key, e.key) == 0) { std::printf("FEHLER doppelt: "); PutW(e.key); std::printf("\n"); ++fails; break; }
     }

@@ -112,7 +112,7 @@ const wchar_t* ConnName(Connectivity c) {
     switch (c) {
     case Connectivity::None:        return T(L"keine");
     case Connectivity::Local:       return T(L"nur lokal");
-    case Connectivity::Constrained: return T(L"eingeschraenkt (Captive Portal)");
+    case Connectivity::Constrained: return T(L"eingeschränkt (Captive Portal)");
     case Connectivity::Internet:    return L"Internet";
     default:                        return T(L"unbekannt");
     }
@@ -245,17 +245,17 @@ bool CheckKeys(const wchar_t* sec, const wchar_t* secBuf, const wchar_t* const* 
         const int sp = SplitLine(p, key, 64, value);
         if (sp == 0) continue;
         if (sp < 0) {
-            FormatBuf(err, errCap, T(L"Ungueltige Zeile in [%ls] (erwartet: schluessel = wert)."), sec);
+            FormatBuf(err, errCap, T(L"Ungültige Zeile in [%ls] (erwartet: schluessel = wert)."), sec);
             return false;
         }
         int idx = -1;
         for (int i = 0; i < nAllowed; ++i) if (StrIEq(key, allowed[i])) { idx = i; break; }
         if (idx < 0) {
-            FormatBuf(err, errCap, T(L"Unbekannter Schluessel \"%ls\" in [%ls]."), key, sec);
+            FormatBuf(err, errCap, T(L"Unbekannter Schlüssel \"%ls\" in [%ls]."), key, sec);
             return false;
         }
         if (idx < static_cast<int>(_countof(seen)) && seen[idx]) {
-            FormatBuf(err, errCap, T(L"Doppelter Schluessel \"%ls\" in [%ls]."), key, sec);
+            FormatBuf(err, errCap, T(L"Doppelter Schlüssel \"%ls\" in [%ls]."), key, sec);
             return false;
         }
         if (idx < static_cast<int>(_countof(seen))) seen[idx] = true;
@@ -308,7 +308,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
         const DWORD e = GetLastError();
-        if (e == ERROR_ACCESS_DENIED) FormatBuf(err, errCap, T(L"Kein Lesezugriff auf %ls (als Administrator ausfuehren)."), fullPath);
+        if (e == ERROR_ACCESS_DENIED) FormatBuf(err, errCap, T(L"Kein Lesezugriff auf %ls (als Administrator ausführen)."), fullPath);
         else FormatBuf(err, errCap, T(L"%ls nicht gefunden (Fehler %lu)."), fullPath, e);
         return false;
     }
@@ -346,7 +346,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
     wchar_t v[kDnsLen];
     int r = ReadKey(secBuf, L"default_tunnel", v, kNameLen);
     if (r != 1 || !IsValidTunnelName(v)) {
-        FormatBuf(err, errCap, T(L"[general] default_tunnel fehlt oder ist ungueltig (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen, nicht \"none\")."));
+        FormatBuf(err, errCap, T(L"[general] default_tunnel fehlt oder ist ungültig (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen, nicht \"none\")."));
         return done(false);
     }
     c.defaultTunnel = AddTunnel(c, v);
@@ -375,7 +375,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
     // Ersatztunnel (B1): leer oder "none" = keiner. Ob er installiert ist, prueft wgas check (wie bei Regeln).
     if ((r = ReadKey(secBuf, L"fallback_tunnel", v, kNameLen)) != 0 && !(r > 0 && (!v[0] || StrIEq(v, L"none")))) {
         if (r < 0 || !IsValidTunnelName(v)) {
-            FormatBuf(err, errCap, T(L"[general] fallback_tunnel: ungueltiger Tunnelname (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen) oder none."));
+            FormatBuf(err, errCap, T(L"[general] fallback_tunnel: ungültiger Tunnelname (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen) oder none."));
             return done(false);
         }
         c.fallbackTunnel = AddTunnel(c, v);
@@ -405,7 +405,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
             return done(false);
         }
         const wchar_t* rname = sec + 8;
-        if (!IsValidRuleName(rname)) { FormatBuf(err, errCap, T(L"Ungueltiger Regelname [%ls]."), sec); return done(false); }
+        if (!IsValidRuleName(rname)) { FormatBuf(err, errCap, T(L"Ungültiger Regelname [%ls]."), sec); return done(false); }
         for (int i = 0; i < c.ruleCount; ++i) {
             if (StrIEq(c.rules[i].name, rname)) {
                 FormatBuf(err, errCap, T(L"Doppelte Sektion [%ls]."), sec);
@@ -442,7 +442,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
         }
         r = ReadKey(secBuf, L"dns_suffix", v, kDnsLen);
         if (r < 0 || (r > 0 && v[0])) {
-            if (r < 0 || !IsValidDnsSuffix(v)) { FormatBuf(err, errCap, T(L"[%ls] dns_suffix ungueltig (A-Z a-z 0-9 . -)."), sec); return done(false); }
+            if (r < 0 || !IsValidDnsSuffix(v)) { FormatBuf(err, errCap, T(L"[%ls] dns_suffix ungültig (A-Z a-z 0-9 . -)."), sec); return done(false); }
             StrCopy(rule.dnsSuffix, kDnsLen, v);
             rule.hasDns = true;
         }
@@ -458,14 +458,14 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
             return done(false);
         }
         if (!StrIEq(v, L"none")) {
-            if (!IsValidTunnelName(v)) { FormatBuf(err, errCap, T(L"[%ls] tunnel: ungueltiger Name."), sec); return done(false); }
+            if (!IsValidTunnelName(v)) { FormatBuf(err, errCap, T(L"[%ls] tunnel: ungültiger Name."), sec); return done(false); }
             rule.tunnel = AddTunnel(c, v);
             if (rule.tunnel < 0) { FormatBuf(err, errCap, T(L"Mehr als %d Tunnel."), kMaxTunnels); return done(false); }
         }
         if (!RuleStrongEnough(rule)) {
             FormatBuf(err, errCap,
                       rule.tunnel == kNoTunnel
-                          ? T(L"[%ls] tunnel = none braucht gateway_mac UND dns_suffix, ssid oder bssid (eine SSID allein ist faelschbar).")
+                          ? T(L"[%ls] tunnel = none braucht gateway_mac UND dns_suffix, ssid oder bssid (eine SSID allein ist fälschbar).")
                           : T(L"[%ls] braucht mindestens ein Merkmal (type, ssid, bssid, gateway_mac, dns_suffix)."),
                       sec);
             return done(false);
@@ -603,7 +603,7 @@ bool IsSecureObject(const wchar_t* path) {
 
 bool ConfigIsSecure(const Paths& p, wchar_t* err, size_t errCap) {
     if (!IsSecureObject(p.dataDir) || !IsSecureObject(p.cfg)) {
-        FormatBuf(err, errCap, T(L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren duerfen schreiben). Bitte Datei pruefen und als Administrator mit \"wgas setconfig <Datei>\" neu uebernehmen; das setzt auch die Rechte neu."), p.cfg);
+        FormatBuf(err, errCap, T(L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren dürfen schreiben). Bitte Datei prüfen und als Administrator mit «wgas setconfig <Datei>» neu übernehmen; das setzt auch die Rechte neu."), p.cfg);
         return false;
     }
     return true;

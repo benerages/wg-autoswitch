@@ -1,9 +1,9 @@
 #pragma once
 // i18n.h - Zweisprachigkeit (Deutsch/Englisch) ohne Bibliothek.
 //
-// Texte stehen im Code als deutscher Schluessel: T(L"Verbinden"). Die Tabelle in
-// i18n_table.h liefert dazu die angezeigte deutsche (mit Umlauten) und die englische
-// Fassung. Fehlt ein Schluessel, wird er unveraendert angezeigt.
+// Texte stehen im Code als deutscher Schluessel: T(L"Verbinden"). Der Schluessel ist zugleich
+// der angezeigte deutsche Text (mit Umlauten); die Tabelle in i18n_table.h liefert dazu die
+// englische Fassung. Fehlt ein Schluessel, wird er unveraendert angezeigt.
 //
 // Sprache: Benutzerwahl in HKCU\Software\WgAutoSwitch\Language ("de", "en"), sonst die
 // Windows-Anzeigesprache (Deutsch -> de, alles andere -> en). Der Dienst verwendet die
