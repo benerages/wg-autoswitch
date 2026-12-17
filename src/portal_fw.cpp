@@ -25,6 +25,7 @@ constexpr GUID kCondRemotePort = { 0xc35a604d, 0xd22b, 0x4e1a, { 0x91, 0xb4, 0x6
 constexpr GUID kCondAppId      = { 0xd78e1e87, 0x8644, 0x4ea5, { 0x94, 0x37, 0xd8, 0x09, 0xec, 0xef, 0xc9, 0x71 } };
 constexpr GUID kCondFlags      = { 0x632ce23b, 0x5167, 0x435c, { 0x86, 0xd7, 0xe9, 0x03, 0x68, 0x4a, 0xa8, 0x0c } };
 constexpr GUID kCondLocalIf    = { 0x4cd62a49, 0x59c3, 0x4969, { 0xb7, 0xf3, 0xbd, 0xa5, 0xd3, 0x28, 0x90, 0xa4 } };   // IP_LOCAL_INTERFACE
+constexpr GUID kCondUserId     = { 0xaf043a0a, 0xb34d, 0x4f86, { 0x97, 0x9c, 0xc9, 0x03, 0x71, 0xaf, 0x6e, 0x66 } };   // ALE_USER_ID
 // An den ALE-Schichten stehen ICMP-Typ/-Code in den Port-Feldern (FWPM_CONDITION_ICMP_TYPE/_CODE sind dieselben GUIDs).
 constexpr GUID kCondIcmpType   = kCondLocalPort;
 constexpr GUID kCondIcmpCode   = kCondRemotePort;
@@ -40,6 +41,10 @@ constexpr GUID kGuardSubLayer[2] = {
 constexpr UINT32 kSessionDynamic = 0x00000001;   // FWPM_SESSION_FLAG_DYNAMIC
 constexpr UINT32 kAuthnWinNt     = 10;           // RPC_C_AUTHN_WINNT
 constexpr UINT8  kProtoTcp = 6, kProtoUdp = 17, kProtoIcmpV6 = 58;
+// Benutzer fuer die Freigabe von wireguard.exe: nur der Tunneldienst (LocalSystem), wie der Kill-Switch von
+// wireguard-windows (permitWireGuardService). wireguard.exe ist auch die Oberflaeche, die jeder Benutzer starten
+// kann - eine Freigabe nur nach Programmdatei liesse jedes Programm des Benutzers ueber sie ins Netz.
+constexpr wchar_t kSystemOnlySddl[] = L"O:SYD:(A;;GA;;;SY)";
 // FWPM_ACTRL_*: ADD 0x1, ADD_LINK 0x2, BEGIN_READ_TXN 0x4, BEGIN_WRITE_TXN 0x8, OPEN 0x40
 constexpr DWORD kServiceWfpRights = 0x00000001 | 0x00000002 | 0x00000004 | 0x00000008 | 0x00000040;
 constexpr DWORD kLayerRights      = 0x00000002 | 0x00000040;   // ADD_LINK | OPEN
@@ -89,6 +94,12 @@ FWPM_FILTER_CONDITION0 CondBlob(const GUID& key, FWP_BYTE_BLOB* v) {
     c.conditionValue.byteBlob = v;
     return c;
 }
+FWPM_FILTER_CONDITION0 CondSd(const GUID& key, FWP_BYTE_BLOB* v) {
+    FWPM_FILTER_CONDITION0 c = Cond(key);
+    c.conditionValue.type = FWP_SECURITY_DESCRIPTOR_TYPE;
+    c.conditionValue.sd = v;
+    return c;
+}
 FWPM_FILTER_CONDITION0 CondV6(const GUID& key, FWP_BYTE_ARRAY16* v) {
     FWPM_FILTER_CONDITION0 c = Cond(key);
     c.conditionValue.type = FWP_BYTE_ARRAY16_TYPE;
@@ -100,6 +111,47 @@ FWPM_FILTER_CONDITION0 CondV6Mask(const GUID& key, FWP_V6_ADDR_AND_MASK* v) {
     c.conditionValue.type = FWP_V6_ADDR_MASK;
     c.conditionValue.v6AddrMask = v;
     return c;
+}
+
+// Sicherheitsbeschreibung (selbstrelativ) fuer FWPM_CONDITION_ALE_USER_ID: Der Filter passt nur, wenn der
+// Benutzer der Verbindung darauf Zugriff haette.
+struct UserSd {
+    PSECURITY_DESCRIPTOR sd;
+    FWP_BYTE_BLOB        blob;
+};
+DWORD MakeUserSd(const wchar_t* sddl, UserSd& u) {
+    ZeroMemory(&u, sizeof u);
+    ULONG size = 0;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &u.sd, &size)) {
+        u.sd = nullptr;
+        const DWORD e = GetLastError();
+        return e != NO_ERROR ? e : ERROR_INVALID_SECURITY_DESCR;
+    }
+    u.blob.size = size;
+    u.blob.data = static_cast<UINT8*>(u.sd);
+    return NO_ERROR;
+}
+void FreeUserSd(UserSd& u) {
+    if (u.sd) LocalFree(u.sd);
+    ZeroMemory(&u, sizeof u);
+}
+// Nur das Konto dieses Prozesses (im Dienst: NT SERVICE\WgAutoSwitch), nicht jeder Prozess mit derselben
+// Programmdatei: Jeder Benutzer kann wgas.exe starten.
+DWORD MakeSelfUserSd(UserSd& u) {
+    ZeroMemory(&u, sizeof u);
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return GetLastError();
+    alignas(8) BYTE buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD len = 0;
+    DWORD e = GetTokenInformation(tok, TokenUser, buf, sizeof buf, &len) ? NO_ERROR : GetLastError();
+    CloseHandle(tok);
+    if (e != NO_ERROR) return e;
+    LPWSTR sid = nullptr;
+    if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf)->User.Sid, &sid)) return GetLastError();
+    wchar_t sddl[256];
+    e = FormatExact(sddl, _countof(sddl), L"O:SYD:(A;;GA;;;%ls)", sid) ? MakeUserSd(sddl, u) : ERROR_INSUFFICIENT_BUFFER;
+    LocalFree(sid);
+    return e;
 }
 
 // Fuegt Filter hinzu, bis der erste Fehler auftritt (dann bricht die Transaktion ab).
@@ -185,24 +237,26 @@ void AddLoopback(FilterAdder& fa) {
 
 void AddInfra(FilterAdder& fa, DnsServers& dns);
 
-void AddRules(FilterAdder& fa, FWP_BYTE_BLOB* edgeId, FWP_BYTE_BLOB* wgId, FWP_BYTE_BLOB* selfId, DnsServers& dns) {
+void AddRules(FilterAdder& fa, FWP_BYTE_BLOB* edgeId, FWP_BYTE_BLOB* wgId, FWP_BYTE_BLOB* systemSd, FWP_BYTE_BLOB* selfId,
+              FWP_BYTE_BLOB* selfSd, DnsServers& dns) {
     // 1. Loopback
     AddLoopback(fa);
-    // 2./3. Browser der Portal-Anmeldung und wireguard.exe: alle Protokolle und Ports
+    // 2. Browser der Portal-Anmeldung: alle Protokolle und Ports
     {
         FWPM_FILTER_CONDITION0 c = CondBlob(kCondAppId, edgeId);
         fa.AddAll4(&c, 1, kWeightApp, FWP_ACTION_PERMIT);
     }
+    // 3. wireguard.exe als Tunneldienst (SYSTEM): alle Protokolle und Ports
     if (wgId) {
-        FWPM_FILTER_CONDITION0 c = CondBlob(kCondAppId, wgId);
-        fa.AddAll4(&c, 1, kWeightApp, FWP_ACTION_PERMIT);
+        FWPM_FILTER_CONDITION0 c[2] = { CondBlob(kCondAppId, wgId), CondSd(kCondUserId, systemSd) };
+        fa.AddAll4(c, 2, kWeightApp, FWP_ACTION_PERMIT);
     }
-    // 4. wgas.exe selbst: nur TCP zu Port 80 (Konnektivitaetsprobe)
+    // 4. wgas.exe als Dienst (eigenes Konto): nur TCP zu Port 80 (Konnektivitaetsprobe)
     {
-        FWPM_FILTER_CONDITION0 c[3] = { CondBlob(kCondAppId, selfId), CondU8(kCondProtocol, kProtoTcp),
-                                        CondU16(kCondRemotePort, 80) };
-        fa.Add(kLayerConnectV4, c, 3, kWeightProbe, FWP_ACTION_PERMIT);
-        fa.Add(kLayerConnectV6, c, 3, kWeightProbe, FWP_ACTION_PERMIT);
+        FWPM_FILTER_CONDITION0 c[4] = { CondBlob(kCondAppId, selfId), CondSd(kCondUserId, selfSd),
+                                        CondU8(kCondProtocol, kProtoTcp), CondU16(kCondRemotePort, 80) };
+        fa.Add(kLayerConnectV4, c, 4, kWeightProbe, FWP_ACTION_PERMIT);
+        fa.Add(kLayerConnectV6, c, 4, kWeightProbe, FWP_ACTION_PERMIT);
     }
     // 5.-7. DHCP, DNS, IPv6-Nachbarerkennung
     AddInfra(fa, dns);
@@ -353,8 +407,13 @@ DWORD PortalFwStart(const wchar_t* browserPath, const wchar_t* wgExe) {
     FWP_BYTE_BLOB* edgeId = nullptr;
     FWP_BYTE_BLOB* wgId = nullptr;
     FWP_BYTE_BLOB* selfId = nullptr;
+    UserSd systemSd, selfSd;
+    ZeroMemory(&systemSd, sizeof systemSd);
+    ZeroMemory(&selfSd, sizeof selfSd);
     DWORD e = FwpmGetAppIdFromFileName0(browserPath, &edgeId);
     if (e == NO_ERROR) e = FwpmGetAppIdFromFileName0(self, &selfId);
+    if (e == NO_ERROR) e = MakeUserSd(kSystemOnlySddl, systemSd);
+    if (e == NO_ERROR) e = MakeSelfUserSd(selfSd);
     if (e == NO_ERROR && wgExe && FileExists(wgExe) && FwpmGetAppIdFromFileName0(wgExe, &wgId) != NO_ERROR) wgId = nullptr;
 
     DnsServers dns = {};
@@ -379,7 +438,7 @@ DWORD PortalFwStart(const wchar_t* browserPath, const wchar_t* wgExe) {
         sl.weight = 0xFFFF;
         e = FwpmSubLayerAdd0(engine, &sl, nullptr);
         FilterAdder fa = { engine, e, &kSubLayer, L"WG-AutoSwitch portal sign-in" };
-        if (e == NO_ERROR) AddRules(fa, edgeId, wgId, selfId, dns);
+        if (e == NO_ERROR) AddRules(fa, edgeId, wgId, &systemSd.blob, selfId, &selfSd.blob, dns);
         e = fa.err;
         if (e == NO_ERROR) e = FwpmTransactionCommit0(engine);
         if (e != NO_ERROR) FwpmTransactionAbort0(engine);
@@ -387,6 +446,8 @@ DWORD PortalFwStart(const wchar_t* browserPath, const wchar_t* wgExe) {
     if (edgeId) FwpmFreeMemory0(reinterpret_cast<void**>(&edgeId));
     if (wgId) FwpmFreeMemory0(reinterpret_cast<void**>(&wgId));
     if (selfId) FwpmFreeMemory0(reinterpret_cast<void**>(&selfId));
+    FreeUserSd(systemSd);
+    FreeUserSd(selfSd);
     if (e != NO_ERROR) {
         if (engine) FwpmEngineClose0(engine);
         return e;
@@ -414,28 +475,24 @@ struct GuardSig {
 };
 GuardSig g_guardSig;
 
-void AddGuardRules(FilterAdder& fa, FWP_BYTE_BLOB* wgId, FWP_BYTE_BLOB* selfId, UINT64* luid, DnsServers& dns) {
+// Keine Freigabe fuer wgas.exe: Der Dienst baut selbst keine Verbindungen auf, solange die Sperre aktiv ist
+// (die Internet-Probe laeuft nur waehrend der Portal-Anmeldung, und dann ist die Sperre nie aktiv).
+void AddGuardRules(FilterAdder& fa, FWP_BYTE_BLOB* wgId, FWP_BYTE_BLOB* systemSd, UINT64* luid, DnsServers& dns) {
     // 1. Loopback (15)
     AddLoopback(fa);
-    // 2. wireguard.exe, alle Protokolle und Richtungen (14): Handshake und Daten zum Endpunkt
+    // 2. wireguard.exe als Tunneldienst (SYSTEM), alle Protokolle und Richtungen (14): Handshake und Daten zum Endpunkt
     {
-        FWPM_FILTER_CONDITION0 c = CondBlob(kCondAppId, wgId);
-        fa.AddAll4(&c, 1, kWeightApp, FWP_ACTION_PERMIT);
+        FWPM_FILTER_CONDITION0 c[2] = { CondBlob(kCondAppId, wgId), CondSd(kCondUserId, systemSd) };
+        fa.AddAll4(c, 2, kWeightApp, FWP_ACTION_PERMIT);
     }
     // 3. Alles ueber den laufenden Tunnel-Adapter (14)
     if (luid) {
         FWPM_FILTER_CONDITION0 c = CondU64(kCondLocalIf, luid);
         fa.AddAll4(&c, 1, kWeightApp, FWP_ACTION_PERMIT);
     }
-    // 4. wgas.exe selbst, nur ausgehend (13)
-    {
-        FWPM_FILTER_CONDITION0 c = CondBlob(kCondAppId, selfId);
-        fa.Add(kLayerConnectV4, &c, 1, kWeightProbe, FWP_ACTION_PERMIT);
-        fa.Add(kLayerConnectV6, &c, 1, kWeightProbe, FWP_ACTION_PERMIT);
-    }
-    // 5.-7. DHCP, DNS zu den DNS-Servern des Netzes, IPv6-Nachbarerkennung (12)
+    // 4.-6. DHCP, DNS zu den DNS-Servern des Netzes, IPv6-Nachbarerkennung (12)
     AddInfra(fa, dns);
-    // 8. Alles andere sperren (0)
+    // 7. Alles andere sperren (0)
     fa.AddAll4(nullptr, 0, kWeightBlock, FWP_ACTION_BLOCK);
 }
 
@@ -464,16 +521,11 @@ DWORD GuardFwApply(const wchar_t* wgExe, UINT64 tunnelLuid) {
         GuardClose(g_guardEngine);
         return ERROR_FILE_NOT_FOUND;
     }
-    wchar_t self[MAX_PATH];
-    const DWORD sn = GetModuleFileNameW(nullptr, self, MAX_PATH);
-    if (sn == 0 || sn >= MAX_PATH) {
-        GuardClose(g_guardEngine);
-        return ERROR_FILENAME_EXCED_RANGE;
-    }
     FWP_BYTE_BLOB* wgId = nullptr;
-    FWP_BYTE_BLOB* selfId = nullptr;
+    UserSd systemSd;
+    ZeroMemory(&systemSd, sizeof systemSd);
     DWORD e = FwpmGetAppIdFromFileName0(wgExe, &wgId);
-    if (e == NO_ERROR) e = FwpmGetAppIdFromFileName0(self, &selfId);
+    if (e == NO_ERROR) e = MakeUserSd(kSystemOnlySddl, systemSd);
 
     const int slot = g_guardEngine ? 1 - g_guardSlot : 0;
     HANDLE engine = nullptr;
@@ -496,13 +548,13 @@ DWORD GuardFwApply(const wchar_t* wgExe, UINT64 tunnelLuid) {
         e = FwpmSubLayerAdd0(engine, &sl, nullptr);
         FilterAdder fa = { engine, e, &kGuardSubLayer[slot], L"WG-AutoSwitch leak protection" };
         UINT64 luid = tunnelLuid;
-        if (e == NO_ERROR) AddGuardRules(fa, wgId, selfId, luid ? &luid : nullptr, sig.dns);
+        if (e == NO_ERROR) AddGuardRules(fa, wgId, &systemSd.blob, luid ? &luid : nullptr, sig.dns);
         e = fa.err;
         if (e == NO_ERROR) e = FwpmTransactionCommit0(engine);
         if (e != NO_ERROR) FwpmTransactionAbort0(engine);
     }
     if (wgId) FwpmFreeMemory0(reinterpret_cast<void**>(&wgId));
-    if (selfId) FwpmFreeMemory0(reinterpret_cast<void**>(&selfId));
+    FreeUserSd(systemSd);
     if (e != NO_ERROR) {
         // Fehler: kein Satz bleibt aktiv, auch der alte nicht (er passt nicht mehr zum Zustand und koennte
         // den Tunnel selbst sperren). Der Aufrufer protokolliert und schaltet ohne Schutz weiter.
