@@ -252,6 +252,8 @@ void PulseState() {
     if (g_stateEv[next]) SetEvent(g_stateEv[next]);
 }
 
+// Nur EcoQoS (effiziente Kerne, niedriger Takt), keine Hintergrund-Prioritaet (PROCESS_MODE_BACKGROUND_BEGIN):
+// Unter Last kaemen Umschalten und Sperre sonst erst spaet zum Zug - gerade dann, wenn es auf Sekunden ankommt.
 void EnterLowPowerMode() {
     PROCESS_POWER_THROTTLING_STATE p;
     ZeroMemory(&p, sizeof p);
@@ -262,7 +264,6 @@ void EnterLowPowerMode() {
 #endif
     p.StateMask = p.ControlMask;
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &p, sizeof p);
-    SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
 }
 
 void RefreshWireGuardLuids() {
