@@ -404,8 +404,8 @@ void BuildFlyState(FlyState& s) {
         s.actionCmd = 5;
     } else {
         const TunInfo* run = RunningTunnel();
-        const bool paused = StrEq(g_m.mode, L"paused");
-        const bool manual = StrEq(g_m.mode, L"manual");
+        const bool paused = StrEq(g_m.mode, kModePaused);
+        const bool manual = StrEq(g_m.mode, kModeManual);
         // Ein Tunnel ist vorgesehen, laeuft aber nicht (Start fehlgeschlagen, Wiederholung steht aus, ...).
         const bool unprotected = !run && !paused && !manual && !g_m.captive && g_m.target[0];
         const TunInfo* target = g_m.target[0] ? FindTun(g_m.target) : nullptr;
@@ -499,6 +499,11 @@ void BuildFlyState(FlyState& s) {
                 StrCopy(s.action, _countof(s.action), unprotected ? T(L"Verbinden") : T(L"Trotzdem verbinden"));
                 s.actionCmd = 2;
             }
+        }
+        // Schutz vor Datenlecks noetig, aber nicht setzbar: "Geschuetzt" nicht ohne Warnung stehen lassen.
+        if (g_m.guardFailed && run && !paused) {
+            s.card = fc::Orange;
+            StrCopy(s.reason, _countof(s.reason), T(L"Schutz vor Datenlecks ausgefallen – Datenverkehr ausserhalb des Tunnels wird nicht blockiert."));
         }
         // Captive Portal: Anmeldung, bei der nur der Browser kurz Netzzugang erhaelt (ersetzt "Trennen" usw.).
         if (PortalLoginActive()) {

@@ -43,7 +43,9 @@ constexpr wchar_t kEvtKey[] = L"SYSTEM\\CurrentControlSet\\Services\\EventLog\\A
 constexpr DWORD    kCtrlReload   = 128;                          // benutzerdefinierter Steuercode
 constexpr LONGLONG kRetryMs[3]   = { 30000, 120000, 600000 };    // Backoff: 30 s, 2 min, 10 min
 constexpr LONGLONG kPipeIdleMs   = 5000;                         // Zeitlimit je Pipe-Verbindung
+constexpr LONGLONG kPipeRetryMs  = 10000;                        // Pipe nicht anlegbar (Name belegt): erneut versuchen
 constexpr DWORD    kAdminLockMs  = 30000;                        // Warten auf andere Admin-Aktion
+constexpr ULONGLONG kKnownMaxAgeMs = 10000;                      // Statusabfrage: Dienstliste hoechstens so alt
 
 Config       g_cfg;
 Snapshot     g_snap;
@@ -166,12 +168,16 @@ struct SvcState {
     bool      lastPortal;                // Windows meldet Captive Portal (fuer PORTAL im Status)
     CaptiveEpisode captive;              // begrenzte Wartezeit je Netz (H3)
     bool      tunListOk;                 // letzte Dienstliste vollstaendig (L27)
+    ULONGLONG knownAt;                   // GetTickCount64 der letzten Dienstliste (g_known); 0 = neu lesen
     int       retryStage;
     bool      manual;                    // Benutzer hat manuell geschaltet
     wchar_t   manualTunnel[kNameLen];    // "" = manuell getrennt
     unsigned long long manualFp;         // gilt bis sich dieses Netz aendert
+    bool      manualFpPending;           // Netz beim Schalten unbekannt: naechstes bekanntes Netz uebernehmen
     // zuletzt bewertet (fuer "status")
     unsigned long long lastFp;
+    bool         lastFpValid;            // lastFp stammt aus einer gelungenen Netzabfrage
+    ULONGLONG    switchT0;               // GetTickCount64 des ausloesenden Netzereignisses; 0 = keins offen
     Connectivity lastConn;
     Decision     lastDecision;
     wchar_t      lastTarget[kNameLen];
@@ -196,6 +202,7 @@ struct SvcState {
     wchar_t   healthEventTunnel[kNameLen];
     bool      fallbackActive;            // Ersatztunnel statt des Tunnels aus den Regeln
     unsigned long long fallbackFp;       // gilt bis sich dieses Netz aendert (wie manualFp)
+    bool      fallbackFpPending;         // wie manualFpPending
     wchar_t   fallbackFrom[kNameLen];    // ausgefallener Tunnel (Protokoll, WHY)
     // Schutz vor Datenlecks (B2). Sicht der Sperre auf den Soll-Zustand; gesetzt von Evaluate, der
     // Vorpruefung bei Netzereignissen, manuellem Schalten und Neustarts. GuardSync leitet daraus ab.
@@ -209,10 +216,10 @@ struct SvcState {
     unsigned long long guardCapFp;
     int       guardLuidTries;            // strict: Tunnel-Adapter (LUID) noch nicht gefunden, erneute Versuche
     bool      guardErrLogged;            // Fehler beim Setzen schon protokolliert (einmal je Fehlerphase)
+    unsigned long long guardBeforeFp;    // Netz des letzten GuardBefore (Vorpruefung: nichts Neues -> nichts tun)
     unsigned  guardSeq;                  // GUARD: zaehlt Ereignisse
     int       guardEvent;                // GuardEvent (common.h)
 };
-enum PortalReason : int { kPortalEndInternet = 1, kPortalEndTimeout = 2, kPortalEndCancel = 3, kPortalEndNetwork = 4 };
 SvcState g_st;
 
 // Auch aus CtrlHandler (Thread des SCM) aufgerufen: g_ss und der Zaehler nur unter dieser Sperre.
@@ -248,6 +255,8 @@ void PulseState() {
     if (g_stateEv[next]) SetEvent(g_stateEv[next]);
 }
 
+// Nur EcoQoS (effiziente Kerne, niedriger Takt), keine Hintergrund-Prioritaet (PROCESS_MODE_BACKGROUND_BEGIN):
+// Unter Last kaemen Umschalten und Sperre sonst erst spaet zum Zug - gerade dann, wenn es auf Sekunden ankommt.
 void EnterLowPowerMode() {
     PROCESS_POWER_THROTTLING_STATE p;
     ZeroMemory(&p, sizeof p);
@@ -258,7 +267,6 @@ void EnterLowPowerMode() {
 #endif
     p.StateMask = p.ControlMask;
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &p, sizeof p);
-    SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
 }
 
 void RefreshWireGuardLuids() {
@@ -275,16 +283,19 @@ void RefreshWireGuardLuids() {
 }
 
 // Setzt den Soll-Zustand: hoechstens ein Tunnel aktiv. Protokolliert nur echte Wechsel (F9).
-// want == nullptr oder "" -> alle Tunnel aus.
-DWORD ApplyTunnel(SvcState& st, const wchar_t* want, const wchar_t* why) {
+// want == nullptr oder "" -> alle Tunnel aus. t0: Zeitpunkt des Ausloesers (Netzereignis, Anfrage) fuer die
+// Schaltdauer im Protokoll; 0 = ab jetzt. Rueckgabe: Fehler beim Schalten selbst. Eine unvollstaendige
+// Dienstliste ist KEIN Schaltfehler (der Soll-Tunnel kann laufen); sie steht in st.tunListOk (Wiederholung).
+DWORD ApplyTunnel(SvcState& st, const wchar_t* want, const wchar_t* why, ULONGLONG t0 = 0) {
+    if (!t0) t0 = GetTickCount64();
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
     if (!scm) return GetLastError();
-    // L27: Unvollstaendige Dienstliste ist ein Fehler (Protokoll + Wiederholung). Der gewuenschte
+    // L27: Unvollstaendige Dienstliste: Protokoll + Wiederholung durch den Aufrufer. Der gewuenschte
     // Tunnel wird trotzdem geschaltet: Schutz geht vor; nicht gelistete Tunnel bleiben unberuehrt.
-    DWORD enumErr = NO_ERROR;
     st.tunListOk = EnumTunnels(scm, &g_cfg, g_known);
+    st.knownAt = GetTickCount64();
     if (!st.tunListOk) {
-        enumErr = GetLastError();
+        DWORD enumErr = GetLastError();
         if (enumErr == NO_ERROR) enumErr = ERROR_NOT_ENOUGH_MEMORY;
         Log(EVENTLOG_WARNING_TYPE, T(L"Liste der Tunnel-Dienste unvollstaendig (Fehler %lu)."), enumErr);
     }
@@ -325,10 +336,12 @@ DWORD ApplyTunnel(SvcState& st, const wchar_t* want, const wchar_t* why) {
         else if (s != TState::Running) {
             // M23: StartTunnel wartet begrenzt auf RUNNING und meldet sonst den Fehler des Dienstes.
             err = StartTunnel(scm, want);
-            if (err == NO_ERROR) Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" eingeschaltet. %ls"), want, why);
+            if (err == NO_ERROR) {
+                const ULONGLONG ms = GetTickCount64() - t0;
+                Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" eingeschaltet. %ls Schaltdauer: %llu ms."), want, why, ms);
+            }
         }
     }
-    if (err == NO_ERROR) err = enumErr;
     RefreshWireGuardLuids();
     g_applyingTunnel.Store(0);
     CloseServiceHandle(scm);
@@ -477,9 +490,12 @@ void GuardSync(SvcState& st) {
         } else {
             // Eine Sperre ohne Tunnel-Freigabe wuerde auch den laufenden Tunnel blockieren: fail-open.
             if (was) GuardFwStop();
-            if (!st.guardErrLogged)
+            if (!st.guardErrLogged) {
                 Log(EVENTLOG_WARNING_TYPE, T(L"Schutz vor Datenlecks: Adapter des Tunnels \"%ls\" nicht gefunden. Sperre aufgehoben, der Tunnel laeuft ohne sie weiter."),
                     st.guardTarget);
+                ++st.guardSeq;   // Oberflaeche: Hinweis, dass der Schutz ausgefallen ist (auch bei strict)
+                st.guardEvent = kGuardFailed;
+            }
             st.guardErrLogged = true;
             return;
         }
@@ -488,9 +504,12 @@ void GuardSync(SvcState& st) {
     }
     const DWORD e = GuardFwApply(g_paths.wgExe, luid);
     if (e != NO_ERROR) {   // GuardFwApply hat dann keinen Filtersatz aktiv gelassen
-        if (!st.guardErrLogged)
+        if (!st.guardErrLogged) {
             Log(EVENTLOG_WARNING_TYPE, T(L"Schutz vor Datenlecks: Firewall-Regeln konnten nicht gesetzt werden (Fehler 0x%08lX). Es wird ohne Sperre weiter geschaltet.%ls"),
                 e, e == ERROR_ACCESS_DENIED ? T(L" Abhilfe: \"wgas install\" als Administrator erneut ausfuehren.") : L"");
+            ++st.guardSeq;
+            st.guardEvent = kGuardFailed;
+        }
         st.guardErrLogged = true;
         return;
     }
@@ -522,6 +541,7 @@ void GuardSwitchStart(SvcState& st, unsigned long long fp) {
 
 // Vor dem Schalten: Sicht der Sperre setzen und - falls der Soll-Tunnel erst startet - sperren.
 void GuardBefore(SvcState& st, const wchar_t* target, bool untrusted, unsigned long long fp) {
+    st.guardBeforeFp = fp;
     StrCopy(st.guardTarget, kNameLen, target);
     st.guardUntrusted = untrusted;
     st.guardTunnelUp = TunnelRunning(target);
@@ -564,7 +584,9 @@ void GuardTimer(SvcState& st) {
 void GuardPreCheck(SvcState& st) {
     if (g_cfg.leakMode == LeakMode::Off || st.pausedUntil || st.portalActive || st.portalEndPending) return;
     static Snapshot snap;   // eigener Puffer: g_snap gehoert zur letzten Bewertung (Status)
-    const bool ok = CollectInterfaces(&g_cfg, snap);
+    // Gateway-MAC nur aus dem Nachbar-Cache: keine blockierende ARP/ND-Aufloesung je Netzereignis. Fehlt sie, gilt
+    // das Netz als unbekannt (Standardtunnel) - das verschaerft hoechstens; Evaluate entscheidet danach genau.
+    const bool ok = CollectInterfaces(&g_cfg, snap, false);
     const Connectivity conn = QueryConnectivity();
     const int n = ok ? snap.n : 0;
     const unsigned long long fp = NetFingerprint(snap.ifs, n);
@@ -572,11 +594,18 @@ void GuardPreCheck(SvcState& st) {
     const Decision d = Decide(g_cfg, snap.ifs, n, conn, known, fp == st.captive.fp && st.captive.expired);
     if (d.tunnel < 0) return;
     // Soll wie in Evaluate: manuelle Wahl und Ersatztunnel gelten nur im selben Netz.
-    const bool useManual = st.manual && known && fp == st.manualFp;
-    const bool useFallback = !useManual && st.fallbackActive && known && fp == st.fallbackFp && g_cfg.fallbackTunnel >= 0;
+    // Pending: Das Netz beim Schalten war unbekannt; Evaluate uebernimmt das naechste bekannte (also dieses).
+    const bool useManual = st.manual && known && (st.manualFpPending || fp == st.manualFp);
+    const bool useFallback = !useManual && st.fallbackActive && known && (st.fallbackFpPending || fp == st.fallbackFp) &&
+                             g_cfg.fallbackTunnel >= 0;
     const wchar_t* target = useManual ? st.manualTunnel
                           : useFallback ? g_cfg.tunnels[g_cfg.fallbackTunnel] : g_cfg.tunnels[d.tunnel];
     if (!target[0]) return;   // manuell getrennt
+    // Nichts Neues: Sperre fuer dieses Netz und diesen Tunnel steht schon. Laeuft der Tunnel schon, sperrt switching
+    // nicht, und strict behaelt eine bestehende Sperre samt Freigabe (Evaluate gleicht nach der Entprellung an).
+    const bool blockSet = GuardFwActive() && st.guardUntrusted && StrIEq(target, st.guardTarget);
+    if (blockSet && fp == st.guardBeforeFp) return;
+    if ((g_cfg.leakMode == LeakMode::Switching || blockSet) && TunnelRunning(target)) return;
     const bool was = GuardFwActive();
     const unsigned seq = st.guardSeq;
     GuardBefore(st, target, true, fp);
@@ -619,7 +648,11 @@ void Evaluate(SvcState& st, bool fromRetry) {
     const Connectivity conn = QueryConnectivity();
     const unsigned long long fp = NetFingerprint(g_snap.ifs, ok ? g_snap.n : 0);
     st.lastFp = fp;
+    st.lastFpValid = ok;   // sonst ist fp nur der Fingerabdruck "kein Netz" und taugt nicht als Bezug
     st.lastConn = conn;
+    // Schaltdauer: ab dem ersten Netzereignis seit der letzten Bewertung (sonst ab jetzt)
+    const ULONGLONG t0 = st.switchT0;
+    st.switchT0 = 0;
     Describe(g_cfg, g_snap, conn, st.lastWhy, _countof(st.lastWhy));
 
     // H3: Captive Portal. Windows-Meldung unabhaengig vom Modus merken; mit "wait" den Tunnel
@@ -644,6 +677,16 @@ void Evaluate(SvcState& st, bool fromRetry) {
 
     // Manuelle Wahl gilt bis zum naechsten echten Netzwechsel; bei unklarem Zustand gewinnt Fail-safe.
     const bool stateKnown = ok && st.cfgValid;
+    // Manuelle Wahl bzw. Ersatztunnel ohne gueltigen Netzbezug (Netzabfrage beim Schalten gescheitert): das erste
+    // bekannte Netz uebernehmen statt zu vergleichen - sonst hiesse das falsch "Netzwechsel".
+    if (st.manual && stateKnown && st.manualFpPending) {
+        st.manualFp = fp;
+        st.manualFpPending = false;
+    }
+    if (st.fallbackActive && stateKnown && st.fallbackFpPending) {
+        st.fallbackFp = fp;
+        st.fallbackFpPending = false;
+    }
     if (st.manual && stateKnown && fp != st.manualFp) {
         st.manual = false;
         Log(EVENTLOG_INFORMATION_TYPE, T(L"Netzwechsel: manuelle Wahl aufgehoben, Automatik entscheidet wieder."));
@@ -685,21 +728,23 @@ void Evaluate(SvcState& st, bool fromRetry) {
     // B2: vor dem Schalten sperren, wenn der Soll-Tunnel erst noch startet (bzw. strict: immer im fremden Netz).
     GuardBefore(st, target, d.tunnel >= 0, fp);
     const DWORD err = ApplyTunnel(st, target, st.portalActive ? T(L"Portal-Anmeldung")
-                                              : useManual ? T(L"(manuell)") : st.lastWhy);
+                                              : useManual ? T(L"(manuell)") : st.lastWhy, t0);
     // Ende-Reihenfolge: erst Zieltunnel gestartet (wireguard.exe ist freigegeben), dann Filter weg.
     if (st.portalEndPending) PortalFinish(st);
     GuardAfter(st);   // nach PortalFinish: Portal-Filter und Sperre nie gleichzeitig
     if (err == NO_ERROR) HealthFollow(st, target, useManual);
     else HealthStop(st);   // Startfehler: Wiederholungen unten (g_tmRetry), danach erneut HealthFollow
     PulseState();
-    if (err == NO_ERROR) { st.retryStage = 0; return; }
+    if (err == NO_ERROR && st.tunListOk) { st.retryStage = 0; return; }
+    // Wiederholen bei Startfehler und bei unvollstaendiger Dienstliste (nicht gelistete Tunnel koennten noch laufen);
+    // gemeldet als Startfehler wird nur ein echter.
     if (st.retryStage < 3) {
-        if (st.retryStage == 0)
+        if (st.retryStage == 0 && err != NO_ERROR)
             Log(EVENTLOG_ERROR_TYPE, T(L"Tunnel \"%ls\" konnte nicht gestartet werden (Fehler %lu). Neue Versuche nach 30 s, 2 min, 10 min. %ls"),
                 target, err, st.lastWhy);
         ArmTimer(g_tmRetry, kRetryMs[st.retryStage]);
         ++st.retryStage;
-    } else {
+    } else if (err != NO_ERROR) {
         Log(EVENTLOG_ERROR_TYPE, T(L"Tunnel \"%ls\" weiterhin nicht startbar (Fehler %lu). Naechster Versuch beim naechsten Netzwechsel."),
             target, err);
     }
@@ -723,12 +768,12 @@ void LoadState(SvcState& st) {
     st.cfgValid = ok;
 }
 
-// false: Zeitgeber nicht gesetzt -> Pause nicht aktiv (GetLastError()).
-bool SetPause(SvcState& st, unsigned minutes) {
+// false: Zeitgeber nicht gesetzt -> Pause nicht aktiv (GetLastError()). who: anfragender Benutzer (Protokoll).
+bool SetPause(SvcState& st, unsigned minutes, const wchar_t* who) {
     if (minutes == 0) {
         FallbackClear(st);   // Fortsetzen ist eine Benutzeraktion
         CancelWaitableTimer(g_tmPause);
-        if (st.pausedUntil) Log(EVENTLOG_INFORMATION_TYPE, T(L"Pause aufgehoben."));
+        if (st.pausedUntil) Log(EVENTLOG_INFORMATION_TYPE, T(L"Pause aufgehoben. Benutzer: %ls"), who);
         st.pausedUntil = 0;
         return true;
     }
@@ -751,7 +796,7 @@ bool SetPause(SvcState& st, unsigned minutes) {
     GuardSync(st);       // Pause hebt die Sperre immer auf
     wchar_t t[32];
     FormatLocalTime(st.pausedUntil, t, _countof(t));
-    Log(EVENTLOG_INFORMATION_TYPE, T(L"Automatik pausiert bis %ls."), t);
+    Log(EVENTLOG_INFORMATION_TYPE, T(L"Automatik pausiert bis %ls. Benutzer: %ls"), t, who);
     return true;
 }
 
@@ -767,7 +812,7 @@ void PortalEnd(SvcState& st, int reason) {
 
 // Pipe "portal\tstart[\t<Browser>]": Filter -> Zeitlimit -> Tunnel aus -> Antwort "OK\t<Browser-Pfad>".
 // <Browser> ist der Standardbrowser des Benutzers; ResolvePortalBrowser prueft ihn und nimmt sonst Edge.
-void PortalStart(SvcState& st, const wchar_t* requested, wchar_t* rsp, size_t cap) {
+void PortalStart(SvcState& st, const wchar_t* requested, const wchar_t* who, wchar_t* rsp, size_t cap) {
     if (st.portalActive) { FormatBuf(rsp, cap, L"OK\t%ls", st.browserPath); return; }   // idempotent
     wchar_t edge[MAX_PATH];
     if (!ResolvePortalBrowser(requested, edge, _countof(edge))) {
@@ -807,7 +852,7 @@ void PortalStart(SvcState& st, const wchar_t* requested, wchar_t* rsp, size_t ca
         FormatBuf(rsp, cap, T(L"ERR\tPortal-Anmeldung konnte nicht gestartet werden (Zeitgeber, Fehler %lu). Bitte erneut versuchen."), te);
         return;
     }
-    if (st.pausedUntil) SetPause(st, 0);   // Pause wuerde Neubewertungen und damit das Ende blockieren
+    if (st.pausedUntil) SetPause(st, 0, who);   // Pause wuerde Neubewertungen und damit das Ende blockieren
     FallbackClear(st);
     st.portalActive = true;
     st.portalEndPending = 0;
@@ -961,6 +1006,7 @@ void HealthTick(SvcState& st) {
             name, fb);
         st.fallbackActive = true;
         st.fallbackFp = st.lastFp;
+        st.fallbackFpPending = !st.lastFpValid;
         StrCopy(st.fallbackFrom, kNameLen, name);
         HealthRaise(st, kHealthFallback, fb);
         HealthStop(st);
@@ -1059,15 +1105,51 @@ void PipeStartWrite() {
         PipeReset();
 }
 
+// Benutzer der laufenden Pipe-Anfrage fuer das Protokoll: "DOMAENE\Benutzer", sonst die SID, sonst "?". Nie ein
+// Grund, die Anfrage abzulehnen. Die Clients verbinden mit SECURITY_IDENTIFICATION: Das genuegt, um das Token zu
+// lesen, und der Dienst kann damit nichts im Namen des Benutzers tun. Nur fuer Schaltbefehle, nicht fuer "status"
+// (LookupAccountSid kann bei Domaenenkonten kurz dauern).
+void PipeClientUser(wchar_t* out, size_t cap) {
+    StrCopy(out, cap, L"?");
+    if (g_pipe.h == INVALID_HANDLE_VALUE || !ImpersonateNamedPipeClient(g_pipe.h)) return;
+    HANDLE tok = nullptr;
+    const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok);
+    // Sofort zurueck zur eigenen Identitaet. Scheitert das, darf der Dienst-Thread keinesfalls als Benutzer
+    // weiterlaufen: Prozess beenden (der SCM startet den Dienst neu).
+    if (!RevertToSelf()) TerminateProcess(GetCurrentProcess(), ERROR_BAD_IMPERSONATION_LEVEL);
+    if (!opened) return;
+    alignas(8) BYTE buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD len = 0;
+    const bool haveUser = GetTokenInformation(tok, TokenUser, buf, sizeof buf, &len) != FALSE;
+    CloseHandle(tok);
+    if (!haveUser) return;
+    PSID sid = reinterpret_cast<TOKEN_USER*>(buf)->User.Sid;
+    wchar_t name[128], dom[128];
+    DWORD cn = static_cast<DWORD>(_countof(name)), cd = static_cast<DWORD>(_countof(dom));
+    SID_NAME_USE use;
+    if (LookupAccountSidW(nullptr, sid, name, &cn, dom, &cd, &use)) {
+        if (dom[0]) FormatBuf(out, cap, L"%ls\\%ls", dom, name);
+        else        StrCopy(out, cap, name);
+        return;
+    }
+    LPWSTR s = nullptr;
+    if (ConvertSidToStringSidW(sid, &s)) {
+        StrCopy(out, cap, s);
+        LocalFree(s);
+    }
+}
+
 // Statusantwort: Tab-getrennte Zeilen (Format siehe common.cpp, ParseStatus).
 void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     out[0] = 0;
-    const wchar_t* mode = st.pausedUntil ? L"paused" : st.manual ? L"manual" : L"auto";
+    const wchar_t* mode = st.pausedUntil ? kModePaused : st.manual ? kModeManual : kModeAuto;
     wchar_t f1[kDnsLen], f2[kDnsLen], f3[kDnsLen];
-    Appendf(out, cap, L"V\t2\nSEQ\t%llu\nVER\t%ls\nSVC\t%ls\t%llu\t%ls\n", g_stateSeq, WGAS_VERSION_WSTR, mode, st.pausedUntil,
-            st.manual ? st.manualTunnel : L"");
-    SanitizeField(st.cfgErr, f1, _countof(f1));
-    Appendf(out, cap, L"CFG\t%d\t%ls\n", st.cfgValid ? 1 : 0, f1);
+    // Eigene Puffer in voller Groesse: f1 (kDnsLen) wuerde Hinweise am Ende abschneiden (z. B. "Kein Fail-safe-Tunnel").
+    wchar_t fErr[_countof(st.cfgErr)], fWhy[_countof(st.lastWhy)];
+    Appendf(out, cap, L"V\t%u\nSEQ\t%llu\nVER\t%ls\nSVC\t%ls\t%llu\t%ls\n", kStatusProtoMajor, g_stateSeq, WGAS_VERSION_WSTR, mode,
+            st.pausedUntil, st.manual ? st.manualTunnel : L"");
+    SanitizeField(st.cfgErr, fErr, _countof(fErr));
+    Appendf(out, cap, L"CFG\t%d\t%ls\n", st.cfgValid ? 1 : 0, fErr);
     Appendf(out, cap, L"OPT\t%u\t%d\t%d\t%ls\n", g_cfg.debounceMs, g_cfg.noNetworkOn ? 1 : 0, g_cfg.captiveWait ? 1 : 0,
             g_cfg.defaultTunnel >= 0 ? g_cfg.tunnels[g_cfg.defaultTunnel] : L"");
     // OPT2 (B1): eigene Zeile, damit aeltere Oberflaechen OPT unveraendert lesen
@@ -1078,17 +1160,18 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     // SNAP: Netzabfrage gelungen (L37). PORTAL: Windows meldet Captive Portal. CAPTIVETO: Wartezeit abgelaufen (H3).
     Appendf(out, cap, L"SNAP\t%d\nPORTAL\t%d\nCAPTIVETO\t%d\n", g_snap.ok ? 1 : 0, st.lastPortal ? 1 : 0,
             st.captive.expired ? 1 : 0);
-    SanitizeField(st.lastWhy, f1, _countof(f1));
-    Appendf(out, cap, L"WHY\t%ls\n", f1);
+    SanitizeField(st.lastWhy, fWhy, _countof(fWhy));
+    Appendf(out, cap, L"WHY\t%ls\n", fWhy);
     // Portal-Anmeldung: Restsekunden (0 = aus); Ende-Zaehler und letzter Grund
     Appendf(out, cap, L"PLOGIN\t%d\nPLEND\t%u\t%d\n", PortalSecondsLeft(st), st.portalEndSeq, st.portalEndReason);
     // Tunnel-Ueberwachung: Ereigniszaehler, letztes Ereignis (HealthEvent) und betroffener Tunnel
     Appendf(out, cap, L"HEALTH\t%u\t%d\t%ls\n", st.healthSeq, st.healthEvent, st.healthEventTunnel);
     // Ersatztunnel aktiv (Soll-Tunnel in TARGET) und der ausgefallene Tunnel
     Appendf(out, cap, L"FALLBACK\t%d\t%ls\n", st.fallbackActive ? 1 : 0, st.fallbackActive ? st.fallbackFrom : L"");
-    // Schutz vor Datenlecks (B2): Sperre aktiv, Modus (0 aus, 1 beim Umschalten, 2 streng), Ereigniszaehler, Ereignis
-    Appendf(out, cap, L"GUARD\t%d\t%d\t%u\t%d\n", GuardFwActive() ? 1 : 0, static_cast<int>(g_cfg.leakMode), st.guardSeq,
-            st.guardEvent);
+    // Schutz vor Datenlecks (B2): Sperre aktiv, Modus (0 aus, 1 beim Umschalten, 2 streng), Ereigniszaehler, Ereignis,
+    // Sperre noetig, aber nicht setzbar (ausgefallen)
+    Appendf(out, cap, L"GUARD\t%d\t%d\t%u\t%d\t%d\n", GuardFwActive() ? 1 : 0, static_cast<int>(g_cfg.leakMode), st.guardSeq,
+            st.guardEvent, st.guardErrLogged ? 1 : 0);
 
     for (int i = 0; i < g_snap.n; ++i) {
         const IfInfo& f = g_snap.ifs[i];
@@ -1104,7 +1187,13 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     }
 
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
-    st.tunListOk = EnumTunnels(scm, &g_cfg, g_known);
+    // Dienstliste hoechstens alle kKnownMaxAgeMs neu lesen: Die Oberflaeche fragt alle 2 s, und EnumServicesStatusEx
+    // ueber alle Dienste laeuft im einzigen Dienst-Thread. Schalten (ApplyTunnel, connect) liest immer frisch.
+    const ULONGLONG nowMs = GetTickCount64();
+    if (st.knownAt == 0 || nowMs - st.knownAt >= kKnownMaxAgeMs) {
+        st.tunListOk = EnumTunnels(scm, &g_cfg, g_known);
+        st.knownAt = nowMs;
+    }
     Appendf(out, cap, L"TUNOK\t%d\n", st.tunListOk ? 1 : 0);   // L27: Liste vollstaendig?
     for (int i = 0; i < g_known.n; ++i) {
         ULONG64 rx = 0, tx = 0;
@@ -1135,9 +1224,11 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
     const wchar_t* arg = NextField(p);
     rsp[0] = 0;
     if (StrEq(cmd, L"status")) { BuildStatus(st, rsp, cap); return; }
+    wchar_t who[260];   // fuer das Protokoll der Schaltbefehle
+    PipeClientUser(who, _countof(who));
 
     if (StrEq(cmd, L"portal")) {
-        if (StrEq(arg, L"start")) { PortalStart(st, NextField(p), rsp, cap); return; }
+        if (StrEq(arg, L"start")) { PortalStart(st, NextField(p), who, rsp, cap); return; }
         if (StrEq(arg, L"stop")) {
             PortalEnd(st, kPortalEndCancel);   // nicht aktiv: nichts zu tun
             FormatBuf(rsp, cap, L"OK");
@@ -1154,6 +1245,7 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
     }
 
     if (StrEq(cmd, L"connect") || StrEq(cmd, L"disconnect")) {
+        const ULONGLONG t0 = GetTickCount64();
         const bool connect = StrEq(cmd, L"connect");
         if (connect) {
             SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
@@ -1167,23 +1259,32 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
         FallbackClear(st);
         st.manual = true;
         st.manualFp = st.lastFp;
+        st.manualFpPending = !st.lastFpValid;
         StrCopy(st.manualTunnel, kNameLen, connect ? arg : L"");
         StrCopy(st.lastTarget, kNameLen, st.manualTunnel);
-        if (connect) Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell verbunden: \"%ls\" (gilt bis zum naechsten Netzwechsel)."), st.manualTunnel);
-        else         Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell getrennt (gilt bis zum naechsten Netzwechsel)."));
+        if (connect) Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell verbunden: \"%ls\" (gilt bis zum naechsten Netzwechsel). Benutzer: %ls"),
+                         st.manualTunnel, who);
+        else         Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell getrennt (gilt bis zum naechsten Netzwechsel). Benutzer: %ls"), who);
         CancelWaitableTimer(g_tmCaptive);
         // B2: Trennen hebt die Sperre auf; Verbinden sperrt im fremden Netz, bis der Tunnel laeuft (switching).
         GuardBefore(st, st.manualTunnel, st.lastDecision.tunnel >= 0, st.lastFp);
-        const DWORD e = ApplyTunnel(st, st.manualTunnel, T(L"(manuell)"));
+        const DWORD e = ApplyTunnel(st, st.manualTunnel, T(L"(manuell)"), t0);
         GuardAfter(st);
         if (e == NO_ERROR) HealthFollow(st, st.manualTunnel, true);
         else HealthStop(st);
+        // Unvollstaendige Dienstliste: geschaltet ist trotzdem (OK), aber spaeter erneut, damit auch nicht gelistete
+        // Tunnel sicher aus sind (Evaluate wendet die manuelle Wahl wieder an).
+        if (e == NO_ERROR && !st.tunListOk && st.retryStage < 3) {
+            ArmTimer(g_tmRetry, kRetryMs[st.retryStage]);
+            ++st.retryStage;
+        }
         if (e == NO_ERROR) FormatBuf(rsp, cap, L"OK");
         else SwitchErrorText(e, rsp, cap);
         PulseState();
         return;
     }
     if (StrEq(cmd, L"auto")) {
+        Log(EVENTLOG_INFORMATION_TYPE, T(L"Zurueck zur Automatik. Benutzer: %ls"), who);
         FallbackClear(st);
         st.manual = false;
         if (!st.pausedUntil) Evaluate(st, false);
@@ -1197,7 +1298,7 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
             FormatBuf(rsp, cap, T(L"ERR\tMinuten 0..1440."));
             return;
         }
-        if (!SetPause(st, minutes)) {
+        if (!SetPause(st, minutes, who)) {
             const DWORD pe = GetLastError();
             wchar_t sys[256];
             SysMessage(pe, sys, _countof(sys));
@@ -1254,6 +1355,44 @@ bool PipeCreate() {
     return true;
 }
 
+// Prozess-ID des Servers einer fremden Pipe gleichen Namens (0 = unbekannt). Verbindet anonym
+// (SECURITY_ANONYMOUS): Der fremde Server kann den Dienst so weder imitieren noch identifizieren.
+DWORD PipeSquatterPid() {
+    const DWORD access[2] = { GENERIC_READ, FILE_READ_ATTRIBUTES };
+    for (DWORD a : access) {
+        HANDLE h = CreateFileW(kPipeName, a, 0, nullptr, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        ULONG pid = 0;
+        if (!GetNamedPipeServerProcessId(h, &pid)) pid = 0;
+        CloseHandle(h);
+        if (pid) return pid;
+    }
+    return 0;
+}
+
+// Legt die Pipe an. Scheitert das (z. B. belegt ein anderer Prozess den Namen schon), einmal protokollieren und
+// alle kPipeRetryMs erneut versuchen (g_tmPipe), bis es gelingt - sonst bliebe die Oberflaeche bis zum
+// naechsten Dienststart ohne Verbindung.
+bool g_pipeErrLogged;
+void PipeTryCreate() {
+    if (PipeCreate()) {
+        if (g_pipeErrLogged) Log(EVENTLOG_INFORMATION_TYPE, T(L"Status-Pipe jetzt verfuegbar."));
+        g_pipeErrLogged = false;
+        return;
+    }
+    const DWORD e = GetLastError();
+    if (!g_pipeErrLogged) {
+        const DWORD pid = PipeSquatterPid();
+        if (pid)
+            Log(EVENTLOG_WARNING_TYPE, T(L"Status-Pipe ist von Prozess %lu belegt (Fehler %lu); Oberflaeche ohne Verbindung. Neuer Versuch alle 10 s."),
+                pid, e);
+        else
+            Log(EVENTLOG_WARNING_TYPE, T(L"Status-Pipe nicht verfuegbar (Fehler %lu); Oberflaeche ohne Verbindung. Neuer Versuch alle 10 s."), e);
+        g_pipeErrLogged = true;
+    }
+    ArmTimer(g_tmPipe, kPipeRetryMs);
+}
+
 // =====================================================================================
 // Dienst: Rahmen
 // =====================================================================================
@@ -1301,9 +1440,10 @@ DWORD WINAPI CtrlHandler(DWORD ctrl, DWORD type, LPVOID, LPVOID) {
         case SERVICE_CONTROL_STOP:
         case SERVICE_CONTROL_SHUTDOWN:
             // Sofort STOP_PENDING melden: Sonst sieht ein Aufrufer (z. B. wgas update) noch RUNNING, solange der
-            // Hauptthread beschaeftigt ist, und haelt den Stopp faelschlich fuer gescheitert.
+            // Hauptthread beschaeftigt ist, und haelt den Stopp faelschlich fuer gescheitert. Wartehinweis: Der
+            // Hauptthread kann noch einen Schaltvorgang beenden (bis kSwitchBudgetMs), ohne den Checkpoint zu erhoehen.
             if (g_evStop) {
-                SetSvcStatus(SERVICE_STOP_PENDING, NO_ERROR, 5000);
+                SetSvcStatus(SERVICE_STOP_PENDING, NO_ERROR, kSvcWaitMs);
                 SetEvent(g_evStop);
             }
             break;
@@ -1441,7 +1581,8 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
     st.tunListOk = true;
     LoadState(st);
 
-    if (!PipeCreate()) Log(EVENTLOG_WARNING_TYPE, T(L"Status-Pipe nicht verfuegbar (Fehler %lu); Oberflaeche ohne Verbindung."), GetLastError());
+    g_pipeErrLogged = false;
+    PipeTryCreate();
 
     HANDLE hIf = nullptr, hAddr = nullptr, hHint = nullptr;
     const DWORD e1 = NotifyIpInterfaceChange(AF_UNSPEC, OnIpInterface, nullptr, FALSE, &hIf);
@@ -1459,10 +1600,10 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
         g_cfg.ruleCount, TunnelLabel(g_cfg, g_cfg.defaultTunnel));
     Evaluate(st, false);
 
-    // Pipe-Handles zuletzt: ohne Pipe werden sie nicht mitgewartet.
+    // Pipe-Handles immer mitwarten: ohne Pipe bleibt g_evPipe frei, und g_tmPipe weckt fuer den naechsten Versuch.
     HANDLE hs[12] = { g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmCaptive, g_tmPortal,
                       g_tmHealth, g_tmGuard, g_evPipe, g_tmPipe };
-    const DWORD count = g_pipe.h != INVALID_HANDLE_VALUE ? 12 : 10;
+    const DWORD count = _countof(hs);
     DWORD exitCode = NO_ERROR;
     bool run = true;
     while (run) {
@@ -1472,12 +1613,17 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
         case WAIT_OBJECT_0 + 0: run = false; break;                                   // Stopp
         case WAIT_OBJECT_0 + 1:                                                       // F6: entprellen
             if (!st.pausedUntil) {
+                if (!st.switchT0) st.switchT0 = GetTickCount64();   // Beginn fuer die Schaltdauer im Protokoll
                 GuardPreCheck(st);   // B2: schon vor der Entprellung sperren, wenn gleich ein Tunnel startet
                 if (!ArmTimer(g_tmDebounce, g_cfg.debounceMs)) Evaluate(st, false);
             }
             break;
         case WAIT_OBJECT_0 + 2:                                                       // SCM-Reload
-            LoadState(st);
+            LoadState(st);   // Fehler protokolliert LoadState selbst
+            st.knownAt = 0;  // Tunnel der neuen Konfiguration in die Liste aufnehmen
+            if (st.cfgValid)
+                Log(EVENTLOG_INFORMATION_TYPE, T(L"Konfiguration neu geladen. Regeln: %d, Standardtunnel \"%ls\"."),
+                    g_cfg.ruleCount, TunnelLabel(g_cfg, g_cfg.defaultTunnel));
             st.manual = false;   // neue Regeln/Konfiguration direkt anwenden
             FallbackClear(st);
             CancelWaitableTimer(g_tmDebounce);
@@ -1497,7 +1643,10 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
         case WAIT_OBJECT_0 + 8: HealthTick(st); break;                                // Tunnel-Ueberwachung (B1)
         case WAIT_OBJECT_0 + 9: GuardTimer(st); break;                                // Schutz vor Datenlecks (B2)
         case WAIT_OBJECT_0 + 10: PipeOnEvent(st); break;                              // Pipe
-        case WAIT_OBJECT_0 + 11: PipeReset(); break;                                  // Pipe-Zeitlimit
+        case WAIT_OBJECT_0 + 11:                                                      // Pipe-Zeitlimit bzw. neuer Versuch
+            if (g_pipe.h == INVALID_HANDLE_VALUE) PipeTryCreate();
+            else PipeReset();
+            break;
         default:   // WAIT_FAILED: mit echtem Fehlercode enden, damit der SCM neu startet (M24)
             exitCode = GetLastError();
             if (exitCode == NO_ERROR) exitCode = ERROR_INVALID_HANDLE;
@@ -2280,7 +2429,7 @@ int CmdInstall() {
         SERVICE_STATUS ss0;
         ZeroMemory(&ss0, sizeof ss0);
         restartOnFail = QueryServiceStatus(svc, &ss0) && ss0.dwCurrentState != SERVICE_STOPPED;
-        if (!StopAndWait(svc, 15000)) { PrintError(T(L"Dienst anhalten"), GetLastError()); return fail(); }
+        if (!StopAndWait(svc, kSvcWaitMs)) { PrintError(T(L"Dienst anhalten"), GetLastError()); return fail(); }
     }
 
     // 1. Programme nach %ProgramFiles%\WgAutoSwitch (nur Admins duerfen dort schreiben)
@@ -2421,7 +2570,7 @@ int CmdInstall() {
     if (se == NO_ERROR) {
         SERVICE_STATUS ss;
         ZeroMemory(&ss, sizeof ss);
-        if (!WaitWhile(svc, SERVICE_START_PENDING, 15000) || !QueryServiceStatus(svc, &ss))
+        if (!WaitWhile(svc, SERVICE_START_PENDING, kSvcWaitMs) || !QueryServiceStatus(svc, &ss))
             se = ERROR_SERVICE_REQUEST_TIMEOUT;
         else if (ss.dwCurrentState != SERVICE_RUNNING)
             se = ss.dwWin32ExitCode != NO_ERROR ? ss.dwWin32ExitCode : ERROR_SERVICE_REQUEST_TIMEOUT;
@@ -2518,7 +2667,7 @@ int CmdUninstall(bool purge, bool keepFiles) {
     bool hadFail = false;
     SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
     if (svc) {
-        if (!StopAndWait(svc, 15000)) { PrintError(T(L"Dienst anhalten"), GetLastError()); hadFail = true; }
+        if (!StopAndWait(svc, kSvcWaitMs)) { PrintError(T(L"Dienst anhalten"), GetLastError()); hadFail = true; }
         // Firewall-Rechte der Portal-Anmeldung zuruecknehmen, solange sich die Dienst-SID noch aufloesen laesst.
         wchar_t sid[128];
         const DWORD fwe = GetServiceSidString(sid, _countof(sid)) ? PortalFwGrantService(sid, false) : GetLastError();
@@ -3550,7 +3699,7 @@ bool RestartServiceAfterUpdate(SC_HANDLE svc, UpdateLog& log, bool stopAccepted)
         for (DWORD waited = 0;; waited += 100) {
             if (!QueryServiceStatus(svc, &ss)) { err = GetLastError(); break; }
             if (ss.dwCurrentState != SERVICE_START_PENDING) break;
-            if (waited >= 15000) { err = ERROR_TIMEOUT; break; }
+            if (waited >= kSvcWaitMs) { err = ERROR_TIMEOUT; break; }
             Sleep(100);
         }
         if (err == NO_ERROR) {
@@ -3694,7 +3843,7 @@ int CmdUpdate(const wchar_t* srcDir) {
     ulog.Line(L"Dienststeuerung: SCM %ls, Dienst %ls (Fehler %lu)", scm ? L"ok" : L"FEHLT", svc ? L"ok" : L"FEHLT",
               svc ? NO_ERROR : GetLastError());
     bool stopAccepted = false;
-    if (svc && !StopAndWait(svc, 15000, &stopAccepted)) {
+    if (svc && !StopAndWait(svc, kSvcWaitMs, &stopAccepted)) {
         const DWORD e = GetLastError();
         ulog.Line(L"Dienst anhalten fehlgeschlagen (Fehler %lu, Stopp angenommen: %ls)", e, stopAccepted ? L"ja" : L"nein");
         // Ein Stopp, der nur laenger dauert, endet trotzdem: Dienst danach wieder starten statt ihn aus zu lassen.
@@ -3833,11 +3982,11 @@ int CmdStatus() {
         CloseServiceHandle(scm);
         ZeroBytes(&sm, sizeof sm);
         ParseStatus(rsp, sm);
-        if (StrEq(sm.mode, L"paused")) {
+        if (StrEq(sm.mode, kModePaused)) {
             wchar_t t[32];
             FormatLocalTime(sm.pausedUntil, t, _countof(t));
             Out(T(L"Automatik       : pausiert bis %ls\n"), t);
-        } else if (StrEq(sm.mode, L"manual")) {
+        } else if (StrEq(sm.mode, kModeManual)) {
             if (sm.manualTunnel[0])
                 Out(T(L"Automatik       : manuell verbunden mit \"%ls\" bis zum naechsten Netzwechsel\n"), sm.manualTunnel);
             else

@@ -58,6 +58,9 @@ constexpr LONGLONG kCaptiveTimeoutMs = 5LL * 60 * 1000; // max. Wartezeit auf Ca
 constexpr DWORD    kTunnelWaitMs     = 10000;         // Warten auf STOPPED bzw. RUNNING je Phase
 constexpr DWORD    kSwitchBudgetMs   = 3 * kTunnelWaitMs + 10000;      // ein Schaltvorgang, schlimmster Fall
 constexpr DWORD    kPipeClientTimeoutMs = 2 * kSwitchBudgetMs + 10000; // 90 s: Warten auf Antwort bzw. freie Pipe
+// Warten auf STOPPED bzw. RUNNING des eigenen Dienstes (install, uninstall, update): Ein Stopp kann hinter einem
+// laufenden Schaltvorgang warten (bis kSwitchBudgetMs) plus Firewall- und Netzabfragen.
+constexpr DWORD    kSvcWaitMs        = kSwitchBudgetMs + 20000;        // 60 s
 
 // Groessengrenzen: je eine Stelle fuer Dienst, Kommandozeile und Oberflaeche.
 constexpr DWORD    kMaxConfigBytes     = 512 * 1024;  // config.ini (UTF-16): setconfig, Sicherung
@@ -204,7 +207,8 @@ struct Snapshot {
     int    n;
     IfInfo ifs[kMaxIfs];
 };
-bool CollectInterfaces(const Config* cfg, Snapshot& s);
+// resolveMac = false: Gateway-MAC nur aus dem Nachbar-Cache, keine (blockierende) ARP/ND-Aufloesung.
+bool CollectInterfaces(const Config* cfg, Snapshot& s, bool resolveMac = true);
 Connectivity QueryConnectivity();
 
 // ------------------------------------------------------------------ Tunnel-Dienste
@@ -271,6 +275,21 @@ wchar_t* HideTunnelKeys(const wchar_t* text, HiddenKeys& k);
 wchar_t* RestoreTunnelKeys(const wchar_t* text, const HiddenKeys& k, bool& unknown);
 
 // ------------------------------------------------------------------ Named Pipe (Client + Statusmodell)
+// Statusprotokoll (Zeile "V <major>"): Neue Zeilen und neue Felder am Zeilenende sind abwaertskompatibel (fehlende
+// Werte haben Voreinstellungen); erst eine inkompatible Aenderung erhoeht die Hauptversion. Meldet der Dienst eine
+// hoehere als diese, sperrt die Oberflaeche das Bearbeiten (sie koennte Werte falsch zurueckschreiben).
+constexpr unsigned kStatusProtoMajor = 2;
+// Modus des Dienstes (Statuszeile SVC)
+inline constexpr wchar_t kModeAuto[]   = L"auto";
+inline constexpr wchar_t kModePaused[] = L"paused";
+inline constexpr wchar_t kModeManual[] = L"manual";
+// Grund fuer das Ende der Portal-Anmeldung (Statuszeile PLEND)
+enum PortalEndReason : int {
+    kPortalEndInternet = 1,   // Internet erreicht
+    kPortalEndTimeout  = 2,   // Zeitlimit (5 Minuten)
+    kPortalEndCancel   = 3,   // abgebrochen
+    kPortalEndNetwork  = 4,   // Netzwechsel oder kein Netz
+};
 // Ereignisse der Tunnel-Ueberwachung (Statuszeile HEALTH <seq> <ereignis> <tunnel>).
 enum HealthEvent : int {
     kHealthRestarted = 1,   // Tunnel antwortete nicht und wurde neu gestartet
@@ -282,6 +301,7 @@ enum HealthEvent : int {
 // Ereignisse des Schutzes vor Datenlecks (Statuszeile GUARD <aktiv> <modus> <seq> <ereignis>).
 enum GuardEvent : int {
     kGuardUnprotected = 1,  // Tunnel lief nach 30 s Umschaltung noch nicht: Sperre aufgehoben
+    kGuardFailed      = 2,  // Sperre liess sich nicht setzen (WFP-Fehler, Tunnel-Adapter nicht gefunden): ohne Sperre
 };
 
 struct TunInfo {
@@ -293,6 +313,8 @@ struct TunInfo {
 struct StatusModel {
     bool      connected;    // Pipe erreichbar
     DWORD     err;
+    unsigned  protoMajor;   // Hauptversion des Statusprotokolls (V); 0 = nicht gesendet
+    bool      protoNewer;   // Dienst spricht ein neueres Protokoll als diese Oberflaeche: Bearbeiten gesperrt
     bool      installed;    // Dienst vorhanden
     wchar_t   mode[16];     // auto | paused | manual
     ULONGLONG pausedUntil;
@@ -307,7 +329,7 @@ struct StatusModel {
     bool      tunListOk;    // Liste der Tunnel-Dienste vollstaendig (TUNOK)
     int       portalLoginLeft;  // Portal-Anmeldung: Restsekunden, 0 = nicht aktiv (PLOGIN)
     unsigned  portalEndSeq;     // zaehlt jedes Ende der Portal-Anmeldung (PLEND)
-    int       portalEndReason;  // 1 Internet erreicht, 2 Zeitlimit, 3 abgebrochen, 4 Netzwechsel; 0 solange seq == 0
+    int       portalEndReason;  // PortalEndReason; 0 solange seq == 0
     unsigned  healthSeq;        // zaehlt Ereignisse der Tunnel-Ueberwachung (HEALTH)
     int       healthEvent;      // HealthEvent; 0 solange healthSeq == 0
     wchar_t   healthTunnel[kNameLen];   // betroffener Tunnel (bei 2: der Ersatztunnel)
@@ -315,6 +337,7 @@ struct StatusModel {
     wchar_t   fallbackFrom[kNameLen];   // ausgefallener Tunnel
     bool      guardKnown;       // Dienst sendet GUARD (sonst: aelterer Dienst ohne Schutz vor Datenlecks)
     bool      guardActive;      // Sperre (WFP-Filter) gerade aktiv
+    bool      guardFailed;      // Sperre waere noetig, liess sich aber nicht setzen (GUARD, 5. Feld)
     unsigned  guardSeq;         // zaehlt Ereignisse des Schutzes (GUARD)
     int       guardEvent;       // GuardEvent; 0 solange guardSeq == 0
     int       conn;
