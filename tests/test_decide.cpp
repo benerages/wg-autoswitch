@@ -270,6 +270,18 @@ int main() {
         f.bssid[5] = 0x61;
         CHECK(!RuleMatches(r, f));                 // anderer Access Point
     }
+    // SSID kein gueltiges UTF-8 (nur Anzeige mit Ersatzzeichen): passt nie auf eine SSID-Regel
+    {
+        Rule r; ZeroBytes(&r, sizeof r); r.tunnel = kNoTunnel;
+        r.hasMac = true; Mac(r.gwMac, kHomeMac);
+        r.hasSsid = true; StrCopy(r.ssid, kSsidLen, L"Caf\xFFFD");
+        IfInfo f = MakeIf(IfKind::Wifi, kHomeMac, L"", nullptr);
+        StrCopy(f.ssid, kSsidLen, L"Caf\xFFFD");
+        f.ssidLossy = true;
+        CHECK(!RuleMatches(r, f));
+        f.hasSsid = true; f.ssidLossy = false;     // dieselbe SSID gueltig gelesen: passt
+        CHECK(RuleMatches(r, f));
+    }
     // Fingerabdruck: Roaming (andere BSSID) aendert ihn nicht, anderes Netz schon
     {
         IfInfo a[1] = { MakeIf(IfKind::Wifi, kHomeMac, L"home.lan", L"MeinWLAN") };

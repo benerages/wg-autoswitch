@@ -17,12 +17,50 @@ ULONGLONG g_flyHiddenAt;     // Zeitpunkt des letzten Schliessens (Klick aufs Sy
 POINT     g_flyClick;        // Klickpunkt als Ersatz, falls die Lage des Symbols nicht ermittelbar ist
 RECT      g_rcCard, g_rcNet, g_rcTun, g_rcPause, g_rcFoot;
 
+// Hoehen und Breiten, die mit der Systemschrift wachsen (bei Standardgroesse wie entworfen). FlyoutLayout
+// berechnet sie, Zeichnen und Knoepfe verwenden dieselben Werte.
+struct FlyMetrics {
+    int headH, statsH, mainH;            // Karte: Ueberschrift, Datenzeile, Hauptknopf
+    int netTopH, netTitleH, netSubH;     // Netzkarte: oberer Teil, Netzname, Unterzeile
+    int trustH, linkH;                   // "Als vertraut speichern", "Standorteinstellungen oeffnen"
+    int tunHeadH, tunRowH, statusW;      // Tunnelliste: Kopf, Zeile, Zustandsspalte (ohne rechten Rand)
+    int pauseH, footH;
+};
+FlyMetrics g_fm;
+
 int FS(int v) { return MulDiv(v, g_fdpi, 96); }
 
 const wchar_t* NoTunnelText() { return T(L"Noch kein Tunnel – über «Regeln und Tunnel verwalten» importieren."); }
 
 constexpr int kNetTopH = 60;   // Netzkarte: Netzname und Unterzeile (DIP); darunter ggf. der Standorthinweis
 int LocTextWidth(int inner) { return inner - 2 * FS(14); }
+
+// Kurzbeschriftung der Pausenknoepfe; der Fenstertext (fuer Bildschirmleser) ist ausgeschrieben wie im Tray-Menue.
+const wchar_t* PauseLabel(int id) {
+    return id == IDF_P15 ? T(L"15 min") : id == IDF_P60 ? T(L"1 h") : T(L"8 h");
+}
+
+void MeasureFlyout() {
+    g_fm.headH = FitHeight(FS(30), g_ffHead, FS(2));
+    g_fm.statsH = FitHeight(FS(18), g_ffSmall, FS(2));
+    g_fm.mainH = FitHeight(FS(36), g_ffBold, FS(12));
+    g_fm.netTitleH = FitHeight(FS(20), g_ffBold, FS(2));
+    g_fm.netSubH = FitHeight(FS(18), g_ffSmall, FS(2));
+    const int top = g_fm.netTitleH + g_fm.netSubH + FS(22);
+    g_fm.netTopH = top > FS(kNetTopH) ? top : FS(kNetTopH);
+    g_fm.trustH = FitHeight(FS(30), g_ffBold, FS(8));
+    if (g_fm.trustH > g_fm.netTopH - FS(4)) g_fm.trustH = g_fm.netTopH - FS(4);
+    g_fm.linkH = FitHeight(FS(28), g_ffBold, FS(8));
+    g_fm.tunHeadH = FitHeight(FS(30), g_ffSmall, FS(8));
+    g_fm.tunRowH = FitHeight(FS(40), g_ffBold, FS(12));
+    int sw = FS(96);
+    const wchar_t* states[] = { T(L"verbunden"), StateText(static_cast<int>(TState::StartPending)),
+                                StateText(static_cast<int>(TState::StopPending)) };
+    for (const wchar_t* t : states) sw = FitWidth(sw, g_ffSmall, t, 0);
+    g_fm.statusW = sw;
+    g_fm.pauseH = FitHeight(FS(30), g_ffNormal, FS(8));
+    g_fm.footH = FitHeight(FS(42), g_ffBold, FS(16));
+}
 
 void CreateFlyoutFonts() {
     HFONT* all[] = { &g_ffNormal, &g_ffSmall, &g_ffBold, &g_ffHead, &g_ffIcon };
@@ -87,28 +125,30 @@ void FlyoutLayout() {
     place(IDF_GEAR, W - pad + FS(6) - FS(32), y, FS(32), FS(32), true);
     y += FS(32) + FS(8);
 
+    MeasureFlyout();
     const int cp = FS(16), cw = inner - 2 * cp;
+    const bool hasAction = g_fs.actionCmd != FlyAction::None;
     const int reasonH = g_fs.reason[0] ? TextHeight(g_ffNormal, cw, g_fs.reason) : 0;
-    int ch = cp + FS(30) + FS(6) + reasonH;
-    if (g_fs.stats[0]) ch += FS(6) + FS(18);
+    int ch = cp + g_fm.headH + FS(6) + reasonH;
+    if (g_fs.stats[0]) ch += FS(6) + g_fm.statsH;
     const int btnY = y + ch + FS(12);
-    if (g_fs.actionCmd) ch += FS(12) + FS(36);
+    if (hasAction) ch += FS(12) + g_fm.mainH;
     ch += cp;
     g_rcCard = { pad, y, pad + inner, y + ch };
-    place(IDF_MAIN, pad + cp, btnY, cw, FS(36), g_fs.actionCmd != 0);
+    place(IDF_MAIN, pad + cp, btnY, cw, g_fm.mainH, hasAction);
     SetDlgItemTextW(g_flyout, IDF_MAIN, g_fs.action);
-    // Schaltbefehle (1-4, 6-7) sind gesperrt, solange ein Befehl laeuft; "Oeffnen" (5) bleibt bedienbar.
-    EnableWindow(GetDlgItem(g_flyout, IDF_MAIN), !(g_fs.busy && g_fs.actionCmd != 0 && g_fs.actionCmd != 5));
+    // Schaltbefehle sind gesperrt, solange ein Befehl laeuft; "Oeffnen" bleibt bedienbar.
+    EnableWindow(GetDlgItem(g_flyout, IDF_MAIN), !(g_fs.busy && hasAction && g_fs.actionCmd != FlyAction::OpenMain));
     y += ch + gap;
 
     if (g_m.connected) {
         // Standorthinweis (B5): Infozeile unter dem Netznamen, darunter "Standorteinstellungen oeffnen"
         const int lth = g_fs.locHint ? TextHeight(g_ffSmall, LocTextWidth(inner), LocationHintText()) : 0;
-        const int top = FS(kNetTopH), linkH = FS(28);
+        const int top = g_fm.netTopH, linkH = g_fm.linkH;
         const int nh = top + (g_fs.locHint ? FS(8) + lth + FS(2) + linkH + FS(6) : 0);
         g_rcNet = { pad, y, pad + inner, y + nh };
         SetDlgItemTextW(g_flyout, IDF_TRUST, g_fs.netRule[0] ? T(L"Regel ansehen") : T(L"Als vertraut speichern"));
-        place(IDF_TRUST, pad + inner - FS(8) - FS(170), y + (top - FS(30)) / 2, FS(170), FS(30),
+        place(IDF_TRUST, pad + inner - FS(8) - FS(170), y + (top - g_fm.trustH) / 2, FS(170), g_fm.trustH,
               g_m.nIf > 0 && (g_fs.netRule[0] || g_fs.trustOk));
         place(IDF_LOCATION, pad + FS(6), y + nh - FS(6) - linkH, inner - FS(12), linkH, g_fs.locHint);
         y += nh + gap;
@@ -119,16 +159,24 @@ void FlyoutLayout() {
     }
 
     if (g_m.connected) {
-        const int head = FS(30), row = FS(40);
-        int body = g_fs.nTun * row;
+        const int head = g_fm.tunHeadH, row = g_fm.tunRowH;
+        const int rows = g_fs.nTun + (g_fs.moreTun > 0 ? 1 : 0);   // ggf. Zeile "+N weitere"
+        int body = rows * row;
         if (!g_fs.nTun) {   // Hinweistext umbrechen statt abschneiden
             const int th = TextHeight(g_ffNormal, inner - FS(28), NoTunnelText()) + FS(12);
             body = th > row ? th : row;
         }
         g_rcTun = { pad, y, pad + inner, y + head + body };
+        const bool more = g_fs.nTun > 0 && g_fs.moreTun > 0;
+        if (more) {
+            wchar_t label[64];
+            FormatBuf(label, _countof(label), T(L"+%d weitere – im Hauptfenster anzeigen"), g_fs.moreTun);
+            SetDlgItemTextW(g_flyout, IDF_MORE, label);
+        }
+        place(IDF_MORE, pad + FS(4), y + head + g_fs.nTun * row, inner - FS(8), row - FS(4), more);
         for (int i = 0; i < kFlyMaxTun; ++i) {
             const bool show = i < g_fs.nTun;
-            place(IDF_TUN0 + i, pad + FS(4), y + head + i * row, inner - FS(8), row - (i + 1 == g_fs.nTun ? FS(4) : 0), show);
+            place(IDF_TUN0 + i, pad + FS(4), y + head + i * row, inner - FS(8), row - (i + 1 == rows ? FS(4) : 0), show);
             if (show) {
                 const bool on = g_fs.tunState[i] == static_cast<int>(TState::Running);
                 wchar_t label[kNameLen + 48];
@@ -142,17 +190,19 @@ void FlyoutLayout() {
     } else {
         SetRectEmpty(&g_rcTun);
         for (int i = 0; i < kFlyMaxTun; ++i) place(IDF_TUN0 + i, 0, 0, 0, 0, false);
+        place(IDF_MORE, 0, 0, 0, 0, false);
     }
 
     const bool pause = g_m.connected && g_fs.showPause;
     if (pause) {
-        const int ph = FS(30), pw[] = { 64, 52, 52 };
+        const int ph = g_fm.pauseH, pw[] = { 64, 52, 52 };
         g_rcPause = { pad, y, pad + inner, y + ph };
         int px = pad + inner;
         const int ids[] = { IDF_P480, IDF_P60, IDF_P15 };
         for (int i = 0; i < 3; ++i) {
-            px -= FS(pw[2 - i]);
-            place(ids[i], px, y, FS(pw[2 - i]), ph, true);
+            const int bw = FitWidth(FS(pw[2 - i]), g_ffNormal, PauseLabel(ids[i]), FS(20));
+            px -= bw;
+            place(ids[i], px, y, bw, ph, true);
             EnableWindow(GetDlgItem(g_flyout, ids[i]), !g_fs.busy);
             px -= FS(6);
         }
@@ -165,7 +215,7 @@ void FlyoutLayout() {
         place(IDF_P480, 0, 0, 0, 0, false);
     }
 
-    const int fh = FS(42);
+    const int fh = g_fm.footH;
     g_rcFoot = { 0, y, W, y + fh };
     place(IDF_MANAGE, 0, y + 1, W, fh - 1, true);
     y += fh;
@@ -188,14 +238,14 @@ void OnFlyoutCommand(int id) {
     }
     case IDF_MAIN:
         switch (g_fs.actionCmd) {
-        case 1: SendCommand(L"disconnect"); break;
-        case 2: FormatBuf(req, _countof(req), L"connect\t%ls", g_fs.connectName); SendCommand(req); break;
-        case 3: SendCommand(L"resume"); break;
-        case 4: SendCommand(L"auto"); break;
-        case 5: HideFlyout(); ShowMain(); break;
-        case 6: StartPortalLogin(); break;
-        case 7: StopPortalLogin(); break;
-        default: break;
+        case FlyAction::None:        break;
+        case FlyAction::Disconnect:  SendCommand(L"disconnect"); break;
+        case FlyAction::Connect:     FormatBuf(req, _countof(req), L"connect\t%ls", g_fs.connectName); SendCommand(req); break;
+        case FlyAction::Resume:      SendCommand(L"resume"); break;
+        case FlyAction::Auto:        SendCommand(L"auto"); break;
+        case FlyAction::OpenMain:    HideFlyout(); ShowMain(); break;
+        case FlyAction::PortalStart: StartPortalLogin(); break;
+        case FlyAction::PortalStop:  StopPortalLogin(); break;
         }
         return;
     case IDF_TRUST:
@@ -212,6 +262,7 @@ void OnFlyoutCommand(int id) {
     case IDF_P60:  SendCommand(L"pause\t60"); return;
     case IDF_P480: SendCommand(L"pause\t480"); return;
     case IDF_MANAGE:
+    case IDF_MORE:
         HideFlyout();
         ShowMain();
         return;
@@ -235,15 +286,12 @@ void DrawFlyButton(const DRAWITEMSTRUCT* d) {
     const bool hot = IsHot(d->hwndItem);
     const bool focus = (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT);
     const bool disabled = (d->itemState & ODS_DISABLED) != 0;
-    const bool onSurface = id == IDF_TRUST || id == IDF_LOCATION || (id >= IDF_TUN0 && id < IDF_TUN0 + kFlyMaxTun);
+    const bool onSurface = id == IDF_TRUST || id == IDF_LOCATION || id == IDF_MORE || (id >= IDF_TUN0 && id < IDF_TUN0 + kFlyMaxTun);
     const COLORREF behind = id == IDF_MAIN ? g_fs.card : onSurface ? fc::Surface : fc::Bg;
     FillRectColor(dc, r, behind);
     wchar_t text[160];
     GetWindowTextW(d->hwndItem, text, _countof(text));
-    // Pausenknoepfe: kurze Beschriftung; der Fenstertext (fuer Bildschirmleser) ist ausgeschrieben wie im Tray-Menue.
-    if (id == IDF_P15) StrCopy(text, _countof(text), T(L"15 min"));
-    else if (id == IDF_P60) StrCopy(text, _countof(text), T(L"1 h"));
-    else if (id == IDF_P480) StrCopy(text, _countof(text), T(L"8 h"));
+    if (id == IDF_P15 || id == IDF_P60 || id == IDF_P480) StrCopy(text, _countof(text), PauseLabel(id));
     RECT tr = r;
 
     const int radius = id == IDF_MAIN || id == IDF_P15 || id == IDF_P60 || id == IDF_P480 ? (r.bottom - r.top) / 2 : FS(6);
@@ -260,16 +308,16 @@ void DrawFlyButton(const DRAWITEMSTRUCT* d) {
             SelectObject(dc, op);
             SelectObject(dc, ob);
             DeleteObject(pp);
-            DrawTextIn(dc, g_ffBold, pressed || hot ? g_fs.card : fg, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextIn(dc, g_ffBold, pressed || hot ? g_fs.card : fg, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else {
             const COLORREF pill = pressed ? fc::Pressed : disabled ? Blend(fg, g_fs.card, 40) : fg;
             FillRound(dc, r, radius, pill, pill);
-            DrawTextIn(dc, g_ffBold, g_fs.card, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextIn(dc, g_ffBold, g_fs.card, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
     } else if (id == IDF_P15 || id == IDF_P60 || id == IDF_P480) {
         const bool active = !disabled && (pressed || hot);
         FillRound(dc, r, radius, active && pressed ? fc::Pressed : active ? fc::Bg : fc::Surface, active ? fc::Text2 : fc::Border);
-        DrawTextIn(dc, g_ffNormal, disabled ? fc::Text2 : fc::Text, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextIn(dc, g_ffNormal, disabled ? fc::Text2 : fc::Text, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     } else if (id == IDF_GEAR) {
         if (pressed || hot) FillRound(dc, r, FS(6), fc::Pressed, fc::Pressed);
         DrawTextIn(dc, g_ffIcon, fc::Text, tr, L"\xE713", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -283,7 +331,19 @@ void DrawFlyButton(const DRAWITEMSTRUCT* d) {
         DrawTextIn(dc, g_ffBold, fc::Blue, tr, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     } else if (id == IDF_MANAGE) {
         if (pressed || hot) FillRectColor(dc, r, fc::Pressed);
-        DrawTextIn(dc, g_ffBold, fc::Blue, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        tr.left += FS(8);
+        tr.right -= FS(8);
+        DrawTextIn(dc, g_ffBold, fc::Blue, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (id == IDF_MORE) {
+        if (pressed || hot) FillRectColor(dc, r, pressed ? fc::Pressed : fc::Bg);
+        HPEN lp = CreatePen(PS_SOLID, 1, fc::Divider);
+        HGDIOBJ op = SelectObject(dc, lp);
+        MoveToEx(dc, r.left, r.top, nullptr);
+        LineTo(dc, r.right, r.top);
+        SelectObject(dc, op);
+        DeleteObject(lp);
+        RECT mr = { r.left + FS(32), r.top, r.right - FS(14), r.bottom };
+        DrawTextIn(dc, g_ffNormal, fc::Blue, mr, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     } else if (id >= IDF_TUN0 && id < IDF_TUN0 + g_fs.nTun) {
         const int k = id - IDF_TUN0;
         const int state = g_fs.tunState[k];
@@ -298,12 +358,13 @@ void DrawFlyButton(const DRAWITEMSTRUCT* d) {
         DeleteObject(lp);
         const int midY = (r.top + r.bottom) / 2;
         if (on) FillDot(dc, r.left + FS(17), midY, FS(4), fc::Blue);
-        RECT nr = { r.left + FS(32), r.top, r.right - FS(110), r.bottom };
+        const int statusL = r.right - FS(14) - g_fm.statusW;   // Zustandsspalte rechts, Breite nach Text
+        RECT nr = { r.left + FS(32), r.top, statusL, r.bottom };
         DrawTextIn(dc, on ? g_ffBold : g_ffNormal, disabled && !on ? fc::Text2 : fc::Text, nr, g_fs.tunName[k],
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         const bool pending = state == static_cast<int>(TState::StartPending) || state == static_cast<int>(TState::StopPending);
         if (on || pending) {
-            RECT sr = { r.right - FS(110), r.top, r.right - FS(14), r.bottom };
+            RECT sr = { statusL, r.top, r.right - FS(14), r.bottom };
             DrawTextIn(dc, g_ffSmall, on ? fc::Blue : fc::Text2, sr, on ? T(L"verbunden") : StateText(state), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
     }
@@ -322,9 +383,9 @@ void PaintFlyout(HDC dc, const RECT& client) {
     int y = g_rcCard.top + cp;
     const COLORREF fg = CardFg(g_fs.card);
     DrawShield(dc, g_rcCard.left + cp, y + FS(3), FS(24), fg);
-    RECT r = { g_rcCard.left + cp + FS(34), y, g_rcCard.right - cp, y + FS(30) };
+    RECT r = { g_rcCard.left + cp + FS(34), y, g_rcCard.right - cp, y + g_fm.headH };
     DrawTextIn(dc, g_ffHead, fg, r, g_fs.head, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    y += FS(30) + FS(6);
+    y += g_fm.headH + FS(6);
     if (g_fs.reason[0]) {
         const int h = TextHeight(g_ffNormal, g_rcCard.right - g_rcCard.left - 2 * cp, g_fs.reason);
         r = { g_rcCard.left + cp, y, g_rcCard.right - cp, y + h };
@@ -333,8 +394,8 @@ void PaintFlyout(HDC dc, const RECT& client) {
     }
     if (g_fs.stats[0]) {
         y += FS(6);
-        r = { g_rcCard.left + cp, y, g_rcCard.right - cp, y + FS(18) };
-        DrawTextIn(dc, g_ffSmall, fg, r, g_fs.stats, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        r = { g_rcCard.left + cp, y, g_rcCard.right - cp, y + g_fm.statsH };
+        DrawTextIn(dc, g_ffSmall, fg, r, g_fs.stats, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     if (!IsRectEmpty(&g_rcNet)) {
@@ -342,15 +403,16 @@ void PaintFlyout(HDC dc, const RECT& client) {
         const bool button = g_fs.netRule[0] || g_fs.trustOk;
         const int np = FS(14), right = button ? g_rcNet.right - FS(8) - FS(170) - FS(6) : g_rcNet.right - np;
         const bool sub = g_fs.netSub[0] != 0;
-        y = g_rcNet.top + (sub ? FS(11) : FS(20));
-        r = { g_rcNet.left + np, y, right, y + FS(20) };
+        const int block = g_fm.netTitleH + (sub ? g_fm.netSubH : 0);   // Netzname (und Unterzeile) senkrecht mittig
+        y = g_rcNet.top + (g_fm.netTopH - block) / 2;
+        r = { g_rcNet.left + np, y, right, y + g_fm.netTitleH };
         DrawTextIn(dc, g_ffBold, fc::Text, r, g_fs.netTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         if (sub) {
-            r = { g_rcNet.left + np, y + FS(20), right, y + FS(38) };
+            r = { g_rcNet.left + np, y + g_fm.netTitleH, right, y + g_fm.netTitleH + g_fm.netSubH };
             DrawTextIn(dc, g_ffSmall, fc::Text2, r, g_fs.netSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         if (g_fs.locHint) {
-            const int ly = g_rcNet.top + FS(kNetTopH);
+            const int ly = g_rcNet.top + g_fm.netTopH;
             const RECT line = { g_rcNet.left + 1, ly, g_rcNet.right - 1, ly + 1 };
             FillRectColor(dc, line, fc::Divider);
             const int w = LocTextWidth(g_rcNet.right - g_rcNet.left);
@@ -362,10 +424,10 @@ void PaintFlyout(HDC dc, const RECT& client) {
 
     if (!IsRectEmpty(&g_rcTun)) {
         FillRound(dc, g_rcTun, FS(8), fc::Surface, fc::Border);
-        r = { g_rcTun.left + FS(14), g_rcTun.top, g_rcTun.right - FS(14), g_rcTun.top + FS(30) };
+        r = { g_rcTun.left + FS(14), g_rcTun.top, g_rcTun.right - FS(14), g_rcTun.top + g_fm.tunHeadH };
         DrawTextIn(dc, g_ffSmall, fc::Text2, r, T(L"Tunnel"), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         if (g_fs.nTun == 0) {
-            r = { g_rcTun.left + FS(14), g_rcTun.top + FS(30), g_rcTun.right - FS(14), g_rcTun.bottom };
+            r = { g_rcTun.left + FS(14), g_rcTun.top + g_fm.tunHeadH, g_rcTun.right - FS(14), g_rcTun.bottom };
             r.top += FS(4);
             DrawTextIn(dc, g_ffNormal, fc::Text2, r, NoTunnelText(), DT_LEFT | DT_WORDBREAK);
         }
@@ -401,7 +463,7 @@ void BuildFlyState(FlyState& s) {
                                                                : T(L"Der Dienst ist nicht installiert."));
         }
         StrCopy(s.action, _countof(s.action), T(L"Öffnen"));
-        s.actionCmd = 5;
+        s.actionCmd = FlyAction::OpenMain;
     } else {
         const TunInfo* run = RunningTunnel();
         const bool paused = StrEq(g_m.mode, kModePaused);
@@ -452,8 +514,18 @@ void BuildFlyState(FlyState& s) {
         } else if (blocked) {
             StrCopy(s.reason, _countof(s.reason), T(L"Datenverkehr blockiert, bis der Tunnel steht."));
         } else if (manual) {
-            StrCopy(s.reason, _countof(s.reason), run ? T(L"Von dir eingeschaltet. Beim nächsten Netzwechsel entscheidet wieder die Automatik.")
-                                                      : T(L"Von dir ausgeschaltet. Beim nächsten Netzwechsel entscheidet wieder die Automatik."));
+            // Von Hand geschaltet - von wem, ist unbekannt (anderer Benutzer, Kommandozeile). Ein/aus nach dem
+            // gewaehlten Tunnel, nicht nach dem laufenden: ein gescheiterter oder startender Tunnel ist nicht "aus".
+            const TunInfo* chosen = g_m.manualTunnel[0] ? FindTun(g_m.manualTunnel) : nullptr;
+            if (!g_m.manualTunnel[0])
+                StrCopy(s.reason, _countof(s.reason), T(L"Von Hand ausgeschaltet. Beim nächsten Netzwechsel entscheidet wieder die Automatik."));
+            else if (run)
+                StrCopy(s.reason, _countof(s.reason), T(L"Von Hand eingeschaltet. Beim nächsten Netzwechsel entscheidet wieder die Automatik."));
+            else if (chosen && chosen->state == static_cast<int>(TState::StartPending))
+                FormatBuf(s.reason, _countof(s.reason), T(L"Tunnel %ls wird verbunden …"), g_m.manualTunnel);
+            else
+                FormatBuf(s.reason, _countof(s.reason), T(L"Tunnel %ls von Hand gewählt, aber nicht verbunden. Beim nächsten Netzwechsel entscheidet wieder die Automatik."),
+                          g_m.manualTunnel);
         } else if (g_m.captive && !run) {
             StrCopy(s.reason, _countof(s.reason), T(L"Melde dich im Browser an, danach startet der Tunnel."));
         } else if (unprotected) {
@@ -469,7 +541,10 @@ void BuildFlyState(FlyState& s) {
         } else if (g_m.conflict && run) {
             StrCopy(s.reason, _countof(s.reason), T(L"Regelkonflikt zwischen Netzen – der Standardtunnel schützt dich."));
         } else if (g_m.nIf == 0) {
-            StrCopy(s.reason, _countof(s.reason), T(L"Kein Netz verbunden – der Tunnel bleibt aus und spart Strom."));
+            StrCopy(s.reason, _countof(s.reason),
+                    !run ? T(L"Kein Netz verbunden – der Tunnel bleibt aus und spart Strom.")
+                    : g_m.cfg.noNetworkOn ? T(L"Kein Netz verbunden – der Tunnel bleibt an (Einstellung «Ohne Netz Tunnel an»).")
+                                          : T(L"Kein Netz verbunden – der Tunnel bleibt an."));
         } else if (runRule[0] && run) {
             FormatBuf(s.reason, _countof(s.reason), T(L"Die Regel %ls leitet dieses Netz über %ls."), runRule, run->name);
         } else if (rule[0] && !run) {
@@ -481,13 +556,13 @@ void BuildFlyState(FlyState& s) {
         }
         if (paused) {
             StrCopy(s.action, _countof(s.action), T(L"Automatik fortsetzen"));
-            s.actionCmd = 3;
+            s.actionCmd = FlyAction::Resume;
         } else if (manual) {
             StrCopy(s.action, _countof(s.action), T(L"Zurück zur Automatik"));
-            s.actionCmd = 4;
+            s.actionCmd = FlyAction::Auto;
         } else if (run) {
             StrCopy(s.action, _countof(s.action), T(L"Trennen"));
-            s.actionCmd = 1;
+            s.actionCmd = FlyAction::Disconnect;
             s.actionOutline = true;
         } else {
             const wchar_t* name = g_m.target[0] ? g_m.target : nullptr;
@@ -497,7 +572,7 @@ void BuildFlyState(FlyState& s) {
             if (name && name[0]) {
                 StrCopy(s.connectName, kNameLen, name);
                 StrCopy(s.action, _countof(s.action), unprotected ? T(L"Verbinden") : T(L"Trotzdem verbinden"));
-                s.actionCmd = 2;
+                s.actionCmd = FlyAction::Connect;
             }
         }
         // Schutz vor Datenlecks noetig, aber nicht setzbar: "Geschuetzt" nicht ohne Warnung stehen lassen.
@@ -516,16 +591,16 @@ void BuildFlyState(FlyState& s) {
             FormatBuf(s.reason, _countof(s.reason), L"%ls. %ls", line,
                       T(L"Nur der Browser hat Netzzugang, der Tunnel ist so lange aus."));
             StrCopy(s.action, _countof(s.action), T(L"Portal-Anmeldung beenden"));
-            s.actionCmd = 7;
+            s.actionCmd = FlyAction::PortalStop;
             s.actionOutline = false;
         } else if (g_m.portal) {
             StrCopy(s.reason, _countof(s.reason),
                     T(L"Captive Portal erkannt. Zum Anmelden erhält nur dein Browser für höchstens 5 Minuten Netzzugang."));
             StrCopy(s.action, _countof(s.action), T(L"Im Portal anmelden"));
-            s.actionCmd = 6;
+            s.actionCmd = FlyAction::PortalStart;
             s.actionOutline = false;
         }
-        if (s.busy && s.actionCmd != 0 && s.actionCmd != 5) StrCopy(s.action, _countof(s.action), T(L"Schaltet …"));
+        if (s.busy && s.actionCmd != FlyAction::None && s.actionCmd != FlyAction::OpenMain) StrCopy(s.action, _countof(s.action), T(L"Schaltet …"));
         const wchar_t* why = L"";
         s.trustOk = TrustCandidate(&why) >= 0;
         if (g_m.nIf == 0) {
@@ -546,11 +621,21 @@ void BuildFlyState(FlyState& s) {
             StrCopy(s.netRule, kRuleLen, rule);
             s.locHint = LocationHintActive();
         }
-        for (int i = 0; i < g_m.nTun && s.nTun < kFlyMaxTun; ++i)
-            if (g_m.tun[i].state != static_cast<int>(TState::Missing)) {
+        // Hoechstens kFlyMaxTun Zeilen: verbundene und schaltende Tunnel zuerst, der Rest als "+N weitere".
+        int total = 0;
+        for (int pass = 0; pass < 2; ++pass)
+            for (int i = 0; i < g_m.nTun; ++i) {
+                const int st = g_m.tun[i].state;
+                if (st == static_cast<int>(TState::Missing)) continue;
+                const bool active = st == static_cast<int>(TState::Running) || st == static_cast<int>(TState::StartPending) ||
+                                    st == static_cast<int>(TState::StopPending);
+                if (active != (pass == 0)) continue;
+                ++total;
+                if (s.nTun >= kFlyMaxTun) continue;
                 StrCopy(s.tunName[s.nTun], kNameLen, g_m.tun[i].name);
-                s.tunState[s.nTun++] = g_m.tun[i].state;
+                s.tunState[s.nTun++] = st;
             }
+        s.moreTun = total - s.nTun;
         s.showPause = !paused;
     }
 }
@@ -590,8 +675,14 @@ void ShowFlyout() {
     ShowWindow(g_flyout, SW_SHOW);
     SetForegroundWindow(g_flyout);
     HWND mainBtn = GetDlgItem(g_flyout, IDF_MAIN);
-    SetFocus(g_fs.actionCmd && IsWindowEnabled(mainBtn) ? mainBtn : GetDlgItem(g_flyout, IDF_MANAGE));
+    SetFocus(g_fs.actionCmd != FlyAction::None && IsWindowEnabled(mainBtn) ? mainBtn : GetDlgItem(g_flyout, IDF_MANAGE));
     SetTimer(g_flyout, kFlyTimer, 2000, nullptr);
+}
+
+void FlyoutFontsChanged() {
+    HideFlyout();
+    HFONT* all[] = { &g_ffNormal, &g_ffSmall, &g_ffBold, &g_ffHead, &g_ffIcon };
+    for (HFONT* f : all) if (*f) { DeleteObject(*f); *f = nullptr; }   // ShowFlyout legt sie neu an
 }
 
 void ToggleFlyout() {
@@ -672,6 +763,7 @@ bool CreateFlyout() {
     make(IDF_TRUST, T(L"Als vertraut speichern"));
     make(IDF_LOCATION, T(L"Standorteinstellungen öffnen"));   // Standorthinweis in der Netzkarte (B5)
     for (int i = 0; i < kFlyMaxTun; ++i) make(IDF_TUN0 + i, L"");
+    make(IDF_MORE, L"");
     make(IDF_P15, T(L"15 Minuten"));    // Name fuer Bildschirmleser; gezeichnet wird die Kurzform
     make(IDF_P60, T(L"1 Stunde"));
     make(IDF_P480, T(L"8 Stunden"));

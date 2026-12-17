@@ -51,6 +51,7 @@ enum : int {
     IDC_L_NAME = 360, IDC_L_TYPE, IDC_L_SSID, IDC_L_BSSID, IDC_L_MAC, IDC_L_DNS, IDC_L_TUNNEL,
     IDC_PW1 = 380, IDC_PW2,   // Passwortfelder (Sicherung)
     IDF_GEAR = 400, IDF_MAIN, IDF_TRUST, IDF_P15, IDF_P60, IDF_P480, IDF_MANAGE, IDF_LOCATION,
+    IDF_MORE,         // "+N weitere": mehr Tunnel als kFlyMaxTun, oeffnet das Hauptfenster
     IDF_TUN0 = 420,   // IDF_TUN0 .. IDF_TUN0 + kFlyMaxTun - 1
     IDC_NAV_TUN = 500, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG, IDC_DISCARD, IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN,
     IDC_TILE, IDC_HEAD,
@@ -80,14 +81,16 @@ extern COLORREF WarnBg, WarnBorder, WarnText, Danger;
 // Gemeinsamer Zustand
 // =====================================================================================
 
+// Hauptschaltflaeche des Flyouts
+enum class FlyAction : int { None, Disconnect, Connect, Resume, Auto, OpenMain, PortalStart, PortalStop };
+
 struct FlyState {
     COLORREF card;
     wchar_t  head[96];
     wchar_t  reason[200];
     wchar_t  stats[64];          // leer = keine Zeile
     wchar_t  action[64];
-    int      actionCmd;          // 0 keine, 1 disconnect, 2 connect, 3 resume, 4 auto, 5 Fenster,
-                                 // 6 Portal-Anmeldung starten, 7 Portal-Anmeldung beenden
+    FlyAction actionCmd;
     bool     actionOutline;      // Schutz abschalten: nur als Umriss, sichere Aktionen gefuellt
     wchar_t  connectName[kNameLen];
     wchar_t  netTitle[160];      // Netzname
@@ -96,6 +99,7 @@ struct FlyState {
     int      nTun;
     wchar_t  tunName[kFlyMaxTun][kNameLen];   // Tunnelname (nicht Listenposition: g_m kann sich aendern)
     int      tunState[kFlyMaxTun];
+    int      moreTun;            // weitere Tunnel, die nicht mehr in die Liste passen
     bool     showPause;
     bool     busy;               // ein Befehl an den Dienst laeuft: Schaltknoepfe gesperrt
     bool     trustOk;            // "Als vertraut speichern" moeglich
@@ -143,6 +147,12 @@ void FillDot(HDC dc, int cx, int cy, int radius, COLORREF c);
 void FillRectColor(HDC dc, const RECT& r, COLORREF c);
 void DrawTextIn(HDC dc, HFONT f, COLORREF c, RECT r, const wchar_t* s, UINT flags);
 int  TextHeight(HFONT f, int width, const wchar_t* s);
+// Groesse der Systemschrift ("Text vergroessern" in Windows): Masse wachsen mit der Schrift, bleiben aber
+// bei Standardgroesse wie entworfen. FitHeight: max(px, Zeilenhoehe + padPx); FitWidth: max(px, Textbreite + padPx).
+int  FontLineHeight(HFONT f);
+int  FitHeight(int px, HFONT f, int padPx);
+int  TextWidth(HFONT f, const wchar_t* s);
+int  FitWidth(int px, HFONT f, const wchar_t* s, int padPx);
 void FocusRing(HDC dc, RECT r, int inset, int thick, int radius);
 void DrawShield(HDC dc, int x, int y, int size, COLORREF c);
 void DrawNavIcon(HDC dc, int page, int cx, int cy, COLORREF c, COLORREF bg);
@@ -183,6 +193,7 @@ void FlyoutUpdate();
 void HideFlyout();
 void ShowFlyout();
 void ToggleFlyout();
+void FlyoutFontsChanged();   // Systemschrift geaendert: Flyout schliessen, Schriften beim naechsten Oeffnen neu
 bool CreateFlyout();
 LRESULT CALLBACK FlyoutProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 

@@ -406,6 +406,38 @@ int TextHeight(HFONT f, int width, const wchar_t* s) {
     return r.bottom;
 }
 
+int FontLineHeight(HFONT f) {
+    HDC dc = GetDC(nullptr);
+    if (!dc) return 0;
+    HGDIOBJ of = f ? SelectObject(dc, f) : nullptr;
+    TEXTMETRICW tm;
+    const int h = GetTextMetricsW(dc, &tm) ? static_cast<int>(tm.tmHeight) : 0;
+    if (of) SelectObject(dc, of);
+    ReleaseDC(nullptr, dc);
+    return h;
+}
+
+int FitHeight(int px, HFONT f, int padPx) {
+    const int need = FontLineHeight(f) + padPx;
+    return need > px ? need : px;
+}
+
+int TextWidth(HFONT f, const wchar_t* s) {
+    HDC dc = GetDC(nullptr);
+    if (!dc) return 0;
+    HGDIOBJ of = f ? SelectObject(dc, f) : nullptr;
+    SIZE sz = { 0, 0 };
+    GetTextExtentPoint32W(dc, s, StrLen(s), &sz);
+    if (of) SelectObject(dc, of);
+    ReleaseDC(nullptr, dc);
+    return static_cast<int>(sz.cx);
+}
+
+int FitWidth(int px, HFONT f, const wchar_t* s, int padPx) {
+    const int need = TextWidth(f, s) + padPx;
+    return need > px ? need : px;
+}
+
 void FocusRing(HDC dc, RECT r, int inset, int thick, int radius) {
     InflateRect(&r, -inset, -inset);
     HPEN p = CreatePen(PS_INSIDEFRAME, thick, fc::Text);

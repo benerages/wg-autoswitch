@@ -28,8 +28,9 @@ void FreeSecret(wchar_t*& p) {
     p = nullptr;
 }
 
+// w, h: Groesse des Client-Bereichs in Pixeln (die Formulare wachsen mit der Systemschrift).
 HWND CreateForm(Form& f, HWND owner, const wchar_t* title, int w, int h) {
-    RECT rc = { 0, 0, S(w), S(h) };
+    RECT rc = { 0, 0, w, h };
     AdjustWindowRectExForDpi(&rc, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME, static_cast<UINT>(g_dpi));
     int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
     if (owner && IsWindowVisible(owner)) {
@@ -374,29 +375,41 @@ bool AskBackupPassword(HWND owner, bool backup, wchar_t* out, int cap) {
     ZeroBytes(&f, sizeof f);
     f.onOk = PwFormOk;
     f.data = &pf;
-    const int w = 440, rowY = 72, btnY = backup ? 150 : 116;
-    if (!CreateForm(f, owner, backup ? T(L"Sichern – Passwort") : T(L"Wiederherstellen – Passwort"), w, btnY + 28 + 14))
+    // Masse in Pixeln; Hinweis, Felder und Knoepfe wachsen mit der Systemschrift (bei Standardgroesse wie
+    // entworfen: Hinweis 50, Felder 26 im Abstand 34, Knoepfe 28).
+    const int w = S(440);
+    const wchar_t* hintText = backup
+        ? T(L"Die Sicherung enthält die privaten Schlüssel deiner Tunnel und ist nur durch dieses Passwort geschützt. Ohne das Passwort lässt sie sich nicht wiederherstellen.")
+        : T(L"Gib das Passwort ein, mit dem die Sicherung erstellt wurde.");
+    const wchar_t* okText = backup ? T(L"Sichern") : T(L"Wiederherstellen");
+    const wchar_t* cancelText = T(L"Abbrechen");
+    const int th = TextHeight(g_font, w - S(24), hintText);
+    const int hintH = th > S(50) ? th : S(50);
+    const int fieldH = FitHeight(S(26), g_font, S(8));
+    const int rowY = S(12) + hintH + S(10), pitch = fieldH + S(8);
+    const int rows = backup ? 2 : 1;
+    const int btnH = FitHeight(S(28), g_font, S(10));
+    const int btnY = rowY + rows * pitch + S(10);
+    const int okW = FitWidth(S(120), g_font, okText, S(24)), cancelW = FitWidth(S(100), g_font, cancelText, S(24));
+    if (!CreateForm(f, owner, backup ? T(L"Sichern – Passwort") : T(L"Wiederherstellen – Passwort"), w, btnY + btnH + S(14)))
         return false;
     HWND h = f.hwnd;
-    HWND hint = Ctl(h, L"STATIC",
-                    backup ? T(L"Die Sicherung enthält die privaten Schlüssel deiner Tunnel und ist nur durch dieses Passwort geschützt. Ohne das Passwort lässt sie sich nicht wiederherstellen.")
-                           : T(L"Gib das Passwort ein, mit dem die Sicherung erstellt wurde."),
-                    SS_LEFT | SS_NOPREFIX, IDC_F_HINT);
-    MoveWindow(hint, S(12), S(12), S(w - 24), S(50), FALSE);
+    HWND hint = Ctl(h, L"STATIC", hintText, SS_LEFT | SS_NOPREFIX, IDC_F_HINT);
+    MoveWindow(hint, S(12), S(12), w - S(24), hintH, FALSE);
     const int ids[2] = { IDC_PW1, IDC_PW2 };
     const wchar_t* labels[2] = { T(L"Passwort:"), T(L"Wiederholen:") };
-    for (int i = 0; i < (backup ? 2 : 1); ++i) {
+    for (int i = 0; i < rows; ++i) {
         HWND lbl = Ctl(h, L"STATIC", labels[i], SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, -1);
-        MoveWindow(lbl, S(12), S(rowY + i * 34), S(130), S(26), FALSE);   // so hoch wie das Feld: gemeinsame Mitte
+        MoveWindow(lbl, S(12), rowY + i * pitch, S(130), fieldH, FALSE);   // so hoch wie das Feld: gemeinsame Mitte
         HWND ed = Ctl(h, WC_EDITW, L"", ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP, ids[i], WS_EX_CLIENTEDGE);
         SendMessageW(ed, EM_SETLIMITTEXT, static_cast<WPARAM>(kBackupPwMax), 0);
-        MoveWindow(ed, S(146), S(rowY + i * 34), S(w - 158), S(26), FALSE);
+        MoveWindow(ed, S(146), rowY + i * pitch, w - S(158), fieldH, FALSE);
         CenterEdit(ed);
     }
-    HWND ok = Ctl(h, WC_BUTTONW, backup ? T(L"Sichern") : T(L"Wiederherstellen"), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
-    HWND cancel = Ctl(h, WC_BUTTONW, T(L"Abbrechen"), BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
-    MoveWindow(ok, S(w - 12 - 120 - 8 - 100), S(btnY), S(120), S(28), FALSE);
-    MoveWindow(cancel, S(w - 12 - 100), S(btnY), S(100), S(28), FALSE);
+    HWND ok = Ctl(h, WC_BUTTONW, okText, BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
+    HWND cancel = Ctl(h, WC_BUTTONW, cancelText, BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
+    MoveWindow(ok, w - S(12) - cancelW - S(8) - okW, btnY, okW, btnH, FALSE);
+    MoveWindow(cancel, w - S(12) - cancelW, btnY, cancelW, btnH, FALSE);
     const bool done = RunForm(f, owner, IDC_PW1);
     if (!done) SecureZeroMemory(out, static_cast<SizeT>(cap) * sizeof(wchar_t));
     return done;
@@ -530,32 +543,43 @@ int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg) {
     CreateFonts();
     wchar_t title[96];
     FormatBuf(title, _countof(title), tf.isNew ? T(L"Tunnel importieren – %ls") : T(L"Tunnel bearbeiten – %ls"), kTitle);
-    if (!CreateForm(f, nullptr, title, 620, 560)) {
+    // Masse in Pixeln; Namenszeile, Hinweis und Knoepfe wachsen mit der Systemschrift (bei Standardgroesse
+    // wie entworfen: 620 x 560, Hinweis 60, Knoepfe 92 x 28).
+    const int w = S(620);
+    const wchar_t* hintText = T(L"Private Schlüssel werden als (hidden) angezeigt und beim Speichern beibehalten; zum Ändern den neuen Schlüssel eintragen. Die Konfiguration wird verschlüsselt (DPAPI) im geschützten Ordner gespeichert (nur SYSTEM/Administratoren). Für einen Kill-Switch AllowedIPs = 0.0.0.0/0, ::/0 verwenden.");
+    const wchar_t* okText = T(L"Speichern");
+    const wchar_t* cancelText = T(L"Abbrechen");
+    const int nameH = FitHeight(S(24), g_font, S(8));
+    const int textY = S(12) + nameH + S(10), textH = S(396);
+    const int th = TextHeight(g_font, w - S(24), hintText);
+    const int hintY = textY + textH + S(8), hintH = th > S(60) ? th : S(60);
+    const int btnH = FitHeight(S(28), g_font, S(10));
+    const int btnY = hintY + hintH + S(10);
+    const int okW = FitWidth(S(92), g_font, okText, S(24)), cancelW = FitWidth(S(92), g_font, cancelText, S(24));
+    if (!CreateForm(f, nullptr, title, w, btnY + btnH + S(12))) {
         FreeSecret(crlf);
         SecureZeroMemory(&tf.keys, sizeof tf.keys);
         return 1;
     }
     HWND h = f.hwnd;
     HWND lbl = Ctl(h, L"STATIC", T(L"Tunnelname:"), SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, -1);
-    MoveWindow(lbl, S(12), S(12), S(100), S(24), FALSE);   // so hoch wie das Feld: gemeinsame Mitte
+    MoveWindow(lbl, S(12), S(12), S(100), nameH, FALSE);   // so hoch wie das Feld: gemeinsame Mitte
     HWND nameEdit = Ctl(h, WC_EDITW, name, ES_AUTOHSCROLL | WS_TABSTOP | (tf.isNew ? 0 : ES_READONLY), IDC_F_NAME, WS_EX_CLIENTEDGE);
     SendMessageW(nameEdit, EM_SETLIMITTEXT, kNameLen - 1, 0);
-    MoveWindow(nameEdit, S(116), S(12), S(250), S(24), FALSE);
+    MoveWindow(nameEdit, S(116), S(12), S(250), nameH, FALSE);
     CenterEdit(nameEdit);
     HWND edit = Ctl(h, WC_EDITW, crlf ? crlf : L"[Interface]\r\nPrivateKey = \r\nAddress = \r\nDNS = \r\n\r\n[Peer]\r\nPublicKey = \r\nAllowedIPs = 0.0.0.0/0, ::/0\r\nEndpoint = \r\n",
                     ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
                     IDC_F_TEXT, WS_EX_CLIENTEDGE);
     SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_mono), TRUE);
-    MoveWindow(edit, S(12), S(46), S(596), S(396), FALSE);
+    MoveWindow(edit, S(12), textY, w - S(24), textH, FALSE);
     FreeSecret(crlf);
-    HWND hint = Ctl(h, L"STATIC",
-                    T(L"Private Schlüssel werden als (hidden) angezeigt und beim Speichern beibehalten; zum Ändern den neuen Schlüssel eintragen. Die Konfiguration wird verschlüsselt (DPAPI) im geschützten Ordner gespeichert (nur SYSTEM/Administratoren). Für einen Kill-Switch AllowedIPs = 0.0.0.0/0, ::/0 verwenden."),
-                    SS_LEFT, IDC_F_HINT);
-    MoveWindow(hint, S(12), S(450), S(596), S(60), FALSE);
-    HWND ok = Ctl(h, WC_BUTTONW, T(L"Speichern"), BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
-    HWND cancel = Ctl(h, WC_BUTTONW, T(L"Abbrechen"), BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
-    MoveWindow(ok, S(418), S(520), S(92), S(28), FALSE);
-    MoveWindow(cancel, S(516), S(520), S(92), S(28), FALSE);
+    HWND hint = Ctl(h, L"STATIC", hintText, SS_LEFT, IDC_F_HINT);
+    MoveWindow(hint, S(12), hintY, w - S(24), hintH, FALSE);
+    HWND ok = Ctl(h, WC_BUTTONW, okText, BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
+    HWND cancel = Ctl(h, WC_BUTTONW, cancelText, BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
+    MoveWindow(ok, w - S(12) - cancelW - S(6) - okW, btnY, okW, btnH, FALSE);
+    MoveWindow(cancel, w - S(12) - cancelW, btnY, cancelW, btnH, FALSE);
     const bool saved = RunForm(f, nullptr, tf.isNew ? IDC_F_NAME : IDC_F_TEXT);
     SecureZeroMemory(&tf.keys, sizeof tf.keys);
     return saved ? 0 : 1;

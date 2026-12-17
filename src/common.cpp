@@ -603,7 +603,7 @@ bool IsSecureObject(const wchar_t* path) {
 
 bool ConfigIsSecure(const Paths& p, wchar_t* err, size_t errCap) {
     if (!IsSecureObject(p.dataDir) || !IsSecureObject(p.cfg)) {
-        FormatBuf(err, errCap, T(L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren duerfen schreiben). Bitte Datei pruefen und ueber die Oberflaeche oder \"wgas setconfig\" neu uebernehmen."), p.cfg);
+        FormatBuf(err, errCap, T(L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren duerfen schreiben). Bitte Datei pruefen und als Administrator mit \"wgas setconfig <Datei>\" neu uebernehmen; das setzt auch die Rechte neu."), p.cfg);
         return false;
     }
     return true;
@@ -950,8 +950,18 @@ void QueryWlan(HANDLE& wlan, const NET_LUID& luid, IfInfo& f) {
     if (ca->isState == wlan_interface_state_connected) {
         const DOT11_SSID& s = ca->wlanAssociationAttributes.dot11Ssid;
         const int len = static_cast<int>(s.uSSIDLength > 32 ? 32 : s.uSSIDLength);
-        const int n = len ? MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<LPCCH>(s.ucSSID), len, f.ssid, kSsidLen - 1) : 0;
-        if (n > 0) { f.ssid[n] = 0; f.hasSsid = true; }
+        const LPCCH raw = reinterpret_cast<LPCCH>(s.ucSSID);
+        // Nur gueltiges UTF-8 taugt zum Vergleich: ungueltige Bytes wuerden zu U+FFFD, sodass z. B. "Caf\xE9"
+        // und "Caf\xE8" gleich aussaehen. Dann nur eine Anzeige behalten (ssidLossy), hasSsid bleibt false.
+        int n = len ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw, len, f.ssid, kSsidLen - 1) : 0;
+        if (n > 0) {
+            f.ssid[n] = 0;
+            f.hasSsid = true;
+        } else if (len) {
+            n = MultiByteToWideChar(CP_UTF8, 0, raw, len, f.ssid, kSsidLen - 1);
+            f.ssid[n > 0 ? n : 0] = 0;
+            f.ssidLossy = n > 0;
+        }
         const unsigned char* b = ca->wlanAssociationAttributes.dot11Bssid;
         if (!MacIsZero(b)) { memcpy(f.bssid, b, 6); f.hasBssid = true; }
     }

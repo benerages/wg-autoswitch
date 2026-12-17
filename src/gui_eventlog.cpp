@@ -16,6 +16,8 @@ int       g_logN;
 DWORD     g_logStamp = 0xFFFFFFFF;   // neueste Satznummer beim letzten Lesen
 DWORD     g_logLastRec;              // hoechste gelesene RecordNumber fuer inkrementelle Updates
 DWORD     g_logErr;                  // Fehler beim letzten Lesen (0 = keiner)
+ULONGLONG g_logOkTime;               // letztes erfolgreiches Lesen (FILETIME, UTC), 0 = noch nie
+ULONGLONG g_logFailTick;             // letzter Fehlversuch (GetTickCount64): Wiederholung hoechstens alle 10 s
 
 // Rueckgabe: Kennzahl fuer "neue Eintraege vorhanden"; bei Fehler 0 und err gesetzt.
 DWORD LogNewestRecord(DWORD& err) {
@@ -139,16 +141,29 @@ const wchar_t* LogTypeName(WORD type) {
 
 void ShowLogDetail() {
     const int i = SelectedIndex(IDC_LOG);
-    wchar_t text[900] = L"";
+    wchar_t text[1300] = L"";
+    // Lesefehler immer zuerst (unabhaengig von der Auswahl): die Liste zeigt dann den Stand des letzten
+    // erfolgreichen Lesens, nicht den aktuellen.
+    if (g_logErr != NO_ERROR) {
+        wchar_t why[300];
+        ErrorText(g_logErr, why, _countof(why));
+        if (g_logOkTime) {
+            wchar_t when[64];
+            FILETIME ft;
+            ft.dwLowDateTime = static_cast<DWORD>(g_logOkTime);
+            ft.dwHighDateTime = static_cast<DWORD>(g_logOkTime >> 32);
+            FormatLogTime(ft, when, _countof(when));
+            FormatBuf(text, _countof(text), T(L"Protokoll konnte nicht gelesen werden: %ls. Angezeigt wird der Stand von %ls."), why, when);
+        } else {
+            FormatBuf(text, _countof(text), T(L"Protokoll konnte nicht gelesen werden: %ls"), why);
+        }
+        if (i >= 0 && i < g_logN) Appendf(text, _countof(text), L"\r\n");
+    }
     if (i >= 0 && i < g_logN) {
         wchar_t when[64];
         FormatLogTime(g_log[i].time, when, _countof(when));
-        FormatBuf(text, _countof(text), L"%ls  ·  %ls\r\n%ls", when, LogTypeName(g_log[i].type), g_log[i].text);
-    } else if (g_logErr != NO_ERROR) {
-        wchar_t why[300];
-        ErrorText(g_logErr, why, _countof(why));
-        FormatBuf(text, _countof(text), T(L"Protokoll konnte nicht gelesen werden: %ls"), why);
-    } else {
+        Appendf(text, _countof(text), L"%ls  ·  %ls\r\n%ls", when, LogTypeName(g_log[i].type), g_log[i].text);
+    } else if (g_logErr == NO_ERROR) {
         StrCopy(text, _countof(text), g_logN ? T(L"Eintrag auswählen, um den ganzen Text zu sehen.")
                                              : T(L"Noch keine Einträge. Der Dienst schreibt nur Zustandswechsel ins Protokoll."));
     }
@@ -160,8 +175,18 @@ void FillLog(bool force) {
     const DWORD stamp = LogNewestRecord(stampErr);
     // Unveraenderter Stand (oder derselbe Fehler wie zuletzt): nichts neu lesen; neue Eintraege aendern stamp.
     if (!force && (stampErr == NO_ERROR ? stamp == g_logStamp : stampErr == g_logErr)) return;
-    g_logStamp = stamp;
-    g_logErr = stampErr != NO_ERROR ? stampErr : ReadServiceLog(force || g_logLastRec == 0);
+    // Nach einem Lesefehler erneut versuchen (g_logStamp blieb stehen), aber nicht bei jeder Statusabfrage.
+    const ULONGLONG now = GetTickCount64();
+    if (!force && g_logErr != NO_ERROR && stampErr == NO_ERROR && now - g_logFailTick < 10000) return;
+    // Ganz lesen nur beim ersten Mal (oder nach Leeren des Protokolls, siehe ReadServiceLog); sonst nur das
+    // Neue - auch beim Oeffnen der Seite, das sonst jedes Mal bis zu 20000 Saetze im Fenster-Thread liest.
+    g_logErr = stampErr != NO_ERROR ? stampErr : ReadServiceLog(g_logLastRec == 0);
+    if (g_logErr == NO_ERROR) {
+        g_logStamp = stamp;   // erst nach Erfolg: sonst gaelte der Stand als gelesen und es gaebe keinen neuen Versuch
+        g_logOkTime = NowFileTime();
+    } else {
+        g_logFailTick = now;
+    }
     HWND lv = Item(IDC_LOG);
     SendMessageW(lv, WM_SETREDRAW, FALSE, 0);
     EnsureRows(lv, g_logN);

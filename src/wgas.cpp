@@ -761,7 +761,7 @@ void LoadState(SvcState& st) {
         } else {
             // M22: ohne gespeicherten Fail-safe-Tunnel kein Schutz vortaeuschen; Grund geht ueber CFG an die Oberflaeche.
             Appendf(st.cfgErr, _countof(st.cfgErr),
-                    T(L" Kein Fail-safe-Tunnel gespeichert - ohne Tunnel! (Gueltige Konfiguration uebernehmen oder \"wgas install\" ausfuehren.)"));
+                    T(L" Kein Fail-safe-Tunnel gespeichert - ohne Tunnel! (Sicherung wiederherstellen oder als Administrator \"wgas setconfig <Datei> /force\" bzw. \"wgas install\" ausfuehren.)"));
             Log(EVENTLOG_ERROR_TYPE, T(L"Konfiguration nicht verwendbar: %ls"), st.cfgErr);
         }
     }
