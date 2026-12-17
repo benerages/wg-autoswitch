@@ -743,12 +743,12 @@ void LoadState(SvcState& st) {
     st.cfgValid = ok;
 }
 
-// false: Zeitgeber nicht gesetzt -> Pause nicht aktiv (GetLastError()).
-bool SetPause(SvcState& st, unsigned minutes) {
+// false: Zeitgeber nicht gesetzt -> Pause nicht aktiv (GetLastError()). who: anfragender Benutzer (Protokoll).
+bool SetPause(SvcState& st, unsigned minutes, const wchar_t* who) {
     if (minutes == 0) {
         FallbackClear(st);   // Fortsetzen ist eine Benutzeraktion
         CancelWaitableTimer(g_tmPause);
-        if (st.pausedUntil) Log(EVENTLOG_INFORMATION_TYPE, T(L"Pause aufgehoben."));
+        if (st.pausedUntil) Log(EVENTLOG_INFORMATION_TYPE, T(L"Pause aufgehoben. Benutzer: %ls"), who);
         st.pausedUntil = 0;
         return true;
     }
@@ -771,7 +771,7 @@ bool SetPause(SvcState& st, unsigned minutes) {
     GuardSync(st);       // Pause hebt die Sperre immer auf
     wchar_t t[32];
     FormatLocalTime(st.pausedUntil, t, _countof(t));
-    Log(EVENTLOG_INFORMATION_TYPE, T(L"Automatik pausiert bis %ls."), t);
+    Log(EVENTLOG_INFORMATION_TYPE, T(L"Automatik pausiert bis %ls. Benutzer: %ls"), t, who);
     return true;
 }
 
@@ -787,7 +787,7 @@ void PortalEnd(SvcState& st, int reason) {
 
 // Pipe "portal\tstart[\t<Browser>]": Filter -> Zeitlimit -> Tunnel aus -> Antwort "OK\t<Browser-Pfad>".
 // <Browser> ist der Standardbrowser des Benutzers; ResolvePortalBrowser prueft ihn und nimmt sonst Edge.
-void PortalStart(SvcState& st, const wchar_t* requested, wchar_t* rsp, size_t cap) {
+void PortalStart(SvcState& st, const wchar_t* requested, const wchar_t* who, wchar_t* rsp, size_t cap) {
     if (st.portalActive) { FormatBuf(rsp, cap, L"OK\t%ls", st.browserPath); return; }   // idempotent
     wchar_t edge[MAX_PATH];
     if (!ResolvePortalBrowser(requested, edge, _countof(edge))) {
@@ -827,7 +827,7 @@ void PortalStart(SvcState& st, const wchar_t* requested, wchar_t* rsp, size_t ca
         FormatBuf(rsp, cap, T(L"ERR\tPortal-Anmeldung konnte nicht gestartet werden (Zeitgeber, Fehler %lu). Bitte erneut versuchen."), te);
         return;
     }
-    if (st.pausedUntil) SetPause(st, 0);   // Pause wuerde Neubewertungen und damit das Ende blockieren
+    if (st.pausedUntil) SetPause(st, 0, who);   // Pause wuerde Neubewertungen und damit das Ende blockieren
     FallbackClear(st);
     st.portalActive = true;
     st.portalEndPending = 0;
@@ -1079,6 +1079,40 @@ void PipeStartWrite() {
         PipeReset();
 }
 
+// Benutzer der laufenden Pipe-Anfrage fuer das Protokoll: "DOMAENE\Benutzer", sonst die SID, sonst "?". Nie ein
+// Grund, die Anfrage abzulehnen. Die Clients verbinden mit SECURITY_IDENTIFICATION: Das genuegt, um das Token zu
+// lesen, und der Dienst kann damit nichts im Namen des Benutzers tun. Nur fuer Schaltbefehle, nicht fuer "status"
+// (LookupAccountSid kann bei Domaenenkonten kurz dauern).
+void PipeClientUser(wchar_t* out, size_t cap) {
+    StrCopy(out, cap, L"?");
+    if (g_pipe.h == INVALID_HANDLE_VALUE || !ImpersonateNamedPipeClient(g_pipe.h)) return;
+    HANDLE tok = nullptr;
+    const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok);
+    // Sofort zurueck zur eigenen Identitaet. Scheitert das, darf der Dienst-Thread keinesfalls als Benutzer
+    // weiterlaufen: Prozess beenden (der SCM startet den Dienst neu).
+    if (!RevertToSelf()) TerminateProcess(GetCurrentProcess(), ERROR_BAD_IMPERSONATION_LEVEL);
+    if (!opened) return;
+    alignas(8) BYTE buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD len = 0;
+    const bool haveUser = GetTokenInformation(tok, TokenUser, buf, sizeof buf, &len) != FALSE;
+    CloseHandle(tok);
+    if (!haveUser) return;
+    PSID sid = reinterpret_cast<TOKEN_USER*>(buf)->User.Sid;
+    wchar_t name[128], dom[128];
+    DWORD cn = _countof(name), cd = _countof(dom);
+    SID_NAME_USE use;
+    if (LookupAccountSidW(nullptr, sid, name, &cn, dom, &cd, &use)) {
+        if (dom[0]) FormatBuf(out, cap, L"%ls\\%ls", dom, name);
+        else        StrCopy(out, cap, name);
+        return;
+    }
+    LPWSTR s = nullptr;
+    if (ConvertSidToStringSidW(sid, &s)) {
+        StrCopy(out, cap, s);
+        LocalFree(s);
+    }
+}
+
 // Statusantwort: Tab-getrennte Zeilen (Format siehe gui.cpp, ParseStatus).
 void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     out[0] = 0;
@@ -1156,9 +1190,11 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
     const wchar_t* arg = NextField(p);
     rsp[0] = 0;
     if (StrEq(cmd, L"status")) { BuildStatus(st, rsp, cap); return; }
+    wchar_t who[260];   // fuer das Protokoll der Schaltbefehle
+    PipeClientUser(who, _countof(who));
 
     if (StrEq(cmd, L"portal")) {
-        if (StrEq(arg, L"start")) { PortalStart(st, NextField(p), rsp, cap); return; }
+        if (StrEq(arg, L"start")) { PortalStart(st, NextField(p), who, rsp, cap); return; }
         if (StrEq(arg, L"stop")) {
             PortalEnd(st, kPortalEndCancel);   // nicht aktiv: nichts zu tun
             FormatBuf(rsp, cap, L"OK");
@@ -1190,8 +1226,9 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
         st.manualFp = st.lastFp;
         StrCopy(st.manualTunnel, kNameLen, connect ? arg : L"");
         StrCopy(st.lastTarget, kNameLen, st.manualTunnel);
-        if (connect) Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell verbunden: \"%ls\" (gilt bis zum naechsten Netzwechsel)."), st.manualTunnel);
-        else         Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell getrennt (gilt bis zum naechsten Netzwechsel)."));
+        if (connect) Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell verbunden: \"%ls\" (gilt bis zum naechsten Netzwechsel). Benutzer: %ls"),
+                         st.manualTunnel, who);
+        else         Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell getrennt (gilt bis zum naechsten Netzwechsel). Benutzer: %ls"), who);
         CancelWaitableTimer(g_tmCaptive);
         // B2: Trennen hebt die Sperre auf; Verbinden sperrt im fremden Netz, bis der Tunnel laeuft (switching).
         GuardBefore(st, st.manualTunnel, st.lastDecision.tunnel >= 0, st.lastFp);
@@ -1205,6 +1242,7 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
         return;
     }
     if (StrEq(cmd, L"auto")) {
+        Log(EVENTLOG_INFORMATION_TYPE, T(L"Zurueck zur Automatik. Benutzer: %ls"), who);
         FallbackClear(st);
         st.manual = false;
         if (!st.pausedUntil) Evaluate(st, false);
@@ -1218,7 +1256,7 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
             FormatBuf(rsp, cap, T(L"ERR\tMinuten 0..1440."));
             return;
         }
-        if (!SetPause(st, minutes)) {
+        if (!SetPause(st, minutes, who)) {
             const DWORD pe = GetLastError();
             wchar_t sys[256];
             SysMessage(pe, sys, _countof(sys));
@@ -1499,7 +1537,10 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
             }
             break;
         case WAIT_OBJECT_0 + 2:                                                       // SCM-Reload
-            LoadState(st);
+            LoadState(st);   // Fehler protokolliert LoadState selbst
+            if (st.cfgValid)
+                Log(EVENTLOG_INFORMATION_TYPE, T(L"Konfiguration neu geladen. Regeln: %d, Standardtunnel \"%ls\"."),
+                    g_cfg.ruleCount, TunnelLabel(g_cfg, g_cfg.defaultTunnel));
             st.manual = false;   // neue Regeln/Konfiguration direkt anwenden
             FallbackClear(st);
             CancelWaitableTimer(g_tmDebounce);

@@ -3,7 +3,7 @@
 ## Security
 
 - The service runs as the virtual account `NT SERVICE\WgAutoSwitch` with only `SeChangeNotifyPrivilege` and `SeCreateGlobalPrivilege` (for the state signal to the GUI). On the WireGuard tunnel services it may only start, stop and query status, granted by service ACL.
-- Named pipe `\\.\pipe\WgAutoSwitch`: local only, network logons denied; accessible to SYSTEM, Administrators and interactively signed-in users. It accepts only status, connect, disconnect and pause. Configuration and keys can only be changed by Administrators.
+- Named pipe `\\.\pipe\WgAutoSwitch`: local only, network logons denied; accessible to SYSTEM, Administrators and interactively signed-in users. It accepts only status, connect, disconnect, pause and portal sign-in; connect, disconnect, pause, resume and *back to automation* are written to the event log with the requesting user (read from the client's identification-level token). Configuration and keys can only be changed by Administrators.
 - The GUI checks that the pipe server really is the service (process ID) and connects at identification level only.
 - No listening ports, no telemetry. The only network access is the update check described in [PRIVACY.md](../PRIVACY.md) and, during portal sign-in only, the connectivity check to `www.msftconnecttest.com`; updates are installed only after confirmation and only if their checksum list carries a valid release signature.
 - `config.ini` is owned by Administrators; the service can only read it. If the file permissions are unsafe, the fail-safe applies.
