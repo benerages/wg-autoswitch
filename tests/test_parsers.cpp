@@ -366,6 +366,17 @@ static void TestParseStatusSwitchNote() {
     CHECK(!WifiNameMissing(m.ifs, m.nIf));
     CHECK(SwitchNoteReason(m.cfg, m.ifRule, m.nIf, m.target, k) == SwitchReason::OffTrusted && k == 0);
 
+    // WLAN-Name ohne gueltiges UTF-8 (optionales letztes Feld): nur Anzeige, nie hasSsid, kein Standorthinweis
+    StrCopy(buf, _countof(buf),
+            L"V\t2\nSVC\tauto\t0\t\nTARGET\twg-home\t0\t0\t0\n"
+            L"IF\t2\tWLAN\t00:11:22:33:44:55\t\t\t02:00:00:00:00:09\t\tCaf\xFFFD\n");
+    ParseStatus(buf, m);
+    CHECK(m.nIf == 1);
+    CHECK(!m.ifs[0].hasSsid);
+    CHECK(m.ifs[0].ssidLossy);
+    CHECK(StrEq(m.ifs[0].ssid, L"Caf\xFFFD"));
+    CHECK(!WifiNameMissing(m.ifs, m.nIf));
+
     // kein Netz
     StrCopy(buf, _countof(buf), L"V\t2\nSVC\tauto\t0\t\nTARGET\t\t0\t0\t0\n");
     ParseStatus(buf, m);

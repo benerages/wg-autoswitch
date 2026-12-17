@@ -1181,9 +1181,13 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
         SanitizeField(f.alias, f1, _countof(f1));
         SanitizeField(f.hasSsid ? f.ssid : L"", f2, _countof(f2));
         SanitizeField(f.dnsSuffix, f3, _countof(f3));
+        // WLAN-Name ohne gueltiges UTF-8: nur zur Anzeige, als eigenes letztes Feld. Das SSID-Feld bleibt leer,
+        // damit auch aeltere Oberflaechen daraus keine Regel bauen.
+        wchar_t lossy[kSsidLen] = L"";
+        if (f.ssidLossy) SanitizeField(f.ssid, lossy, _countof(lossy));
         const int r = MatchRule(g_cfg, f);
-        Appendf(out, cap, L"IF\t%d\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\n", static_cast<int>(f.kind), f1, mac, f3, f2,
-                bssid, r >= 0 ? g_cfg.rules[r].name : L"");
+        Appendf(out, cap, L"IF\t%d\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\n", static_cast<int>(f.kind), f1, mac, f3, f2,
+                bssid, r >= 0 ? g_cfg.rules[r].name : L"", lossy);
     }
 
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
@@ -1855,7 +1859,10 @@ void PrintSnapshot(const Config* c, const Snapshot& s, Connectivity conn) {
         Out(T(L"      Gateway-MAC : %ls\n"), f.hasMac ? mac : T(L"(nicht ermittelbar)"));
         Out(T(L"      DNS-Suffix  : %ls\n"), f.dnsSuffix[0] ? f.dnsSuffix : T(L"(keines)"));
         if (f.kind == IfKind::Wifi) {
-            Out(L"      SSID        : %ls\n", f.hasSsid ? f.ssid : T(L"(nicht lesbar - Standortdienste?)"));
+            if (f.ssidLossy)
+                Out(T(L"      SSID        : %ls (kein gültiges UTF-8 – für Regeln nicht verwendbar)\n"), f.ssid);
+            else
+                Out(L"      SSID        : %ls\n", f.hasSsid ? f.ssid : T(L"(nicht lesbar - Standortdienste?)"));
             MacToStr(f.bssid, mac, _countof(mac));
             Out(L"      BSSID       : %ls\n", f.hasBssid ? mac : T(L"(nicht lesbar)"));
         }

@@ -1334,6 +1334,9 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
             if (ssid[0]) { f.hasSsid = true; StrCopy(f.ssid, kSsidLen, ssid); }
             f.hasBssid = ParseMac(NextField(p), f.bssid);
             StrCopy(m.ifRule[m.nIf], kRuleLen, NextField(p));
+            // Optionales Feld (ab 1.9.0): WLAN-Name ohne gueltiges UTF-8, nur zur Anzeige.
+            const wchar_t* lossy = NextField(p);
+            if (!f.hasSsid && lossy[0]) { f.ssidLossy = true; StrCopy(f.ssid, kSsidLen, lossy); }
             ++m.nIf;
         } else if (StrEq(tag, L"TUN") && m.nTun < kMaxKnown) {
             TunInfo& t = m.tun[m.nTun++];

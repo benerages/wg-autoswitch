@@ -1866,6 +1866,10 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Status-Pipe nicht verfuegbar (Fehler %lu); Oberflaeche ohne Verbindung. Neuer Versuch alle 10 s.",
       L"Status-Pipe nicht verfügbar (Fehler %lu); Oberfläche ohne Verbindung. Neuer Versuch alle 10 s.",
       L"Status pipe not available (error %lu); the app cannot connect. Retrying every 10 s." },
+    // --- 1.9.0 Nachtrag: WLAN-Name ohne gueltiges UTF-8 ---
+    { L"      SSID        : %ls (kein gültiges UTF-8 – für Regeln nicht verwendbar)\n",
+      nullptr,
+      L"      SSID        : %ls (not valid UTF-8 – cannot be used in rules)\n" },
     // --- 1.9.0 WP-C Oberflaeche ---
     { L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren duerfen schreiben). Bitte Datei pruefen und als Administrator mit \"wgas setconfig <Datei>\" neu uebernehmen; das setzt auch die Rechte neu.",
       L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren dürfen schreiben). Bitte Datei prüfen und als Administrator mit «wgas setconfig <Datei>» neu übernehmen; das setzt auch die Rechte neu.",

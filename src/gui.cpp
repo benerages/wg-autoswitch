@@ -2058,7 +2058,7 @@ void PaintNetCards(HDC dc) {
         bool mono[5];
         int rows = 0;
         if (f.kind == IfKind::Wifi) {
-            keys[rows] = T(L"SSID"); vals[rows] = f.hasSsid ? f.ssid : T(L"(nicht lesbar)"); mono[rows++] = false;
+            keys[rows] = T(L"SSID"); vals[rows] = f.hasSsid || f.ssidLossy ? f.ssid : T(L"(nicht lesbar)"); mono[rows++] = false;
             keys[rows] = T(L"BSSID"); vals[rows] = f.hasBssid ? bssid : L"–"; mono[rows++] = true;
         }
         keys[rows] = T(L"Gateway-MAC"); vals[rows] = f.hasMac ? mac : T(L"(nicht ermittelbar)"); mono[rows++] = f.hasMac;
