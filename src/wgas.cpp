@@ -1979,38 +1979,117 @@ bool WriteTunnelDpapi(const wchar_t* stem, const BYTE* plain, DWORD len, const w
     return false;
 }
 
+// Dateien eines Tunnels im Tunnelordner: <name>.conf.dpapi, Zwischenstand .tmp, Sicherung .bak, Altbestand .conf.
+struct TunnelFiles {
+    wchar_t finalPath[MAX_PATH], staged[MAX_PATH], bak[MAX_PATH], legacy[MAX_PATH];
+};
+
+bool GetTunnelFiles(const wchar_t* stem, TunnelFiles& f) {
+    return TunnelFilePath(g_paths, stem, true, f.finalPath, MAX_PATH) &&
+           TunnelFilePath(g_paths, stem, false, f.legacy, MAX_PATH) &&
+           FormatExact(f.staged, _countof(f.staged), L"%ls.tmp", f.finalPath) &&
+           FormatExact(f.bak, _countof(f.bak), L"%ls.bak", f.finalPath);
+}
+
+// Bisheriger Stand eines Tunnels, festgehalten von InstallTunnelTx: genug, um ihn zurueckzusetzen.
+struct TunnelUndo {
+    wchar_t stem[kNameLen];
+    bool    hadFinal;            // <name>.conf.dpapi gab es schon; sie liegt jetzt als .bak daneben
+    bool    hadService;
+    bool    wasRunning;
+    wchar_t oldConf[MAX_PATH];   // Konfigurationspfad des bisherigen Dienstes ("" = unbekannt)
+};
+
+// Eine liegengebliebene .bak stammt aus einem abgebrochenen Vorgang und kann die einzige Kopie des bisherigen
+// Schluessels sein: nie ueberschreiben. true = vorhanden (Meldung ist ausgegeben, nichts geaendert).
+bool LeftoverTunnelBak(const wchar_t* stem, const wchar_t* bak) {
+    if (!FileExists(bak)) return false;
+    Err(T(L"Fehler: %ls stammt von einem abgebrochenen Vorgang und enthält vielleicht die einzige Kopie des bisherigen Tunnels «%ls». Sie wird nicht überschrieben. Bitte prüfen: Wird sie noch gebraucht, kopiere sie in einen anderen Ordner, benenne sie in «%ls.conf.dpapi» um und importiere sie mit «wgas import»; sonst lösche sie. Danach erneut versuchen.\n"),
+        bak, stem, stem);
+    return true;
+}
+
+// Setzt einen Tunnel auf den Stand u zurueck: neuen Dienst und neue Datei entfernen, Sicherung zurueck,
+// bisherigen Dienst wieder einrichten (Zustand wie vorher). moved: die neue Datei liegt schon an ihrem Platz,
+// sonst nur der Zwischenstand. Meldet das Ergebnis selbst; false = nicht vollstaendig zurueckgesetzt.
+bool RollbackTunnel(SC_HANDLE scm, const TunnelUndo& u, bool moved, const wchar_t* sid) {
+    TunnelFiles f;
+    if (!GetTunnelFiles(u.stem, f)) { PrintError(u.stem, ERROR_FILENAME_EXCED_RANGE); return false; }
+    const bool wasNew = !u.hadFinal && !u.hadService;
+    const wchar_t* keep = u.hadFinal ? f.bak : u.hadService ? (u.oldConf[0] ? u.oldConf : f.legacy) : g_paths.tunDir;
+    bool restored = true;
+    if (moved) {
+        if (UninstallTunnelService(scm, u.stem) != NO_ERROR) restored = false;
+        else WipeFile(f.finalPath);
+    } else {
+        WipeFile(f.staged);
+    }
+    if (restored && u.hadFinal) {
+        if (MoveFileExW(f.bak, f.finalPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) keep = f.finalPath;
+        else restored = false;
+    }
+    if (restored && u.hadService && QueryTunnel(scm, u.stem) == TState::Missing) {
+        const wchar_t* conf = u.oldConf[0] ? u.oldConf : u.hadFinal ? f.finalPath : f.legacy;
+        if (!FileExists(conf) || RunWireGuard(L"/installtunnelservice", conf) != 0 || !WaitServiceExists(scm, u.stem, true)) {
+            restored = false;
+        } else {
+            PrepareTunnelService(scm, u.stem, sid);
+            if (!u.wasRunning) StopTunnel(scm, u.stem);
+        }
+    }
+    if (restored) Out(T(L"Der bisherige Stand von \"%ls\" wurde wiederhergestellt.\n"), u.stem);
+    else if (wasNew) Err(T(L"Fehler: Der neue Tunnel «%ls» liess sich nicht wieder entfernen. Bitte mit «wgas remove %ls» entfernen.\n"), u.stem, u.stem);
+    else Err(T(L"Fehler: Der bisherige Tunnel \"%ls\" konnte nicht vollstaendig wiederhergestellt werden. Die Konfiguration liegt in %ls.\n"),
+             u.stem, keep);
+    return restored;
+}
+
+// Abschluss nach Erfolg: Sicherung und Klartext-Altbestand sicher loeschen.
+void FinishTunnelTx(const TunnelUndo& u) {
+    TunnelFiles f;
+    if (!GetTunnelFiles(u.stem, f)) return;
+    if (u.hadFinal && !WipeFile(f.bak))
+        Warn(T(L"WARNUNG: %ls liess sich nicht loeschen (Fehler %lu).\n"), f.bak, GetLastError());
+    if (FileExists(f.legacy) && !WipeFile(f.legacy))
+        Warn(T(L"WARNUNG: %ls liess sich nicht loeschen (Fehler %lu).\n"), f.legacy, GetLastError());
+}
+
 // C1: Installiert bzw. ersetzt einen Tunnel transaktional. Bisherige Datei und bisheriger Dienst
 // bleiben erhalten, bis der neue Dienst sicher installiert ist; jeder Fehler stellt sie wieder her.
 // Gespeichert wird nur verschluesselt (<name>.conf.dpapi, L20); ein Klartext-Altbestand wird erst
 // nach Erfolg sicher geloescht.
-bool InstallTunnelTx(SC_HANDLE scm, const wchar_t* stem, const BYTE* plain, DWORD len, const wchar_t* sid) {
-    wchar_t finalPath[MAX_PATH], staged[MAX_PATH], bak[MAX_PATH], legacy[MAX_PATH];
-    if (!TunnelFilePath(g_paths, stem, true, finalPath, MAX_PATH) ||
-        !TunnelFilePath(g_paths, stem, false, legacy, MAX_PATH) ||
-        !FormatExact(staged, _countof(staged), L"%ls.tmp", finalPath) ||
-        !FormatExact(bak, _countof(bak), L"%ls.bak", finalPath)) {
+// keepUndo: Sicherung (.bak) und Altbestand bleiben nach Erfolg liegen, *keepUndo beschreibt den bisherigen
+// Stand. Der Aufrufer schliesst spaeter mit FinishTunnelTx ab oder setzt mit RollbackTunnel(.., true, ..) zurueck
+// (Wiederherstellung einer Sicherung: alle Tunnel oder keiner).
+bool InstallTunnelTx(SC_HANDLE scm, const wchar_t* stem, const BYTE* plain, DWORD len, const wchar_t* sid,
+                     TunnelUndo* keepUndo = nullptr) {
+    TunnelFiles f;
+    if (!GetTunnelFiles(stem, f)) {
         PrintError(stem, ERROR_FILENAME_EXCED_RANGE);
         return false;
     }
+    if (LeftoverTunnelBak(stem, f.bak)) return false;
     // 1. Neue Fassung verschluesselt und geprueft neben die bisherige legen.
-    if (!WriteTunnelDpapi(stem, plain, len, staged)) { PrintError(staged, GetLastError()); return false; }
+    if (!WriteTunnelDpapi(stem, plain, len, f.staged)) { PrintError(f.staged, GetLastError()); return false; }
 
     // 2. Bisherigen Stand festhalten: Dienst, dessen Konfigurationspfad, Datei als Sicherung.
     const TState before = QueryTunnel(scm, stem);
     if (before == TState::Error) {
-        WipeFile(staged);
+        WipeFile(f.staged);
         PrintError(stem, ERROR_ACCESS_DENIED);
         return false;
     }
-    const bool hadService = before != TState::Missing;
-    const bool wasRunning = before == TState::Running || before == TState::StartPending;
-    wchar_t oldConf[MAX_PATH] = L"";
-    if (hadService) TunnelServiceConfPath(scm, stem, oldConf, _countof(oldConf));
-    const bool hadFinal = FileExists(finalPath);
-    if (hadFinal && !MoveFileExW(finalPath, bak, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    TunnelUndo u;
+    ZeroMemory(&u, sizeof u);
+    StrCopy(u.stem, kNameLen, stem);
+    u.hadService = before != TState::Missing;
+    u.wasRunning = before == TState::Running || before == TState::StartPending;
+    if (u.hadService) TunnelServiceConfPath(scm, stem, u.oldConf, _countof(u.oldConf));
+    u.hadFinal = FileExists(f.finalPath);
+    if (u.hadFinal && !MoveFileExW(f.finalPath, f.bak, MOVEFILE_WRITE_THROUGH)) {   // nie eine .bak ersetzen
         const DWORD e = GetLastError();
-        WipeFile(staged);
-        PrintError(finalPath, e);
+        WipeFile(f.staged);
+        PrintError(f.finalPath, e);
         return false;
     }
 
@@ -2018,19 +2097,19 @@ bool InstallTunnelTx(SC_HANDLE scm, const wchar_t* stem, const BYTE* plain, DWOR
     DWORD err = NO_ERROR;
     const wchar_t* what = L"";
     bool moved = false;
-    if (hadService) {
+    if (u.hadService) {
         Out(T(L"Bestehender Tunnel \"%ls\" wird ersetzt.\n"), stem);
         err = UninstallTunnelService(scm, stem);
         what = L"wireguard.exe /uninstalltunnelservice";
     }
     if (err == NO_ERROR) {
-        if (!MoveFileExW(staged, finalPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (!MoveFileExW(f.staged, f.finalPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             err = GetLastError();
-            what = finalPath;
+            what = f.finalPath;
         } else {
             moved = true;
             what = L"wireguard.exe /installtunnelservice";
-            const DWORD rc = RunWireGuard(L"/installtunnelservice", finalPath);
+            const DWORD rc = RunWireGuard(L"/installtunnelservice", f.finalPath);
             if (rc != 0) err = rc;
             else if (!WaitServiceExists(scm, stem, true)) err = ERROR_SERVICE_DOES_NOT_EXIST;
         }
@@ -2038,44 +2117,19 @@ bool InstallTunnelTx(SC_HANDLE scm, const wchar_t* stem, const BYTE* plain, DWOR
     if (err != NO_ERROR) {
         PrintError(what, err);
         // Rueckabwicklung: neuen (evtl. halb installierten) Dienst und neue Datei entfernen, alten Stand zurueck.
-        const wchar_t* keep = hadFinal ? bak : hadService ? (oldConf[0] ? oldConf : legacy) : g_paths.tunDir;
-        bool restored = true;
-        if (moved) {
-            if (UninstallTunnelService(scm, stem) != NO_ERROR) restored = false;
-            else WipeFile(finalPath);
-        } else {
-            WipeFile(staged);
-        }
-        if (restored && hadFinal) {
-            if (MoveFileExW(bak, finalPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) keep = finalPath;
-            else restored = false;
-        }
-        if (restored && hadService && QueryTunnel(scm, stem) == TState::Missing) {
-            const wchar_t* conf = oldConf[0] ? oldConf : hadFinal ? finalPath : legacy;
-            if (!FileExists(conf) || RunWireGuard(L"/installtunnelservice", conf) != 0 || !WaitServiceExists(scm, stem, true)) {
-                restored = false;
-            } else {
-                PrepareTunnelService(scm, stem, sid);
-                if (!wasRunning) StopTunnel(scm, stem);
-            }
-        }
-        if (restored) Out(T(L"Der bisherige Stand von \"%ls\" wurde wiederhergestellt.\n"), stem);
-        else Err(T(L"Fehler: Der bisherige Tunnel \"%ls\" konnte nicht vollstaendig wiederhergestellt werden. Die Konfiguration liegt in %ls.\n"),
-                 stem, keep);
+        RollbackTunnel(scm, u, moved, sid);
         return false;
     }
 
     // 4. Erfolg: Starttyp/Rechte, Zustand wie vorher, Sicherung und Klartext-Altbestand sicher loeschen.
     if (!PrepareTunnelService(scm, stem, sid))
         Warn(T(L"WARNUNG: Rechte fuer \"%ls\" nicht vollstaendig gesetzt (erst \"wgas install\"?).\n"), stem);
-    if (!wasRunning) {   // WireGuard startet den Tunnel sofort - ab jetzt entscheidet WG-AutoSwitch.
+    if (!u.wasRunning) {   // WireGuard startet den Tunnel sofort - ab jetzt entscheidet WG-AutoSwitch.
         const DWORD se = StopTunnel(scm, stem);
         if (se != NO_ERROR) Warn(T(L"WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"), T(L"Tunnel anhalten"), se);
     }
-    if (hadFinal && !WipeFile(bak))
-        Warn(T(L"WARNUNG: %ls liess sich nicht loeschen (Fehler %lu).\n"), bak, GetLastError());
-    if (FileExists(legacy) && !WipeFile(legacy))
-        Warn(T(L"WARNUNG: %ls liess sich nicht loeschen (Fehler %lu).\n"), legacy, GetLastError());
+    if (keepUndo) *keepUndo = u;
+    else FinishTunnelTx(u);
     return true;
 }
 
@@ -3053,9 +3107,39 @@ bool GetBackupPassword(const wchar_t* pwfile, bool forBackup, Password& pw) {
     return ok;
 }
 
-// Liest config.ini und alle Tunnel (entschluesselt) in den Container. false = Meldung ist ausgegeben.
-bool CollectBackup(BackupBuf& b, int& tunnels) {
+// Haengt «name» an eine Komma-Liste an (Meldungen mit mehreren Tunneln).
+void AppendName(wchar_t* list, size_t cap, const wchar_t* name) {
+    Appendf(list, cap, list[0] ? L", «%ls»" : L"«%ls»", name);
+}
+
+// Tunnel, die die Regeln verwenden oder als Dienst installiert sind, aber nicht unter den gespeicherten
+// (saved) - z. B. in der WireGuard-App angelegt. Ihre Schluessel kennt WG-AutoSwitch nicht; die Sicherung
+// soll sie nennen statt sie still wegzulassen.
+void ListUnsavedTunnels(const wchar_t (*saved)[kNameLen], int n, wchar_t* out, size_t cap) {
+    out[0] = 0;
+    static Config cfg;
+    wchar_t err[512];
+    const bool cfgOk = LoadConfig(g_paths.cfg, cfg, err, _countof(err));
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
+    const DWORD scmErr = scm ? NO_ERROR : GetLastError();
+    KnownTunnels k;
+    if (!EnumTunnels(scm, cfgOk ? &cfg : nullptr, k)) {
+        const DWORD e = scm ? GetLastError() : scmErr;
+        Warn(T(L"WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"), T(L"Tunnel-Dienste auflisten"), e ? e : ERROR_NOT_ENOUGH_MEMORY);
+    }
+    if (scm) CloseServiceHandle(scm);
+    for (int i = 0; i < k.n; ++i) {
+        bool found = false;
+        for (int j = 0; j < n && !found; ++j) found = StrIEq(saved[j], k.names[i]);
+        if (!found) AppendName(out, cap, k.names[i]);
+    }
+}
+
+// Liest config.ini und alle von WG-AutoSwitch gespeicherten Tunnel (entschluesselt) in den Container.
+// notSaved: Tunnel, die nicht hineinkommen (siehe ListUnsavedTunnels). false = Meldung ist ausgegeben.
+bool CollectBackup(BackupBuf& b, int& tunnels, wchar_t* notSaved, size_t notSavedCap) {
     tunnels = 0;
+    notSaved[0] = 0;
     if (!FileExists(g_paths.cfg)) {
         Err(T(L"Fehler: Keine config.ini vorhanden (%ls) - es gibt nichts zu sichern.\n"), g_paths.cfg);
         return false;
@@ -3080,9 +3164,12 @@ bool CollectBackup(BackupBuf& b, int& tunnels) {
     HANDLE h = FindFirstFileW(pattern, &fd);
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD e = GetLastError();
-        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return true;   // noch keine Tunnel
-        PrintError(g_paths.tunDir, e);
-        return false;
+        if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) {
+            PrintError(g_paths.tunDir, e);
+            return false;
+        }
+        ListUnsavedTunnels(names, 0, notSaved, notSavedCap);   // noch keine eigenen Tunnel
+        return true;
     }
     bool ok = true;
     do {
@@ -3124,6 +3211,7 @@ bool CollectBackup(BackupBuf& b, int& tunnels) {
             ++tunnels;
         }
     }
+    if (ok) ListUnsavedTunnels(names, n, notSaved, notSavedCap);
     return ok;
 }
 
@@ -3175,7 +3263,8 @@ int CmdBackup(const wchar_t* file, const Password& pw) {
     BackupBuf b = {};
     int tunnels = 0;
     int rc = 1;
-    if (CollectBackup(b, tunnels)) {
+    wchar_t notSaved[kMaxKnown * (kNameLen + 4)];
+    if (CollectBackup(b, tunnels, notSaved, _countof(notSaved))) {
         BYTE* enc = nullptr;
         DWORD encLen = 0;
         if (!BackupEncrypt(b.p, b.len, reinterpret_cast<const BYTE*>(pw.utf8), pw.len, kBackupIterations, enc, encLen)) {
@@ -3187,6 +3276,9 @@ int CmdBackup(const wchar_t* file, const Password& pw) {
                 fn && fn < MAX_PATH ? full : file, tunnels);
             if (tunnels > 0)
                 Out(T(L"WICHTIG: Die Datei enthaelt die privaten Schluessel der Tunnel und ist nur durch das Passwort geschuetzt. Ohne das Passwort laesst sie sich nicht wiederherstellen.\n"));
+            if (notSaved[0])
+                Warn(T(L"WARNUNG: Nicht in der Sicherung: %ls. Diese Tunnel sind nicht in WG-AutoSwitch gespeichert (zum Beispiel in der WireGuard-App angelegt) oder fehlen. Zum Mitsichern ihre .conf-Datei mit «wgas import» (oder Seite «Tunnel» › Importieren) übernehmen und die Sicherung wiederholen.\n"),
+                     notSaved);
             rc = 0;
         }
         BackupFreeBytes(enc, encLen);
@@ -3229,13 +3321,15 @@ bool TunnelUnchanged(SC_HANDLE scm, const wchar_t* name, const BYTE* data, DWORD
     return same;
 }
 
-// Reihenfolge: alles pruefen -> Tunnel ergaenzen/ersetzen (je Tunnel transaktional) -> config.ini ersetzen
-// (nur wenn alle Tunnel da sind, denn sie verweist auf sie) -> Fail-safe -> Dienst neu laden.
+// Reihenfolge: alles pruefen -> Tunnel ergaenzen/ersetzen -> config.ini ersetzen (verweist auf die Tunnel)
+// -> Fail-safe -> Dienst neu laden. Alles oder nichts: Scheitert ein Tunnel oder config.ini, werden die schon
+// eingespielten Tunnel aus ihren Sicherungen (.bak) zurueckgesetzt; die Sicherungen fallen erst am Ende weg.
 int RestoreEntries(const BackupEntry* e, int n) {
     wchar_t sid[128] = L"";
     const bool haveSid = GetServiceSidString(sid, _countof(sid));
+    const wchar_t* svcSid = haveSid ? sid : nullptr;
     wchar_t dataSddl[256];
-    const bool sddlOk = AdminSddl(true, haveSid ? sid : nullptr, dataSddl, _countof(dataSddl));
+    const bool sddlOk = AdminSddl(true, svcSid, dataSddl, _countof(dataSddl));
     if (!sddlOk || !CreateSecureDir(g_paths.dataDir, dataSddl) ||
         !CreateSecureDir(g_paths.tunDir, kSddlAdminDir)) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
@@ -3247,10 +3341,15 @@ int RestoreEntries(const BackupEntry* e, int n) {
         if (e[i].type == kBackupConfig) cfg = &e[i];
         else ++tunnels;
     }
-    // 1. Pruefen, bevor irgendetwas geaendert wird
-    bool valid = cfg && CheckRestoreConfig(cfg->data, cfg->len, haveSid ? sid : nullptr);
-    for (int i = 0; valid && i < n; ++i)
-        if (e[i].type == kBackupTunnel && !CheckTunnelConf(e[i].name, e[i].data, e[i].len)) valid = false;
+    // 1. Pruefen, bevor irgendetwas geaendert wird (auch: keine liegengebliebene .bak eines Tunnels)
+    bool valid = cfg && CheckRestoreConfig(cfg->data, cfg->len, svcSid);
+    for (int i = 0; valid && i < n; ++i) {
+        if (e[i].type != kBackupTunnel) continue;
+        TunnelFiles f;
+        if (!CheckTunnelConf(e[i].name, e[i].data, e[i].len)) valid = false;
+        else if (!GetTunnelFiles(e[i].name, f)) { PrintError(e[i].name, ERROR_FILENAME_EXCED_RANGE); valid = false; }
+        else if (LeftoverTunnelBak(e[i].name, f.bak)) valid = false;
+    }
     if (valid && tunnels > 0 && !FileExists(g_paths.wgExe)) {
         PrintError(T(L"WireGuard fuer Windows nicht installiert"), ERROR_FILE_NOT_FOUND);
         valid = false;
@@ -3260,11 +3359,13 @@ int RestoreEntries(const BackupEntry* e, int n) {
         return 1;
     }
 
-    // 2. Tunnel ergaenzen bzw. gleichnamige ersetzen; andere bleiben unberuehrt.
+    // 2. Tunnel ergaenzen bzw. gleichnamige ersetzen; andere bleiben unberuehrt. Beim ersten Fehler aufhoeren.
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) { PrintError(T(L"Dienststeuerung oeffnen"), GetLastError()); return 1; }
-    int added = 0, replaced = 0, unchanged = 0, failed = 0;
-    for (int i = 0; i < n; ++i) {
+    static TunnelUndo undo[kBackupMaxEntries];
+    int nUndo = 0, added = 0, replaced = 0, unchanged = 0;
+    bool ok = true;
+    for (int i = 0; ok && i < n; ++i) {
         if (e[i].type != kBackupTunnel) continue;
         const BYTE* data = e[i].data;
         DWORD len = e[i].len;
@@ -3275,33 +3376,50 @@ int RestoreEntries(const BackupEntry* e, int n) {
             continue;
         }
         const bool existed = QueryTunnel(scm, e[i].name) != TState::Missing || TunnelConfigExists(g_paths, e[i].name);
-        if (InstallTunnelTx(scm, e[i].name, data, len, haveSid ? sid : nullptr)) {
+        if (InstallTunnelTx(scm, e[i].name, data, len, svcSid, &undo[nUndo])) {
+            ++nUndo;
             ++(existed ? replaced : added);
             Out(T(L"Tunnel \"%ls\" wiederhergestellt.\n"), e[i].name);
         } else {
-            ++failed;
+            Err(T(L"Fehler: Tunnel «%ls» konnte nicht wiederhergestellt werden (siehe oben).\n"), e[i].name);
+            ok = false;
         }
     }
-    CloseServiceHandle(scm);
-    if (failed) {
-        Err(T(L"Fehler: %d von %d Tunneln konnten nicht wiederhergestellt werden. Die Konfiguration wurde deshalb nicht ersetzt; bereits eingespielte Tunnel bleiben. Bitte die Ursache beheben und die Wiederherstellung wiederholen.\n"),
-            failed, tunnels);
-        NotifyService();
-        return 1;
-    }
 
-    // 3. Regeln und Einstellungen ersetzen (bisherige Datei bleibt als config.ini.bak), Fail-safe, Dienst
+    // 3. Regeln und Einstellungen ersetzen (bisherige Datei bleibt als config.ini.bak)
     const bool hadCfg = FileExists(g_paths.cfg);
-    if (!CommitConfigBytes(cfg->data, cfg->len, haveSid ? sid : nullptr, g_cfg)) {
-        Err(T(L"Fehler: config.ini wurde nicht ersetzt. Die Tunnel aus der Sicherung sind eingespielt; die bisherige Konfiguration gilt weiter.\n"));
+    if (ok && !CommitConfigBytes(cfg->data, cfg->len, svcSid, g_cfg)) ok = false;
+    if (!ok) {
+        // Alles oder nichts: eingespielte Tunnel rueckwaerts zuruecksetzen.
+        wchar_t notRolledBack[kBackupMaxEntries * (kNameLen + 4)] = L"";
+        for (int i = nUndo - 1; i >= 0; --i)
+            if (!RollbackTunnel(scm, undo[i], true, svcSid)) AppendName(notRolledBack, _countof(notRolledBack), undo[i].stem);
+        CloseServiceHandle(scm);
+        if (notRolledBack[0])
+            Err(T(L"Fehler: Die Wiederherstellung wurde abgebrochen. Regeln und Einstellungen sind unverändert, aber diese Tunnel liessen sich nicht auf den bisherigen Stand zurücksetzen (siehe oben): %ls\n"),
+                notRolledBack);
+        else if (nUndo > 0)
+            Err(T(L"Fehler: Die Wiederherstellung wurde abgebrochen. Alle bereits eingespielten Tunnel sind wieder auf dem bisherigen Stand; Regeln und Einstellungen sind unverändert.\n"));
         NotifyService();
         return 1;
     }
+    for (int i = 0; i < nUndo; ++i) FinishTunnelTx(undo[i]);   // erst jetzt die Sicherungen (.bak) loeschen
+
+    // Regeln, die auf Tunnel verweisen, die es hier nicht gibt (weder installiert noch in der Sicherung)
+    wchar_t missing[kMaxTunnels * (kNameLen + 4)] = L"";
+    for (int t = 0; t < g_cfg.tunnelCount; ++t)
+        if (QueryTunnel(scm, g_cfg.tunnels[t]) == TState::Missing && !TunnelConfigExists(g_paths, g_cfg.tunnels[t]))
+            AppendName(missing, _countof(missing), g_cfg.tunnels[t]);
+    CloseServiceHandle(scm);
+
     const bool failsafeOk = CommitFailsafe(g_cfg);
     const bool notified = NotifyService();
     Out(T(L"Wiederherstellung abgeschlossen: Regeln und Einstellungen ersetzt. Tunnel: %d neu, %d ersetzt, %d unveraendert.\n"),
         added, replaced, unchanged);
     if (hadCfg) Out(T(L"Die bisherige config.ini ist als config.ini.bak gesichert.\n"));
+    if (missing[0])
+        Warn(T(L"WARNUNG: Die Regeln verwenden Tunnel, die es auf diesem PC nicht gibt und die nicht in der Sicherung sind: %ls. Bitte importieren («wgas import» oder Seite «Tunnel» › Importieren) oder in den Regeln einen anderen Tunnel wählen.\n"),
+             missing);
     return failsafeOk && notified ? 0 : 1;
 }
 
