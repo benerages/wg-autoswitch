@@ -2290,9 +2290,12 @@ int CmdInstall() {
     fa.lpsaActions = acts;
     SERVICE_FAILURE_ACTIONS_FLAG faFlag;
     faFlag.fFailureActionsOnNonCrashFailures = TRUE;
+    // Fehler wie bei der Dienst-SID: ohne Neustart nach Fehlern bliebe ein abgestuerzter Dienst aus (MSI scheitert sichtbar).
     if (!ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &fa) ||
-        !ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &faFlag))
-        Warn(T(L"WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"), T(L"Neustart nach Fehlern einrichten"), GetLastError());
+        !ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &faFlag)) {
+        PrintError(T(L"Neustart nach Fehlern einrichten"), GetLastError());
+        return fail();
+    }
 
     // 3. Ereignisquelle (Meldungstext steckt als Ressource in wgas.exe)
     HKEY k = nullptr;
@@ -2772,7 +2775,8 @@ int CmdImport(int count, wchar_t** files) {
     return failures ? 1 : 0;
 }
 
-int CmdRemove(const wchar_t* name) {
+// force (/force): auch entfernen, wenn sich eine vorhandene config.ini nicht lesen laesst.
+int CmdRemove(const wchar_t* name, bool force) {
     if (!RequireAdmin()) return 1;
     if (!IsValidTunnelName(name)) { Err(T(L"Ungueltiger Tunnelname.\n")); return 2; }
     // M27: Einen Tunnel, den config.ini oder der Fail-safe noch braucht, nicht entfernen.
@@ -2785,6 +2789,11 @@ int CmdRemove(const wchar_t* name) {
                 return 1;
             }
         }
+    } else if (FileExists(g_paths.cfg) && !force) {
+        // Ungueltige Datei: ob sie den Tunnel noch braucht, laesst sich nicht pruefen - nicht still entfernen.
+        Err(T(L"Fehler: config.ini ist ungültig (%ls), daher lässt sich nicht prüfen, ob sie «%ls» noch verwendet. Bitte zuerst die Konfiguration korrigieren, oder trotzdem entfernen mit «wgas remove %ls /force».\n"),
+            err, name, name);
+        return 1;
     }
     wchar_t failsafe[kNameLen];
     if (RegReadFailsafe(failsafe, kNameLen) && StrIEq(failsafe, name)) {
@@ -3326,6 +3335,18 @@ int CmdRestore(const wchar_t* file, const Password& pw) {
     return rc;
 }
 
+// Protokolliert eine Admin-Aktion im Ereignisprotokoll: Befehl, Argumente (Tunnel bzw. Datei), Ergebnis und
+// das ausfuehrende Konto. Laeuft auch ausserhalb des Dienstes: die Ereignisquelle legt "wgas install" an.
+void AuditAdmin(const wchar_t* cmd, int argc, const wchar_t* const* args, bool ok) {
+    wchar_t detail[768] = L"";
+    for (int i = 0; i < argc; ++i) Appendf(detail, _countof(detail), L" \"%ls\"", args[i]);
+    wchar_t user[257];   // UNLEN + 1
+    DWORD cch = static_cast<DWORD>(_countof(user));
+    if (!GetUserNameW(user, &cch)) StrCopy(user, _countof(user), L"?");
+    if (ok) Log(EVENTLOG_INFORMATION_TYPE, T(L"Admin-Aktion «%ls%ls» von %ls ausgeführt."), cmd, detail, user);
+    else Log(EVENTLOG_WARNING_TYPE, T(L"Admin-Aktion «%ls%ls» von %ls fehlgeschlagen."), cmd, detail, user);
+}
+
 // backup|restore: Passwort VOR der Admin-Sperre abfragen (Tippen haelt keine andere Admin-Aktion auf).
 int DispatchBackup(bool backup, const wchar_t* file, const wchar_t* pwfile) {
     if (!RequireAdmin()) return 1;
@@ -3337,6 +3358,7 @@ int DispatchBackup(bool backup, const wchar_t* file, const wchar_t* pwfile) {
         rc = backup ? CmdBackup(file, pw) : CmdRestore(file, pw);
         ReleaseMutex(lock);
         CloseHandle(lock);
+        AuditAdmin(backup ? L"backup" : L"restore", 1, &file, rc == 0);
     }
     SecureZeroMemory(&pw, sizeof pw);
     return rc;
@@ -3866,7 +3888,7 @@ int CmdReload() {
 
 void Usage() {
     Out(L"WG-AutoSwitch %ls\n\n", WGAS_VERSION_WSTR);
-    Out(T(L"Oberflaeche: wgas-gui.exe (Tray). Kommandozeile:\n  wgas install                 Dienst installieren und starten (Admin)\n  wgas uninstall [/purge]      Dienst entfernen; /purge auch Tunnel und Konfiguration (Admin)\n  wgas import <a.conf> [...]   Tunnel importieren (.conf, oder gesicherte .conf.dpapi) (Admin)\n  wgas remove <tunnel>         Tunnel entfernen (Admin)\n  wgas status                  Zustand, Netze und Soll-Zustand anzeigen\n  wgas check                   config.ini pruefen, Merkmale des Netzes zeigen (Admin)\n  wgas reload                  config.ini neu laden (Admin)\n  wgas connect <tunnel>        manuell verbinden (bis zum naechsten Netzwechsel)\n  wgas disconnect              manuell trennen (bis zum naechsten Netzwechsel)\n  wgas auto                    manuelle Wahl aufheben\n  wgas pause <minuten>         Automatik anhalten (0 = fortsetzen)\n  wgas portal [stop]           Portal-Anmeldung: Tunnel aus, nur der Browser kurz im Netz (max. 5 Min.)\n  wgas backup <datei>          Regeln, Einstellungen und Tunnel verschluesselt sichern (Admin)\n  wgas restore <datei>         Sicherung einspielen: Regeln/Einstellungen ersetzen, Tunnel ergaenzen (Admin)\n                               Passwort: Abfrage, oder /pwfile:<datei> (UTF-8, wird danach geloescht)\n  wgas version                 Version anzeigen\n\nKonfiguration: %ls\n"), g_paths.cfg);
+    Out(T(L"Oberflaeche: wgas-gui.exe (Tray). Kommandozeile:\n  wgas install                 Dienst installieren und starten (Admin)\n  wgas uninstall [/purge] [/nofiles]  Dienst entfernen; /purge auch Tunnel und Konfiguration,\n                               /nofiles Programmdateien behalten (Admin)\n  wgas import <a.conf> [...]   Tunnel importieren (.conf, oder gesicherte .conf.dpapi) (Admin)\n  wgas remove <tunnel> [/force]  Tunnel entfernen; /force auch bei ungueltiger config.ini (Admin)\n  wgas status                  Zustand, Netze und Soll-Zustand anzeigen\n  wgas check                   config.ini pruefen, Merkmale des Netzes zeigen (Admin)\n  wgas reload                  config.ini neu laden (Admin)\n  wgas connect <tunnel>        manuell verbinden (bis zum naechsten Netzwechsel)\n  wgas disconnect              manuell trennen (bis zum naechsten Netzwechsel)\n  wgas auto                    manuelle Wahl aufheben\n  wgas pause <minuten>         Automatik anhalten (0 = fortsetzen)\n  wgas resume                  Automatik fortsetzen\n  wgas portal [stop]           Portal-Anmeldung: Tunnel aus, nur der Browser kurz im Netz (max. 5 Min.)\n  wgas backup <datei>          Regeln, Einstellungen und Tunnel verschluesselt sichern (Admin)\n  wgas restore <datei>         Sicherung einspielen: Regeln/Einstellungen ersetzen, Tunnel ergaenzen (Admin)\n                               Passwort: Abfrage, oder /pwfile:<datei> (UTF-8, wird danach geloescht)\n  wgas version                 Version anzeigen\n\nKonfiguration: %ls\n"), g_paths.cfg);
 }
 
 // Per Doppelklick gestartet? Dann gehoert die Konsole nur diesem Prozess.
@@ -3875,11 +3897,43 @@ bool OwnsConsole() {
     return GetConsoleProcessList(ids, 2) == 1;
 }
 
-// Aendernde Admin-Befehle; laufen unter der systemweiten Sperre (M26).
-int DispatchAdmin(int argc, wchar_t** argv) {
-    const wchar_t* cmd = argv[0];
-    if (StrIEq(cmd, L"install"))   return CmdInstall();
-    if (StrIEq(cmd, L"uninstall")) {
+// Aendernde Admin-Befehle; laufen unter der systemweiten Sperre (M26). Eine Tabelle fuer Erkennung und
+// Ausfuehrung, damit ein Befehl nicht an einer Stelle fehlen und still etwas anderes ausfuehren kann.
+enum class AdminCmd { Install, Uninstall, Import, Remove, SetConfig, Update, Reload };
+struct AdminCmdInfo {
+    const wchar_t* name;
+    AdminCmd       id;
+    int            minArgs, maxArgs;   // Argumente nach dem Befehl; maxArgs -1 = beliebig viele
+    bool           audit;              // Ergebnis ins Ereignisprotokoll (wer hat was geaendert)
+};
+constexpr AdminCmdInfo kAdminCmds[] = {
+    { L"install",   AdminCmd::Install,   0, -1, true  },   // [/nolock]
+    { L"uninstall", AdminCmd::Uninstall, 0, -1, false },   // [/purge] [/nofiles]; entfernt die Ereignisquelle
+    { L"import",    AdminCmd::Import,    1, -1, true  },
+    { L"remove",    AdminCmd::Remove,    1,  2, true  },   // <tunnel> [/force]
+    { L"setconfig", AdminCmd::SetConfig, 1,  2, true  },   // <datei> [/force]
+    { L"update",    AdminCmd::Update,    1,  1, false },   // eigenes Protokoll update.log
+    { L"reload",    AdminCmd::Reload,    0, -1, false },
+};
+
+bool IsForceArg(const wchar_t* a) { return StrIEq(a, L"/force") || StrIEq(a, L"--force"); }
+
+// nullptr = kein Admin-Befehl bzw. falsche Argumente.
+const AdminCmdInfo* FindAdminCmd(int argc, wchar_t** argv) {
+    for (const AdminCmdInfo& c : kAdminCmds) {
+        if (!StrIEq(argv[0], c.name)) continue;
+        const int n = argc - 1;
+        if (n < c.minArgs || (c.maxArgs >= 0 && n > c.maxArgs)) return nullptr;
+        if ((c.id == AdminCmd::Remove || c.id == AdminCmd::SetConfig) && n == 2 && !IsForceArg(argv[2])) return nullptr;
+        return &c;
+    }
+    return nullptr;
+}
+
+int DispatchAdmin(const AdminCmdInfo& c, int argc, wchar_t** argv) {
+    switch (c.id) {
+    case AdminCmd::Install:   return CmdInstall();
+    case AdminCmd::Uninstall: {
         bool purge = false, keepFiles = false;
         for (int i = 1; i < argc; ++i) {
             if (StrIEq(argv[i], L"/purge") || StrIEq(argv[i], L"--purge")) purge = true;
@@ -3887,12 +3941,16 @@ int DispatchAdmin(int argc, wchar_t** argv) {
         }
         return CmdUninstall(purge, keepFiles);
     }
-    if (StrIEq(cmd, L"import"))    return CmdImport(argc - 1, argv + 1);
-    if (StrIEq(cmd, L"remove"))    return CmdRemove(argv[1]);
-    if (StrIEq(cmd, L"setconfig")) return CmdSetConfig(argv[1], argc == 3);
-    if (StrIEq(cmd, L"update"))    return CmdUpdate(argv[1]);
-    return CmdReload();
+    case AdminCmd::Import:    return CmdImport(argc - 1, argv + 1);
+    case AdminCmd::Remove:    return CmdRemove(argv[1], argc == 3);
+    case AdminCmd::SetConfig: return CmdSetConfig(argv[1], argc == 3);
+    case AdminCmd::Update:    return CmdUpdate(argv[1]);
+    case AdminCmd::Reload:    return CmdReload();
+    }
+    Err(T(L"Ungueltiges Argument.\n"));
+    return 2;
 }
+
 
 int Dispatch(int argc, wchar_t** argv) {
     if (argc < 1) {
@@ -3910,22 +3968,18 @@ int Dispatch(int argc, wchar_t** argv) {
         }
         return DispatchBackup(StrIEq(cmd, L"backup"), argv[1], pwfile);
     }
-    const bool isAdminCmd =
-        StrIEq(cmd, L"install") || StrIEq(cmd, L"uninstall") || StrIEq(cmd, L"reload") ||
-        (StrIEq(cmd, L"import") && argc >= 2) || (StrIEq(cmd, L"remove") && argc == 2) ||
-        (StrIEq(cmd, L"setconfig") && (argc == 2 || (argc == 3 && (StrIEq(argv[2], L"/force") || StrIEq(argv[2], L"--force"))))) ||
-        (StrIEq(cmd, L"update") && argc == 2);
-    if (isAdminCmd) {
+    if (const AdminCmdInfo* admin = FindAdminCmd(argc, argv)) {
         if (!RequireAdmin()) return 1;
         // "install /nolock" nur aus CmdUpdate, das die Sperre bereits haelt.
-        const bool noLock = StrIEq(cmd, L"install") && argc >= 2 && StrIEq(argv[1], L"/nolock");
+        const bool noLock = admin->id == AdminCmd::Install && argc >= 2 && StrIEq(argv[1], L"/nolock");
         HANDLE lock = noLock ? nullptr : AcquireAdminLock();
         if (!noLock && !lock) return 1;
-        const int rc = DispatchAdmin(argc, argv);
+        const int rc = DispatchAdmin(*admin, argc, argv);
         if (lock) {
             ReleaseMutex(lock);
             CloseHandle(lock);
         }
+        if (admin->audit) AuditAdmin(admin->name, argc - 1, argv + 1, rc == 0);
         return rc;
     }
     if (StrIEq(cmd, L"version") || StrIEq(cmd, L"--version")) { Out(L"WG-AutoSwitch %ls\n", WGAS_VERSION_WSTR); return 0; }
