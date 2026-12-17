@@ -256,6 +256,21 @@ wchar_t* HideTunnelKeys(const wchar_t* text, HiddenKeys& k);
 wchar_t* RestoreTunnelKeys(const wchar_t* text, const HiddenKeys& k, bool& unknown);
 
 // ------------------------------------------------------------------ Named Pipe (Client + Statusmodell)
+// Statusprotokoll (Zeile "V <major>"): Neue Zeilen und neue Felder am Zeilenende sind abwaertskompatibel (fehlende
+// Werte haben Voreinstellungen); erst eine inkompatible Aenderung erhoeht die Hauptversion. Meldet der Dienst eine
+// hoehere als diese, sperrt die Oberflaeche das Bearbeiten (sie koennte Werte falsch zurueckschreiben).
+constexpr unsigned kStatusProtoMajor = 2;
+// Modus des Dienstes (Statuszeile SVC)
+inline constexpr wchar_t kModeAuto[]   = L"auto";
+inline constexpr wchar_t kModePaused[] = L"paused";
+inline constexpr wchar_t kModeManual[] = L"manual";
+// Grund fuer das Ende der Portal-Anmeldung (Statuszeile PLEND)
+enum PortalEndReason : int {
+    kPortalEndInternet = 1,   // Internet erreicht
+    kPortalEndTimeout  = 2,   // Zeitlimit (5 Minuten)
+    kPortalEndCancel   = 3,   // abgebrochen
+    kPortalEndNetwork  = 4,   // Netzwechsel oder kein Netz
+};
 // Ereignisse der Tunnel-Ueberwachung (Statuszeile HEALTH <seq> <ereignis> <tunnel>).
 enum HealthEvent : int {
     kHealthRestarted = 1,   // Tunnel antwortete nicht und wurde neu gestartet
@@ -279,6 +294,8 @@ struct TunInfo {
 struct StatusModel {
     bool      connected;    // Pipe erreichbar
     DWORD     err;
+    unsigned  protoMajor;   // Hauptversion des Statusprotokolls (V); 0 = nicht gesendet
+    bool      protoNewer;   // Dienst spricht ein neueres Protokoll als diese Oberflaeche: Bearbeiten gesperrt
     bool      installed;    // Dienst vorhanden
     wchar_t   mode[16];     // auto | paused | manual
     ULONGLONG pausedUntil;
@@ -293,7 +310,7 @@ struct StatusModel {
     bool      tunListOk;    // Liste der Tunnel-Dienste vollstaendig (TUNOK)
     int       portalLoginLeft;  // Portal-Anmeldung: Restsekunden, 0 = nicht aktiv (PLOGIN)
     unsigned  portalEndSeq;     // zaehlt jedes Ende der Portal-Anmeldung (PLEND)
-    int       portalEndReason;  // 1 Internet erreicht, 2 Zeitlimit, 3 abgebrochen, 4 Netzwechsel; 0 solange seq == 0
+    int       portalEndReason;  // PortalEndReason; 0 solange seq == 0
     unsigned  healthSeq;        // zaehlt Ereignisse der Tunnel-Ueberwachung (HEALTH)
     int       healthEvent;      // HealthEvent; 0 solange healthSeq == 0
     wchar_t   healthTunnel[kNameLen];   // betroffener Tunnel (bei 2: der Ersatztunnel)

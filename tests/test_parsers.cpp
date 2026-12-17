@@ -411,6 +411,44 @@ static void TestParseStatusGuard() {
     CHECK(!m.guardKnown && !m.guardActive && !m.guardFailed && m.guardSeq == 0 && m.guardEvent == 0);
 }
 
+// Zeile V (Hauptversion des Statusprotokolls) und Bereichspruefung der Aufzaehlungswerte.
+static void TestParseStatusVersionAndRanges() {
+    wchar_t buf[512];
+    StatusModel m;
+    ZeroBytes(&m, sizeof m);
+
+    StrCopy(buf, _countof(buf), L"V\t2\nCONN\t4\n");
+    ParseStatus(buf, m);
+    CHECK(m.protoMajor == 2 && !m.protoNewer && m.conn == 4);
+
+    // Neueres Protokoll: Oberflaeche sperrt das Bearbeiten; auch "3.1" zaehlt als Hauptversion 3
+    StrCopy(buf, _countof(buf), L"V\t3.1\nCONN\t4\n");
+    ParseStatus(buf, m);
+    CHECK(m.protoMajor == 3 && m.protoNewer);
+
+    // Ohne V (sehr alter Dienst): nicht neuer; wiederverwendetes Modell wird zurueckgesetzt
+    StrCopy(buf, _countof(buf), L"CONN\t2\n");
+    ParseStatus(buf, m);
+    CHECK(m.protoMajor == 0 && !m.protoNewer && m.conn == 2);
+
+    // Unbekannte Werte: Konnektivitaet unbekannt, Schnittstelle "Andere", Tunnelzustand Fehler
+    StrCopy(buf, _countof(buf),
+            L"V\t2\nCONN\t9\n"
+            L"IF\t7\tX\t\t\t\t\t\n"
+            L"IF\t-1\tY\t\t\t\t\t\n"
+            L"TUN\twg-a\t42\t0\t0\n"
+            L"TUN\twg-b\t-3\t0\t0\n"
+            L"TUN\twg-c\t3\t0\t0\n"
+            L"RULE\tr1\t5\t\t\t\t\tnone\n"
+            L"RULE\tr2\t-1\t\t\t\t\tnone\n");
+    ParseStatus(buf, m);
+    CHECK(m.conn == static_cast<int>(Connectivity::Unknown));
+    CHECK(m.nIf == 2 && m.ifs[0].kind == IfKind::Other && m.ifs[1].kind == IfKind::Other);
+    CHECK(m.nTun == 3 && m.tun[0].state == static_cast<int>(TState::Error) &&
+          m.tun[1].state == static_cast<int>(TState::Error) && m.tun[2].state == static_cast<int>(TState::Running));
+    CHECK(m.cfg.ruleCount == 2 && m.cfg.rules[0].hasKind && m.cfg.rules[0].kind == IfKind::Other && !m.cfg.rules[1].hasKind);
+}
+
 // Portal-Anmeldemodus: PLOGIN <Restsekunden> und PLEND <seq> <grund>.
 static void TestParseStatusPortalLogin() {
     wchar_t buf[512];
@@ -1044,6 +1082,7 @@ int main() {
     TestParseStatusPortalLogin();
     TestParseStatusHealth();
     TestParseStatusGuard();
+    TestParseStatusVersionAndRanges();
     TestParseStatusSwitchNote();
     TestReleaseJsonValid();
     TestReleaseJsonForeignZipSameArch();

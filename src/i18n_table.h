@@ -1850,6 +1850,9 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Konfiguration neu geladen. Regeln: %d, Standardtunnel \"%ls\".",
       nullptr,
       L"Configuration reloaded. Rules: %d, default tunnel \"%ls\"." },
+    { L"Bearbeiten gesperrt: Der Dienst ist neuer als diese Oberfläche. Bitte die Oberfläche neu starten.",
+      nullptr,
+      L"Editing locked: the service is newer than this app. Please restart the app." },
 };
 
 } // namespace wgas

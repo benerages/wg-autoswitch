@@ -404,8 +404,8 @@ void BuildFlyState(FlyState& s) {
         s.actionCmd = 5;
     } else {
         const TunInfo* run = RunningTunnel();
-        const bool paused = StrEq(g_m.mode, L"paused");
-        const bool manual = StrEq(g_m.mode, L"manual");
+        const bool paused = StrEq(g_m.mode, kModePaused);
+        const bool manual = StrEq(g_m.mode, kModeManual);
         // Ein Tunnel ist vorgesehen, laeuft aber nicht (Start fehlgeschlagen, Wiederholung steht aus, ...).
         const bool unprotected = !run && !paused && !manual && !g_m.captive && g_m.target[0];
         const TunInfo* target = g_m.target[0] ? FindTun(g_m.target) : nullptr;

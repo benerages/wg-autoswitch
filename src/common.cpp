@@ -1215,7 +1215,17 @@ DWORD ServiceProcessId() {
 // Named Pipe (Client + Statusmodell)
 // =====================================================================================
 
+namespace {
+// Aufzaehlungswerte aus der Statusantwort: unbekannte (neuerer Dienst, defekte Antwort) auf einen sicheren Wert.
+int StatusEnum(const wchar_t* s, int maxValid, int fallback) {
+    const int v = _wtoi(s);
+    return v >= 0 && v <= maxValid ? v : fallback;
+}
+} // namespace
+
 void ParseStatus(wchar_t* rsp, StatusModel& m) {
+    m.protoMajor = 0;   // sehr alte Dienste senden V nicht
+    m.protoNewer = false;
     m.nIf = m.nTun = 0;
     m.mode[0] = m.manualTunnel[0] = m.cfgErr[0] = m.target[0] = m.why[0] = m.svcVersion[0] = 0;
     m.pausedUntil = 0;
@@ -1243,7 +1253,10 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
         *end = 0;
         wchar_t* p = line;
         const wchar_t* tag = NextField(p);
-        if (StrEq(tag, L"SEQ")) {
+        if (StrEq(tag, L"V")) {
+            m.protoMajor = static_cast<unsigned>(wcstoul(NextField(p), nullptr, 10));   // "2" oder "2.1": Hauptversion
+            m.protoNewer = m.protoMajor > kStatusProtoMajor;
+        } else if (StrEq(tag, L"SEQ")) {
             m.stateSeq = _wcstoui64(NextField(p), nullptr, 10);
         } else if (StrEq(tag, L"SVC")) {
             StrCopy(m.mode, _countof(m.mode), NextField(p));
@@ -1291,7 +1304,7 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
             m.portalEndSeq = static_cast<unsigned>(wcstoul(NextField(p), nullptr, 10));
             m.portalEndReason = _wtoi(NextField(p));
         } else if (StrEq(tag, L"CONN")) {
-            m.conn = _wtoi(NextField(p));
+            m.conn = StatusEnum(NextField(p), static_cast<int>(Connectivity::Internet), static_cast<int>(Connectivity::Unknown));
         } else if (StrEq(tag, L"SNAP")) {
             m.snapOk = _wtoi(NextField(p)) == 1;
         } else if (StrEq(tag, L"PORTAL")) {
@@ -1305,7 +1318,7 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
         } else if (StrEq(tag, L"IF") && m.nIf < kMaxIfs) {
             IfInfo& f = m.ifs[m.nIf];
             ZeroBytes(&f, sizeof f);
-            f.kind = static_cast<IfKind>(_wtoi(NextField(p)));
+            f.kind = static_cast<IfKind>(StatusEnum(NextField(p), static_cast<int>(IfKind::Mobile), static_cast<int>(IfKind::Other)));
             StrCopy(f.alias, kAliasLen, NextField(p));
             f.hasMac = ParseMac(NextField(p), f.gwMac);
             StrCopy(f.dnsSuffix, kDnsLen, NextField(p));
@@ -1317,15 +1330,18 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
         } else if (StrEq(tag, L"TUN") && m.nTun < kMaxKnown) {
             TunInfo& t = m.tun[m.nTun++];
             StrCopy(t.name, kNameLen, NextField(p));
-            t.state = _wtoi(NextField(p));
+            t.state = StatusEnum(NextField(p), static_cast<int>(TState::Error), static_cast<int>(TState::Error));
             t.rx = _wcstoui64(NextField(p), nullptr, 10);
             t.tx = _wcstoui64(NextField(p), nullptr, 10);
         } else if (StrEq(tag, L"RULE") && m.cfg.ruleCount < kMaxRules) {
             Rule& r = m.cfg.rules[m.cfg.ruleCount];
             ZeroBytes(&r, sizeof r);
             StrCopy(r.name, kRuleLen, NextField(p));
-            const int kind = _wtoi(NextField(p));
-            if (kind >= 0) { r.hasKind = true; r.kind = static_cast<IfKind>(kind); }
+            const int kind = _wtoi(NextField(p));   // -1 = beliebig
+            if (kind >= 0) {
+                r.hasKind = true;
+                r.kind = kind <= static_cast<int>(IfKind::Mobile) ? static_cast<IfKind>(kind) : IfKind::Other;
+            }
             const wchar_t* ssid = NextField(p);
             if (ssid[0]) { r.hasSsid = true; StrCopy(r.ssid, kSsidLen, ssid); }
             r.hasBssid = ParseMac(NextField(p), r.bssid);

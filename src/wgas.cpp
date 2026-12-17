@@ -46,6 +46,7 @@ constexpr LONGLONG kPipeIdleMs   = 5000;                         // Zeitlimit je
 constexpr DWORD    kMaxConfBytes = 64 * 1024;
 constexpr DWORD    kMaxCfgBytes  = 512 * 1024;                   // config.ini (UTF-16) fuer setconfig
 constexpr DWORD    kAdminLockMs  = 30000;                        // Warten auf andere Admin-Aktion
+constexpr ULONGLONG kKnownMaxAgeMs = 10000;                      // Statusabfrage: Dienstliste hoechstens so alt
 // Tunneldateien (private Schluessel, auch verschluesselt): nur SYSTEM + Administratoren.
 constexpr wchar_t  kTunFileSddl[] = L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
@@ -170,6 +171,7 @@ struct SvcState {
     bool      lastPortal;                // Windows meldet Captive Portal (fuer PORTAL im Status)
     CaptiveEpisode captive;              // begrenzte Wartezeit je Netz (H3)
     bool      tunListOk;                 // letzte Dienstliste vollstaendig (L27)
+    ULONGLONG knownAt;                   // GetTickCount64 der letzten Dienstliste (g_known); 0 = neu lesen
     int       retryStage;
     bool      manual;                    // Benutzer hat manuell geschaltet
     wchar_t   manualTunnel[kNameLen];    // "" = manuell getrennt
@@ -217,7 +219,6 @@ struct SvcState {
     unsigned  guardSeq;                  // GUARD: zaehlt Ereignisse
     int       guardEvent;                // GuardEvent (common.h)
 };
-enum PortalReason : int { kPortalEndInternet = 1, kPortalEndTimeout = 2, kPortalEndCancel = 3, kPortalEndNetwork = 4 };
 SvcState g_st;
 
 // Auch aus CtrlHandler (Thread des SCM) aufgerufen: g_ss und der Zaehler nur unter dieser Sperre.
@@ -289,6 +290,7 @@ DWORD ApplyTunnel(SvcState& st, const wchar_t* want, const wchar_t* why) {
     // Tunnel wird trotzdem geschaltet: Schutz geht vor; nicht gelistete Tunnel bleiben unberuehrt.
     DWORD enumErr = NO_ERROR;
     st.tunListOk = EnumTunnels(scm, &g_cfg, g_known);
+    st.knownAt = GetTickCount64();
     if (!st.tunListOk) {
         enumErr = GetLastError();
         if (enumErr == NO_ERROR) enumErr = ERROR_NOT_ENOUGH_MEMORY;
@@ -1116,12 +1118,14 @@ void PipeClientUser(wchar_t* out, size_t cap) {
 // Statusantwort: Tab-getrennte Zeilen (Format siehe gui.cpp, ParseStatus).
 void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     out[0] = 0;
-    const wchar_t* mode = st.pausedUntil ? L"paused" : st.manual ? L"manual" : L"auto";
+    const wchar_t* mode = st.pausedUntil ? kModePaused : st.manual ? kModeManual : kModeAuto;
     wchar_t f1[kDnsLen], f2[kDnsLen], f3[kDnsLen];
-    Appendf(out, cap, L"V\t2\nSEQ\t%llu\nVER\t%ls\nSVC\t%ls\t%llu\t%ls\n", g_stateSeq, WGAS_VERSION_WSTR, mode, st.pausedUntil,
-            st.manual ? st.manualTunnel : L"");
-    SanitizeField(st.cfgErr, f1, _countof(f1));
-    Appendf(out, cap, L"CFG\t%d\t%ls\n", st.cfgValid ? 1 : 0, f1);
+    // Eigene Puffer in voller Groesse: f1 (kDnsLen) wuerde Hinweise am Ende abschneiden (z. B. "Kein Fail-safe-Tunnel").
+    wchar_t fErr[_countof(st.cfgErr)], fWhy[_countof(st.lastWhy)];
+    Appendf(out, cap, L"V\t%u\nSEQ\t%llu\nVER\t%ls\nSVC\t%ls\t%llu\t%ls\n", kStatusProtoMajor, g_stateSeq, WGAS_VERSION_WSTR, mode,
+            st.pausedUntil, st.manual ? st.manualTunnel : L"");
+    SanitizeField(st.cfgErr, fErr, _countof(fErr));
+    Appendf(out, cap, L"CFG\t%d\t%ls\n", st.cfgValid ? 1 : 0, fErr);
     Appendf(out, cap, L"OPT\t%u\t%d\t%d\t%ls\n", g_cfg.debounceMs, g_cfg.noNetworkOn ? 1 : 0, g_cfg.captiveWait ? 1 : 0,
             g_cfg.defaultTunnel >= 0 ? g_cfg.tunnels[g_cfg.defaultTunnel] : L"");
     // OPT2 (B1): eigene Zeile, damit aeltere Oberflaechen OPT unveraendert lesen
@@ -1132,8 +1136,8 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     // SNAP: Netzabfrage gelungen (L37). PORTAL: Windows meldet Captive Portal. CAPTIVETO: Wartezeit abgelaufen (H3).
     Appendf(out, cap, L"SNAP\t%d\nPORTAL\t%d\nCAPTIVETO\t%d\n", g_snap.ok ? 1 : 0, st.lastPortal ? 1 : 0,
             st.captive.expired ? 1 : 0);
-    SanitizeField(st.lastWhy, f1, _countof(f1));
-    Appendf(out, cap, L"WHY\t%ls\n", f1);
+    SanitizeField(st.lastWhy, fWhy, _countof(fWhy));
+    Appendf(out, cap, L"WHY\t%ls\n", fWhy);
     // Portal-Anmeldung: Restsekunden (0 = aus); Ende-Zaehler und letzter Grund
     Appendf(out, cap, L"PLOGIN\t%d\nPLEND\t%u\t%d\n", PortalSecondsLeft(st), st.portalEndSeq, st.portalEndReason);
     // Tunnel-Ueberwachung: Ereigniszaehler, letztes Ereignis (HealthEvent) und betroffener Tunnel
@@ -1159,7 +1163,13 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     }
 
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
-    st.tunListOk = EnumTunnels(scm, &g_cfg, g_known);
+    // Dienstliste hoechstens alle kKnownMaxAgeMs neu lesen: Die Oberflaeche fragt alle 2 s, und EnumServicesStatusEx
+    // ueber alle Dienste laeuft im einzigen Dienst-Thread. Schalten (ApplyTunnel, connect) liest immer frisch.
+    const ULONGLONG nowMs = GetTickCount64();
+    if (st.knownAt == 0 || nowMs - st.knownAt >= kKnownMaxAgeMs) {
+        st.tunListOk = EnumTunnels(scm, &g_cfg, g_known);
+        st.knownAt = nowMs;
+    }
     Appendf(out, cap, L"TUNOK\t%d\n", st.tunListOk ? 1 : 0);   // L27: Liste vollstaendig?
     for (int i = 0; i < g_known.n; ++i) {
         ULONG64 rx = 0, tx = 0;
@@ -1538,6 +1548,7 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
             break;
         case WAIT_OBJECT_0 + 2:                                                       // SCM-Reload
             LoadState(st);   // Fehler protokolliert LoadState selbst
+            st.knownAt = 0;  // Tunnel der neuen Konfiguration in die Liste aufnehmen
             if (st.cfgValid)
                 Log(EVENTLOG_INFORMATION_TYPE, T(L"Konfiguration neu geladen. Regeln: %d, Standardtunnel \"%ls\"."),
                     g_cfg.ruleCount, TunnelLabel(g_cfg, g_cfg.defaultTunnel));
@@ -3769,11 +3780,11 @@ int CmdStatus() {
         CloseServiceHandle(scm);
         ZeroBytes(&sm, sizeof sm);
         ParseStatus(rsp, sm);
-        if (StrEq(sm.mode, L"paused")) {
+        if (StrEq(sm.mode, kModePaused)) {
             wchar_t t[32];
             FormatLocalTime(sm.pausedUntil, t, _countof(t));
             Out(T(L"Automatik       : pausiert bis %ls\n"), t);
-        } else if (StrEq(sm.mode, L"manual")) {
+        } else if (StrEq(sm.mode, kModeManual)) {
             if (sm.manualTunnel[0])
                 Out(T(L"Automatik       : manuell verbunden mit \"%ls\" bis zum naechsten Netzwechsel\n"), sm.manualTunnel);
             else

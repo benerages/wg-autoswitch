@@ -462,7 +462,7 @@ void UpdateTray(DWORD action) {
         else FormatBuf(tip, _countof(tip), L"%ls – %ls", kTitle, T(L"Status wird abgefragt …"));
     } else {
         const bool running = AnyRunning();
-        const bool paused = StrEq(g_m.mode, L"paused"), manual = StrEq(g_m.mode, L"manual");
+        const bool paused = StrEq(g_m.mode, kModePaused), manual = StrEq(g_m.mode, kModeManual);
         const bool portalLogin = PortalLoginActive();
         const bool special = paused || manual || g_m.captive || portalLogin;
         // Ein Tunnel ist vorgesehen, laeuft aber nicht: nicht wie ein vertrautes Netz (grau) anzeigen.
@@ -1124,12 +1124,14 @@ void FillOptions() {
 
 // Bearbeiten der Regeln und Optionen gesperrt: ohne gueltigen Dienststand ist g_m.cfg der Notbetrieb
 // (oder leer) und darf nie als bearbeitbare Konfiguration gelten; waehrend "setconfig" laeuft ebenso.
-bool EditLocked() { return !g_m.connected || !g_m.cfgValid || g_applyPending; }
+bool EditLocked() { return !g_m.connected || !g_m.cfgValid || g_m.protoNewer || g_applyPending; }
 
 const wchar_t* LockText() {
     if (g_applyPending) return T(L"Änderungen werden übernommen …");
     if (!g_haveStatus) return T(L"Status wird abgefragt …");
     if (!g_m.connected) return T(L"Bearbeiten gesperrt: Der Dienst ist nicht erreichbar.");
+    if (g_m.protoNewer)
+        return T(L"Bearbeiten gesperrt: Der Dienst ist neuer als diese Oberfläche. Bitte die Oberfläche neu starten.");
     if (!g_m.cfgValid)
         return T(L"Bearbeiten gesperrt: config.ini ist ungültig – angezeigt wird der Notbetrieb, nicht deine Regeln. Datei reparieren (wgas check zeigt den Fehler).");
     return L"";
@@ -1225,10 +1227,10 @@ void UpdateButtons() {
     ShowWindow(Item(IDC_STATUS), info ? SW_SHOW : SW_HIDE);
     ShowWindow(Item(IDC_INSTALL), (info && g_haveStatus && WireGuardInstalled() && !g_m.installed) ? SW_SHOW : SW_HIDE);
     ShowOptControls();   // u. a. Standorthinweis (nur auf der Seite Verhalten)
-    const bool autoBtn = info && conn && !StrEq(g_m.mode, L"auto");
+    const bool autoBtn = info && conn && !StrEq(g_m.mode, kModeAuto);
     ShowWindow(Item(IDC_AUTO), autoBtn ? SW_SHOW : SW_HIDE);
     SetTextIfChanged(Item(IDC_AUTO), g_cmdBusy ? T(L"Schaltet …")
-                                     : StrEq(g_m.mode, L"paused") ? T(L"Automatik fortsetzen") : T(L"Zurück zur Automatik"));
+                                     : StrEq(g_m.mode, kModePaused) ? T(L"Automatik fortsetzen") : T(L"Zurück zur Automatik"));
     EnableWindow(Item(IDC_AUTO), !g_cmdBusy);
     PositionTunActions();
     const int r = g_ruleSel;
@@ -1273,12 +1275,12 @@ void UpdateUi() {
     } else if (!g_m.cfgValid) {
         info = 1;
         Appendf(s, _countof(s), T(L"Konfiguration ungültig: %ls"), g_m.cfgErr);
-    } else if (StrEq(g_m.mode, L"paused")) {
+    } else if (StrEq(g_m.mode, kModePaused)) {
         info = 2;
         wchar_t t[32];
         FormatTimeUi(g_m.pausedUntil, t, _countof(t));
         Appendf(s, _countof(s), T(L"Automatik pausiert bis %ls. Danach entscheidet sie wieder selbst."), t);
-    } else if (StrEq(g_m.mode, L"manual")) {
+    } else if (StrEq(g_m.mode, kModeManual)) {
         info = 2;
         Appendf(s, _countof(s), T(L"Von Hand geschaltet. Beim nächsten Netzwechsel entscheidet wieder die Automatik."));
     } else if (g_m.captive) {
@@ -2460,7 +2462,7 @@ void OnCommand(int id) {
         else if (tun) { FormatBuf(req, _countof(req), L"connect\t%ls", tun->name); SendCommand(req); }
         break;
     case IDC_AUTO:
-        SendCommand(StrEq(g_m.mode, L"paused") ? L"resume" : L"auto");
+        SendCommand(StrEq(g_m.mode, kModePaused) ? L"resume" : L"auto");
         break;
     case IDC_IMPORT: {
         wchar_t file[MAX_PATH] = L"";
@@ -2617,7 +2619,7 @@ void OnMainCommand(WPARAM wp, LPARAM lp) {
 SwitchView CurrentSwitchView() {
     SwitchView v;
     v.connected = g_m.connected;
-    v.automatic = StrEq(g_m.mode, L"auto") && g_m.portalLoginLeft <= 0 && !g_m.captive;
+    v.automatic = StrEq(g_m.mode, kModeAuto) && g_m.portalLoginLeft <= 0 && !g_m.captive;
     v.fallback = g_m.fallbackActive;
     v.seq = g_m.stateSeq;
     v.target = g_m.target;
@@ -2713,13 +2715,13 @@ void OnStatusResult(StatusResult* r) {
             ShowBalloon(2, kTitle, T(L"Captive Portal erkannt. Zum Anmelden «Im Portal anmelden» wählen – nur dein Browser erhält kurz Netzzugang."));
         if (g_m.captiveExpired && !g_lastCaptiveTo)
             ShowBalloon(2, kTitle, T(L"Captive-Portal-Anmeldung nicht abgeschlossen – der Tunnel ist nach 5 Minuten wieder aktiv."));
-        // Ende der Portal-Anmeldung (neues portalEndSeq); 3 = selbst beendet: kein Hinweis.
+        // Ende der Portal-Anmeldung (neues portalEndSeq); selbst abgebrochen (kPortalEndCancel): kein Hinweis.
         if (g_portalEndKnown && g_m.portalEndSeq > g_lastPortalEnd) {
-            if (g_m.portalEndReason == 1)
+            if (g_m.portalEndReason == kPortalEndInternet)
                 ShowBalloon(0, kTitle, T(L"Portal-Anmeldung erfolgreich – der Tunnel ist wieder aktiv."));
-            else if (g_m.portalEndReason == 2)
+            else if (g_m.portalEndReason == kPortalEndTimeout)
                 ShowBalloon(0, kTitle, T(L"Portal-Anmeldung nach 5 Minuten beendet – der Tunnel ist wieder aktiv."));
-            else if (g_m.portalEndReason == 4)
+            else if (g_m.portalEndReason == kPortalEndNetwork)
                 ShowBalloon(0, kTitle, T(L"Portal-Anmeldung beendet: Das Netz hat gewechselt."));
         }
         g_portalEndKnown = true;
@@ -3455,9 +3457,9 @@ void TrayMenu(HWND owner, const POINT* at) {
         AppendMenuW(menu, MF_STRING | busy, ID_TRAY_PORTAL,
                     PortalLoginActive() ? T(L"Portal-Anmeldung beenden") : T(L"Im Portal anmelden"));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        if (!StrEq(g_m.mode, L"auto"))
-            AppendMenuW(menu, MF_STRING | busy, StrEq(g_m.mode, L"paused") ? ID_TRAY_RESUME : ID_TRAY_AUTO,
-                        StrEq(g_m.mode, L"paused") ? T(L"Automatik fortsetzen") : T(L"Zurück zur Automatik"));
+        if (!StrEq(g_m.mode, kModeAuto))
+            AppendMenuW(menu, MF_STRING | busy, StrEq(g_m.mode, kModePaused) ? ID_TRAY_RESUME : ID_TRAY_AUTO,
+                        StrEq(g_m.mode, kModePaused) ? T(L"Automatik fortsetzen") : T(L"Zurück zur Automatik"));
         AppendMenuW(pause, MF_STRING, ID_TRAY_PAUSE15, T(L"15 Minuten"));
         AppendMenuW(pause, MF_STRING, ID_TRAY_PAUSE60, T(L"1 Stunde"));
         AppendMenuW(pause, MF_STRING, ID_TRAY_PAUSE480, T(L"8 Stunden"));
