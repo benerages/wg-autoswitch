@@ -18,6 +18,15 @@ rem Systembibliotheken fuer wgas.exe/common.cpp - auch fuer die Tests, damit bei
 set "SYSLIBS=iphlpapi.lib wlanapi.lib advapi32.lib user32.lib crypt32.lib bcrypt.lib shlwapi.lib"
 if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "HOSTARCH=arm64"
 
+rem --- Gemeinsame Compileroptionen fuer Release, Tests, Analyse und Fuzzing: Sprache, Warnungen, Haertung und
+rem Defines sind ueberall gleich, damit die Tests den Code so pruefen, wie er ausgeliefert wird (z. B. ohne
+rem C++-Ausnahmen und RTTI). Nur Optimierung, Laufzeitbibliothek und Sanitizer unterscheiden sich je Ziel.
+rem Haertung: /GS /sdl (zusaetzliche Sicherheitspruefungen und -warnungen als Fehler),
+rem _MSVC_STL_HARDENING=1 (wirkt nur, falls je STL-Header genutzt werden).
+set "BASEFLAGS=/nologo /std:c++20 /utf-8 /W4 /permissive- /GS /sdl /EHs-c- /GR- /Zc:inline"
+set "BASEFLAGS=%BASEFLAGS% /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A00000C /D_MSVC_STL_HARDENING=1"
+if not defined WGAS_NOWX set "BASEFLAGS=%BASEFLAGS% /WX"
+
 if /i "%~1"=="test" goto :test
 set "ARCH=arm64"
 if /i "%~1"=="x64" set "ARCH=x64"
@@ -41,13 +50,10 @@ rc /nologo /i . /i ..\..\src /fo wgas.res ..\..\src\wgas.rc || goto :fail_pop
 rc /nologo /i ..\..\src /fo gui.res ..\..\src\gui.rc || goto :fail_pop
 popd
 
-rem --- Compiler/Linker gemaess Projektvorgaben
+rem --- Compiler/Linker gemaess Projektvorgaben (BASEFLAGS siehe oben)
 rem /MT + /NODEFAULTLIB:libucrt.lib ucrt.lib = statische vcruntime, dynamische UCRT (Teil von Windows 11)
-rem Haertung: /GS /guard:cf /sdl (zusaetzliche Sicherheitspruefungen und -warnungen als Fehler),
-rem _MSVC_STL_HARDENING=1 (wirkt nur, falls je STL-Header genutzt werden), /CETCOMPAT auf x64.
-set "CFLAGS=/nologo /std:c++20 /utf-8 /O1 /GL /GS /guard:cf /sdl /W4 /permissive- /EHs-c- /GR- /MT /Zc:inline"
-set "CFLAGS=%CFLAGS% /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A00000C /D_MSVC_STL_HARDENING=1"
-if not defined WGAS_NOWX set "CFLAGS=%CFLAGS% /WX"
+rem Zusaetzliche Haertung nur im Release: /guard:cf, /CETCOMPAT auf x64.
+set "CFLAGS=%BASEFLAGS% /O1 /GL /guard:cf /MT"
 rem /Qspectre nur auf Wunsch: braucht keine Spectre-Bibliotheken, ist fuer ARM64 aber noch nicht in CI erprobt.
 if defined WGAS_SPECTRE set "CFLAGS=%CFLAGS% /Qspectre"
 if defined WGAS_TEST_KEY_DIR set "CFLAGS=%CFLAGS% /DWGAS_TEST_RELEASE_KEY /I "%WGAS_TEST_KEY_DIR%""
@@ -72,20 +78,24 @@ exit /b 0
 :test
 call :vsenv %HOSTARCH% || exit /b 1
 set "TOUT=build"
-set "TFLAGS=/nologo /std:c++20 /utf-8 /W4 /WX /EHsc"
+rem Release-Optionen (BASEFLAGS) plus /O1 wie im Release: manche Fehler (z. B. undefiniertes Verhalten,
+rem das der Optimierer ausnutzt) zeigen sich erst optimiert. Laufzeit /MT ist die Voreinstellung von cl.
+set "TFLAGS=%BASEFLAGS% /O1"
 set "TLINK=/NOLOGO"
 if /i not "%~2"=="asan" goto :test_build
 rem AddressSanitizer (MSVC: nur x64/x86). Laufzeit-DLL clang_rt.asan_dynamic-x86_64.dll liegt neben cl.exe;
 rem der Ordner wird ausdruecklich vorn in PATH gesetzt, damit die Tests sie sicher finden.
-rem HeapAlloc wird nur mit ASAN_OPTIONS=windows_hook_rtl_allocators=true ueberwacht (nicht voreingestellt).
 if /i not "%HOSTARCH%"=="x64" (
   echo AddressSanitizer-Tests laufen nur auf x64-Rechnern.
   exit /b 1
 )
 set "TOUT=build\asan"
-set "TFLAGS=%TFLAGS% /fsanitize=address /Zi /Od /MD /Fdbuild\asan\"
+set "TFLAGS=%BASEFLAGS% /fsanitize=address /Zi /Od /MD /Fdbuild\asan\"
 set "TLINK=%TLINK% /INCREMENTAL:NO"
 set "PATH=%VCToolsInstallDir%bin\Hostx64\x64;%PATH%"
+rem HeapAlloc/LocalAlloc (fast der ganze Speicher des Projekts) ueberwacht ASan nur mit dieser Option;
+rem ohne sie saehe es nur malloc/new. Die uebrigen Optionen bleiben auf der Voreinstellung.
+set "ASAN_OPTIONS=windows_hook_rtl_allocators=true"
 :test_build
 if not exist "%TOUT%" mkdir "%TOUT%"
 rem Alle Quelldateien fuer die Pruefung, ob jeder T(L"...")-Schluessel in src\i18n_table.h steht
@@ -93,7 +103,7 @@ set "I18N_SRCS="
 for %%F in (src\*.cpp src\*.h) do call :addsrc "%%F"
 cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_decide.exe tests\test_decide.cpp /link %TLINK% || goto :fail
 cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_i18n.exe tests\test_i18n.cpp /link %TLINK% || goto :fail
-cl %TFLAGS% /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A00000C /Fo%TOUT%\ /Fe%TOUT%\test_parsers.exe tests\test_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link %TLINK% %SYSLIBS% winhttp.lib shell32.lib ole32.lib || goto :fail
+cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_parsers.exe tests\test_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link %TLINK% %SYSLIBS% winhttp.lib shell32.lib ole32.lib || goto :fail
 %TOUT%\test_decide.exe || goto :fail
 %TOUT%\test_i18n.exe %I18N_SRCS% || goto :fail
 %TOUT%\test_parsers.exe || goto :fail
