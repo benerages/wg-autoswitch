@@ -577,7 +577,9 @@ bool GuardFwActive() { return g_guardEngine != nullptr; }
 bool PortalProbeInternet() {
     HINTERNET s = WinHttpOpen(L"WG-AutoSwitch", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!s) return false;
-    WinHttpSetTimeouts(s, 2000, 2000, 2000, 2000);   // kurz: laeuft im Dienst-Thread
+    // Kurz: laeuft alle 5 s im Dienst-Thread und haelt ihn so lange auf (hoechstens ~4 s statt ~8 s). Antwortet das
+    // Netz langsamer, folgt die naechste Probe; das Zeitlimit der Anmeldung beendet sie ohnehin.
+    WinHttpSetTimeouts(s, 1000, 1000, 1000, 1000);
     HINTERNET c = WinHttpConnect(s, L"www.msftconnecttest.com", INTERNET_DEFAULT_HTTP_PORT, 0);
     HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", L"/connecttest.txt", nullptr, WINHTTP_NO_REFERER,
                                          WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_REFRESH)
