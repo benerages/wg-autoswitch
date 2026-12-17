@@ -1129,7 +1129,7 @@ void PipeClientUser(wchar_t* out, size_t cap) {
     if (!haveUser) return;
     PSID sid = reinterpret_cast<TOKEN_USER*>(buf)->User.Sid;
     wchar_t name[128], dom[128];
-    DWORD cn = _countof(name), cd = _countof(dom);
+    DWORD cn = static_cast<DWORD>(_countof(name)), cd = static_cast<DWORD>(_countof(dom));
     SID_NAME_USE use;
     if (LookupAccountSidW(nullptr, sid, name, &cn, dom, &cd, &use)) {
         if (dom[0]) FormatBuf(out, cap, L"%ls\\%ls", dom, name);
