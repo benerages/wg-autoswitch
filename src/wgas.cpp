@@ -1305,9 +1305,10 @@ DWORD WINAPI CtrlHandler(DWORD ctrl, DWORD type, LPVOID, LPVOID) {
         case SERVICE_CONTROL_STOP:
         case SERVICE_CONTROL_SHUTDOWN:
             // Sofort STOP_PENDING melden: Sonst sieht ein Aufrufer (z. B. wgas update) noch RUNNING, solange der
-            // Hauptthread beschaeftigt ist, und haelt den Stopp faelschlich fuer gescheitert.
+            // Hauptthread beschaeftigt ist, und haelt den Stopp faelschlich fuer gescheitert. Wartehinweis: Der
+            // Hauptthread kann noch einen Schaltvorgang beenden (bis kSwitchBudgetMs), ohne den Checkpoint zu erhoehen.
             if (g_evStop) {
-                SetSvcStatus(SERVICE_STOP_PENDING, NO_ERROR, 5000);
+                SetSvcStatus(SERVICE_STOP_PENDING, NO_ERROR, kSvcWaitMs);
                 SetEvent(g_evStop);
             }
             break;
@@ -2232,7 +2233,7 @@ int CmdInstall() {
         SERVICE_STATUS ss0;
         ZeroMemory(&ss0, sizeof ss0);
         restartOnFail = QueryServiceStatus(svc, &ss0) && ss0.dwCurrentState != SERVICE_STOPPED;
-        if (!StopAndWait(svc, 15000)) { PrintError(T(L"Dienst anhalten"), GetLastError()); return fail(); }
+        if (!StopAndWait(svc, kSvcWaitMs)) { PrintError(T(L"Dienst anhalten"), GetLastError()); return fail(); }
     }
 
     // 1. Programme nach %ProgramFiles%\WgAutoSwitch (nur Admins duerfen dort schreiben)
@@ -2371,7 +2372,7 @@ int CmdInstall() {
     if (se == NO_ERROR) {
         SERVICE_STATUS ss;
         ZeroMemory(&ss, sizeof ss);
-        if (!WaitWhile(svc, SERVICE_START_PENDING, 15000) || !QueryServiceStatus(svc, &ss))
+        if (!WaitWhile(svc, SERVICE_START_PENDING, kSvcWaitMs) || !QueryServiceStatus(svc, &ss))
             se = ERROR_SERVICE_REQUEST_TIMEOUT;
         else if (ss.dwCurrentState != SERVICE_RUNNING)
             se = ss.dwWin32ExitCode != NO_ERROR ? ss.dwWin32ExitCode : ERROR_SERVICE_REQUEST_TIMEOUT;
@@ -2468,7 +2469,7 @@ int CmdUninstall(bool purge, bool keepFiles) {
     bool hadFail = false;
     SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
     if (svc) {
-        if (!StopAndWait(svc, 15000)) { PrintError(T(L"Dienst anhalten"), GetLastError()); hadFail = true; }
+        if (!StopAndWait(svc, kSvcWaitMs)) { PrintError(T(L"Dienst anhalten"), GetLastError()); hadFail = true; }
         // Firewall-Rechte der Portal-Anmeldung zuruecknehmen, solange sich die Dienst-SID noch aufloesen laesst.
         wchar_t sid[128];
         const DWORD fwe = GetServiceSidString(sid, _countof(sid)) ? PortalFwGrantService(sid, false) : GetLastError();
@@ -3425,7 +3426,7 @@ bool RestartServiceAfterUpdate(SC_HANDLE svc, UpdateLog& log, bool stopAccepted)
         for (DWORD waited = 0;; waited += 100) {
             if (!QueryServiceStatus(svc, &ss)) { err = GetLastError(); break; }
             if (ss.dwCurrentState != SERVICE_START_PENDING) break;
-            if (waited >= 15000) { err = ERROR_TIMEOUT; break; }
+            if (waited >= kSvcWaitMs) { err = ERROR_TIMEOUT; break; }
             Sleep(100);
         }
         if (err == NO_ERROR) {
@@ -3571,7 +3572,7 @@ int CmdUpdate(const wchar_t* srcDir) {
     ulog.Line(L"Dienststeuerung: SCM %ls, Dienst %ls (Fehler %lu)", scm ? L"ok" : L"FEHLT", svc ? L"ok" : L"FEHLT",
               svc ? NO_ERROR : GetLastError());
     bool stopAccepted = false;
-    if (svc && !StopAndWait(svc, 15000, &stopAccepted)) {
+    if (svc && !StopAndWait(svc, kSvcWaitMs, &stopAccepted)) {
         const DWORD e = GetLastError();
         ulog.Line(L"Dienst anhalten fehlgeschlagen (Fehler %lu, Stopp angenommen: %ls)", e, stopAccepted ? L"ja" : L"nein");
         // Ein Stopp, der nur laenger dauert, endet trotzdem: Dienst danach wieder starten statt ihn aus zu lassen.

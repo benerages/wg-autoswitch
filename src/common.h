@@ -55,6 +55,9 @@ constexpr LONGLONG kCaptiveTimeoutMs = 5LL * 60 * 1000; // max. Wartezeit auf Ca
 constexpr DWORD    kTunnelWaitMs     = 10000;         // Warten auf STOPPED bzw. RUNNING je Phase
 constexpr DWORD    kSwitchBudgetMs   = 3 * kTunnelWaitMs + 10000;      // ein Schaltvorgang, schlimmster Fall
 constexpr DWORD    kPipeClientTimeoutMs = 2 * kSwitchBudgetMs + 10000; // 90 s: Warten auf Antwort bzw. freie Pipe
+// Warten auf STOPPED bzw. RUNNING des eigenen Dienstes (install, uninstall, update): Ein Stopp kann hinter einem
+// laufenden Schaltvorgang warten (bis kSwitchBudgetMs) plus Firewall- und Netzabfragen.
+constexpr DWORD    kSvcWaitMs        = kSwitchBudgetMs + 20000;        // 60 s
 
 // ------------------------------------------------------------------ Pfade
 struct Paths {
