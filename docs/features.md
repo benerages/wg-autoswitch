@@ -72,7 +72,7 @@ The user interface, command line and event log messages are available in **Engli
 | Network needs a tunnel (leak protection *Strict*) | only the tunnel may carry traffic, as long as the network needs a tunnel, also when the tunnel fails; no time limit |
 | Paused, disconnected by hand, portal sign-in, trusted network or no network | no leak protection block |
 
-A **trusted network** (no tunnel) needs the gateway MAC **plus** a DNS suffix, SSID or BSSID. A Wi-Fi name alone can be spoofed by anyone.
+A **trusted network** (no tunnel) needs the gateway MAC **plus** a DNS suffix, SSID or BSSID. A Wi-Fi name alone can be spoofed by anyone. These properties identify a network but do not authenticate it: someone who copies all of them can make their network look trusted (see [Security](security.md)).
 
 ## Energy
 
