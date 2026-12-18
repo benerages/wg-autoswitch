@@ -695,7 +695,7 @@ void Evaluate(SvcState& st, bool fromRetry) {
     // Ersatztunnel gilt wie die manuelle Wahl bis zum naechsten echten Netzwechsel. Er ersetzt nur einen
     // Tunnel; "kein Tunnel" (vertrautes Netz, kein Netz, Captive-Wartezeit) bleibt "kein Tunnel".
     if (st.fallbackActive && stateKnown && fp != st.fallbackFp) FallbackClear(st);
-    if (st.fallbackActive && g_cfg.fallbackTunnel < 0) FallbackClear(st);
+    if (st.fallbackActive && (g_cfg.fallbackTunnel < 0 || g_cfg.fallbackTunnel >= g_cfg.tunnelCount)) FallbackClear(st);
     const bool useFallback = st.fallbackActive && !useManual && !st.portalActive && d.tunnel >= 0;
     // Portal-Anmeldung uebersteuert Regeln und manuelle Wahl: Tunnel aus (eigener Zustand, st.manual bleibt).
     const wchar_t* target = st.portalActive ? L""
