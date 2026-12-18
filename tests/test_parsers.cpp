@@ -1278,8 +1278,26 @@ static void TestSecureObject() {
     CHECK(!IsSecureObject(file));
     CHECK(ApplySddl(file, L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x00010000;;;BU)"));   // nur DELETE fuer Benutzer
     CHECK(!IsSecureObject(file));
-    CHECK(ApplySddl(file, L"O:BUD:P(A;;FA;;;SY)(A;;FA;;;BA)"));   // Besitzer "Benutzer"
-    CHECK(!IsSecureObject(file));
+    // Besitzer ist das eigene Konto (weder SYSTEM noch Administratoren). Eine fremde Gruppe wie "Benutzer"
+    // als Besitzer setzen verlangt SeRestorePrivilege, das auch Administratoren nicht aktiv haben.
+    {
+        wchar_t sddl[256] = L"";
+        HANDLE tok = nullptr;
+        alignas(8) BYTE buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+        DWORD len = 0;
+        LPWSTR sid = nullptr;
+        const bool haveSid = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) &&
+                             GetTokenInformation(tok, TokenUser, buf, sizeof buf, &len) &&
+                             ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf)->User.Sid, &sid);
+        if (tok) CloseHandle(tok);
+        CHECK(haveSid);
+        if (haveSid) {
+            CHECK(FormatExact(sddl, _countof(sddl), L"O:%lsD:P(A;;FA;;;SY)(A;;FA;;;BA)", sid));
+            LocalFree(sid);
+            CHECK(ApplySddl(file, sddl));
+            CHECK(!IsSecureObject(file));
+        }
+    }
 
     // ConfigIsSecure: Datenordner und config.ini muessen beide sicher sein.
     Paths p;
