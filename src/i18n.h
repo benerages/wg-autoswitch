@@ -1,9 +1,9 @@
 #pragma once
 // i18n.h - Zweisprachigkeit (Deutsch/Englisch) ohne Bibliothek.
 //
-// Texte stehen im Code als deutscher Schluessel: T(L"Verbinden"). Die Tabelle in
-// i18n_table.h liefert dazu die angezeigte deutsche (mit Umlauten) und die englische
-// Fassung. Fehlt ein Schluessel, wird er unveraendert angezeigt.
+// Texte stehen im Code als deutscher Schluessel: T(L"Verbinden"). Der Schluessel ist zugleich
+// der angezeigte deutsche Text (mit Umlauten); die Tabelle in i18n_table.h liefert dazu die
+// englische Fassung. Fehlt ein Schluessel, wird er unveraendert angezeigt.
 //
 // Sprache: Benutzerwahl in HKCU\Software\WgAutoSwitch\Language ("de", "en"), sonst die
 // Windows-Anzeigesprache (Deutsch -> de, alles andere -> en). Der Dienst verwendet die
@@ -24,3 +24,10 @@ bool SetLanguageOverride(const wchar_t* code);
 const wchar_t* T(const wchar_t* key);
 
 } // namespace wgas
+
+// Nur fuer die statische Analyse (build.cmd analyze): T(L"...") wird zum Literal selbst, damit /analyze die
+// Formatzeichen mit den Argumenten von FormatBuf/Out/Log usw. vergleichen kann (durch den Funktionsaufruf
+// saehe es nur einen beliebigen Zeiger). i18n.cpp wird ohne WGAS_FMTCHECK uebersetzt (Definition von T).
+#ifdef WGAS_FMTCHECK
+#  define T(x) (x)
+#endif

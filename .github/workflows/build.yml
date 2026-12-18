@@ -12,7 +12,8 @@
 # Signatur von SHA256SUMS.txt mit dem in src/release_key.h eingebauten Schluessel
 # (packaging/sign_sums.py). Benoetigt fuer Tags:
 #   Secret WGAS_RELEASE_SIGNING_KEY  privater ECDSA-P-256-Schluessel (PEM), passend zu
-#                                    packaging/release-signing-key.pub.pem
+#                                    packaging/release-signing-key.pub.pem; gehoert in die Umgebung
+#                                    "release" des Jobs release (siehe docs/building.md)
 
 name: build
 
@@ -25,6 +26,11 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # WiX-Version fuer das Werkzeug und beide Erweiterungen (Renovate aktualisiert sie, siehe renovate.json;
+  # einen Wechsel auf WiX 6 oder neuer entscheidet der Besitzer wegen der geaenderten Lizenzbedingungen).
+  WIX_VERSION: 5.0.2
 
 jobs:
   build:
@@ -63,6 +69,30 @@ jobs:
         shell: cmd
         run: build.cmd test asan
 
+      # Statische Analyse (/analyze) aller Quellen; bricht bei Formatfehlern ab (Formatzeichen passen nicht
+      # zu den Argumenten von FormatBuf/Out/Log usw.), alle anderen Analysewarnungen stehen nur im Protokoll.
+      - name: Static analysis
+        shell: cmd
+        run: build.cmd analyze
+
+      # Fuzz-Test der Parser (libFuzzer + AddressSanitizer, 60 s). Ein Absturz hinterlaesst die Eingabe in
+      # build/fuzz/crash-* (Artefakt fuzz-crashes); nachstellen mit build\fuzz\fuzz_parsers.exe <datei>.
+      - name: Fuzz parsers
+        shell: cmd
+        run: build.cmd fuzz 60
+
+      - name: Upload fuzz crashes
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-crashes
+          path: |
+            build/fuzz/crash-*
+            build/fuzz/timeout-*
+            build/fuzz/leak-*
+            build/fuzz/oom-*
+          if-no-files-found: ignore
+
       - name: Build ARM64
         shell: cmd
         run: build.cmd
@@ -75,10 +105,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          dotnet tool install --global wix --version 5.0.2
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          if ($LASTEXITCODE -ne 0) { throw "dotnet tool install wix $env:WIX_VERSION fehlgeschlagen ($LASTEXITCODE)" }
           "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
-          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add --global WixToolset.Util.wixext/5.0.2
-          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add --global WixToolset.UI.wixext/5.0.2
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add --global "WixToolset.Util.wixext/$env:WIX_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add Util fehlgeschlagen ($LASTEXITCODE)" }
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add --global "WixToolset.UI.wixext/$env:WIX_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add UI fehlgeschlagen ($LASTEXITCODE)" }
 
       - name: Package
         shell: pwsh
@@ -193,6 +226,10 @@ jobs:
           if-no-files-found: ignore
 
       # Nur Hilfsdateien fuer die winget-Einreichung: ein Fehler hier haelt das Release nicht auf.
+      # Zwei Wege zu winget: diese Manifeste (fuer die erste Einreichung von Hand) und .github/workflows/winget.yml
+      # (Updates per winget-releaser, sobald das Paket aufgenommen ist). Diese beiden Schritte und
+      # packaging/winget/New-WingetManifests.ps1 entfernen, sobald benerages.WgAutoSwitch in
+      # microsoft/winget-pkgs aufgenommen ist (Pull Request gemergt).
       - name: winget manifests
         if: startsWith(github.ref, 'refs/tags/v')
         continue-on-error: true
@@ -222,6 +259,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # Unit-Tests auch nativ auf ARM64 (Release-Programme fuer ARM64 laufen sonst nirgends ungeprueft).
+      - name: Unit tests (ARM64)
+        shell: cmd
+        run: build.cmd test
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: packages
@@ -244,10 +286,33 @@ jobs:
           path: msi-logs/
           if-no-files-found: ignore
 
+  # Entscheidungslogik und Uebersetzungen zusaetzlich mit GCC und UndefinedBehaviorSanitizer (gibt es fuer
+  # MSVC nicht) plus AddressSanitizer. Beide Tests brauchen keine Windows-APIs.
+  test-linux:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Unit tests (GCC, ASan + UBSan)
+        run: |
+          set -euo pipefail
+          flags="-std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror"
+          out="$RUNNER_TEMP/tests"
+          mkdir -p "$out"
+          g++ $flags -o "$out/test_decide" tests/test_decide.cpp
+          g++ $flags -o "$out/test_i18n" tests/test_i18n.cpp
+          "$out/test_decide"
+          "$out/test_i18n" src/*.cpp src/*.h
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, test-arm64]
+    needs: [build, test-arm64, test-linux]
     runs-on: ubuntu-latest
+    # Umgebung "release": nur Tags v* und Freigabe durch den Besitzer; dort liegt WGAS_RELEASE_SIGNING_KEY
+    # (siehe docs/building.md). Ohne angelegte Umgebung legt GitHub sie ohne Schutz an.
+    environment: release
     permissions:
       contents: write
     steps:

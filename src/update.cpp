@@ -11,7 +11,6 @@ namespace {
 
 constexpr DWORD kMaxApiBytes = 512 * 1024;
 constexpr DWORD kMaxPkgBytes = 32 * 1024 * 1024;   // MSI-Paket
-constexpr DWORD kMaxSumsBytes = 64 * 1024;
 
 HANDLE g_cancelEv = nullptr;   // siehe SetUpdateCancelEvent
 
@@ -349,7 +348,14 @@ void ParseReleaseJson(const char* js, size_t len, const wchar_t* arch, UpdateInf
                     SkipWs(js, len, p);
                     if (p >= len || js[p] == ']') { if (p < len) ++p; break; }
                     if (js[p] == ',') { ++p; continue; }
-                    if (js[p] != '{') { SkipJsonValue(js, len, p); continue; }
+                    if (js[p] != '{') {
+                        // Fremdes Element ueberspringen. Ein verirrtes '}' verbraucht SkipJsonValue nicht: dann ein
+                        // Zeichen weiter, sonst liefe die Schleife endlos (vom Fuzzer gefunden).
+                        const size_t before = p;
+                        SkipJsonValue(js, len, p);
+                        if (p == before) ++p;
+                        continue;
+                    }
                     ++p;
                     while (p < len) {
                         SkipWs(js, len, p);

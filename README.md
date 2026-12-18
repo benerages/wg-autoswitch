@@ -40,7 +40,7 @@ WG-AutoSwitch is a small native companion for [WireGuard for Windows](https://ww
 Windows 11 on **ARM64** (Snapdragon, Surface) and **x64** · installer under 1 MB · English and German · MIT license
 
 - **Rules instead of clicks.** An ordered list of networks decides: trusted networks get no tunnel, everything else gets your default tunnel. *Save as trusted* creates a rule from the current network in one click.
-- **Hard to fool.** A network counts as trusted only by its gateway MAC plus a second property. A Wi-Fi name alone can be spoofed by anyone.
+- **Not fooled by a Wi-Fi name.** A network counts as trusted only by its gateway MAC plus a second property; a Wi-Fi name alone can be spoofed by anyone. Trusted networks are recognised, not authenticated, so someone who copies all of these can still turn the tunnel off ([details](docs/security.md)).
 - **Leak protection while switching.** On a network that needs a tunnel, everything but the tunnel and basic network setup (DHCP, DNS) is blocked until the tunnel is up. By default the block is lifted after 30 seconds with a warning, and traffic is then unprotected; *Strict* mode has no time limit.
 - **Tunnels that stay alive.** A tunnel that stops answering is restarted, and a fallback tunnel can take over.
 - **Quiet on the battery.** The service sleeps until Windows reports a network change. No polling while idle, no telemetry, no listening ports.

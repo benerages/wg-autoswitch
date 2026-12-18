@@ -2,8 +2,8 @@
 // portal_fw.h - Portal-Anmeldemodus (nur wgas.exe): WFP-Filter, Browser-Pfad, Internet-Probe.
 //
 // Waehrend der Portal-Anmeldung ist der Tunnel aus, und ein WFP-Filtersatz laesst nur den Browser
-// (plus Loopback, DHCP, DNS zu den DNS-Servern des Netzes, IPv6-Nachbarerkennung, wireguard.exe und die
-// Konnektivitaetsprobe von wgas.exe ueber TCP 80) ins Netz. Die Filter liegen in einer DYNAMISCHEN
+// (plus Loopback, DHCP, DNS zu den DNS-Servern des Netzes, IPv6-Nachbarerkennung, wireguard.exe als SYSTEM und
+// die Konnektivitaetsprobe von wgas.exe unter dem Dienstkonto ueber TCP 80) ins Netz. Die Filter liegen in einer DYNAMISCHEN
 // WFP-Sitzung: Sie verschwinden, sobald das Handle geschlossen wird oder der Dienstprozess endet.
 #include "common.h"
 
@@ -22,9 +22,9 @@ DWORD PortalFwStart(const wchar_t* browserPath, const wchar_t* wgExe);
 void  PortalFwStop();     // Handle schliessen -> alle Filter weg
 bool  PortalFwActive();
 
-// Schutz vor Datenlecks (B2): eigener WFP-Filtersatz in einer eigenen dynamischen Sitzung. Erlaubt nur
-// Loopback, DHCP, DNS zu den DNS-Servern des Netzes, IPv6-Nachbarerkennung, wireguard.exe (Handshake),
-// wgas.exe (ausgehend) und - wenn tunnelLuid != 0 - allen Verkehr ueber diesen Tunnel-Adapter; alles andere
+// Schutz vor Datenlecks: eigener WFP-Filtersatz in einer eigenen dynamischen Sitzung. Erlaubt nur
+// Loopback, DHCP, DNS zu den DNS-Servern des Netzes, IPv6-Nachbarerkennung, wireguard.exe als SYSTEM
+// (Tunneldienst: Handshake) und - wenn tunnelLuid != 0 - allen Verkehr ueber diesen Tunnel-Adapter; alles andere
 // ist an ALE connect/accept (IPv4/IPv6) gesperrt. Baut nur neu auf, wenn sich DNS-Server oder LUID
 // geaendert haben, und dann ohne Luecke (neuer Satz zuerst). Bei einem Fehler ist danach KEIN Satz aktiv
 // (fail-open). Waehrend der Portal-Anmeldung (PortalFwActive) wird nichts gesetzt (ERROR_BUSY).

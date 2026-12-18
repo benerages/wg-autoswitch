@@ -43,11 +43,9 @@ constexpr wchar_t kEvtKey[] = L"SYSTEM\\CurrentControlSet\\Services\\EventLog\\A
 constexpr DWORD    kCtrlReload   = 128;                          // benutzerdefinierter Steuercode
 constexpr LONGLONG kRetryMs[3]   = { 30000, 120000, 600000 };    // Backoff: 30 s, 2 min, 10 min
 constexpr LONGLONG kPipeIdleMs   = 5000;                         // Zeitlimit je Pipe-Verbindung
-constexpr DWORD    kMaxConfBytes = 64 * 1024;
-constexpr DWORD    kMaxCfgBytes  = 512 * 1024;                   // config.ini (UTF-16) fuer setconfig
+constexpr LONGLONG kPipeRetryMs  = 10000;                        // Pipe nicht anlegbar (Name belegt): erneut versuchen
 constexpr DWORD    kAdminLockMs  = 30000;                        // Warten auf andere Admin-Aktion
-// Tunneldateien (private Schluessel, auch verschluesselt): nur SYSTEM + Administratoren.
-constexpr wchar_t  kTunFileSddl[] = L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
+constexpr ULONGLONG kKnownMaxAgeMs = 10000;                      // Statusabfrage: Dienstliste hoechstens so alt
 
 Config       g_cfg;
 Snapshot     g_snap;
@@ -56,8 +54,8 @@ KnownTunnels g_known;
 SERVICE_STATUS_HANDLE g_ssh;
 SERVICE_STATUS        g_ss;
 HANDLE g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmCaptive, g_tmPortal, g_tmPipe, g_evPipe;
-HANDLE g_tmHealth;         // Tunnel-Ueberwachung (B1): nur gestellt, solange ein vom Dienst gestarteter Tunnel laeuft
-HANDLE g_tmGuard;          // Schutz vor Datenlecks (B2): Zeitgrenze der Umschaltung bzw. erneute Suche des Tunnel-Adapters
+HANDLE g_tmHealth;         // Tunnel-Ueberwachung: nur gestellt, solange ein vom Dienst gestarteter Tunnel laeuft
+HANDLE g_tmGuard;          // Schutz vor Datenlecks: Zeitgrenze der Umschaltung bzw. erneute Suche des Tunnel-Adapters
 HANDLE g_stateEv[2];       // Ping-Pong-Signale "Global\WgAutoSwitchState[1]" fuer wgas-gui.exe
 ULONGLONG g_stateSeq;      // monotoner Zaehler; ev[seq & 1] ist gesetzt, ev[(seq+1) & 1] frei
 
@@ -83,7 +81,7 @@ AtomicI64 g_wgLuids[kMaxKnown];
 AtomicI64 g_applyingTunnel;
 // Beenden: g_stopping wird nur unter g_stopLock gelesen/geschrieben. Rueckrufe und CtrlHandler
 // pruefen das Flag und setzen ihr Ereignis unter derselben (geteilten) Sperre; ServiceMain setzt es
-// exklusiv und schliesst die Handles erst danach (L32).
+// exklusiv und schliesst die Handles erst danach.
 SRWLOCK g_stopLock = SRWLOCK_INIT;
 bool    g_stopping;
 
@@ -96,12 +94,12 @@ void OutV(FILE* stream, const wchar_t* fmt, va_list ap) {
         vfwprintf(stream, fmt, ap);
     }
 }
-void Out(const wchar_t* fmt, ...) { va_list ap; va_start(ap, fmt); OutV(stdout, fmt, ap); va_end(ap); }
-void Err(const wchar_t* fmt, ...) { g_hadError = true; va_list ap; va_start(ap, fmt); OutV(stderr, fmt, ap); va_end(ap); }
-// Warnung: Text wie bisher ("WARNUNG: ..."), erkannt wird sie am Flag statt am Wortlaut (L6).
-void Warn(const wchar_t* fmt, ...) { g_hadWarning = true; va_list ap; va_start(ap, fmt); OutV(stdout, fmt, ap); va_end(ap); }
+void Out(_In_z_ _Printf_format_string_ const wchar_t* fmt, ...) { va_list ap; va_start(ap, fmt); OutV(stdout, fmt, ap); va_end(ap); }
+void Err(_In_z_ _Printf_format_string_ const wchar_t* fmt, ...) { g_hadError = true; va_list ap; va_start(ap, fmt); OutV(stderr, fmt, ap); va_end(ap); }
+// Warnung: Text wie bisher ("WARNUNG: ..."), erkannt wird sie am Flag statt am Wortlaut.
+void Warn(_In_z_ _Printf_format_string_ const wchar_t* fmt, ...) { g_hadWarning = true; va_list ap; va_start(ap, fmt); OutV(stdout, fmt, ap); va_end(ap); }
 
-void Log(WORD type, const wchar_t* fmt, ...) {
+void Log(WORD type, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...) {
     wchar_t msg[1024];
     va_list ap;
     va_start(ap, fmt);
@@ -131,26 +129,26 @@ void PrintError(const wchar_t* what, DWORD err) {
     Err(T(L"Fehler: %ls (%lu: %ls)\n"), what, err, sys);
 }
 
-// L55: Antwort auf einen gescheiterten Schaltbefehl: Ursache + naechster Schritt, Code nur als Zusatz.
+// Antwort auf einen gescheiterten Schaltbefehl: Ursache + naechster Schritt, Code nur als Zusatz.
 void SwitchErrorText(DWORD e, wchar_t* out, size_t cap) {
     switch (e) {
     case ERROR_SERVICE_DOES_NOT_EXIST:
-        FormatBuf(out, cap, T(L"ERR\tDer Tunnel ist nicht (mehr) installiert. Bitte auf der Seite \"Tunnel\" importieren."));
+        FormatBuf(out, cap, T(L"ERR\tDer Tunnel ist nicht (mehr) installiert. Bitte auf der Seite «Tunnel» importieren."));
         return;
     case ERROR_SERVICE_DISABLED:
-        FormatBuf(out, cap, T(L"ERR\tDer WireGuard-Tunneldienst ist deaktiviert. Abhilfe: \"wgas reload\" als Administrator."));
+        FormatBuf(out, cap, T(L"ERR\tDer WireGuard-Tunneldienst ist deaktiviert. Abhilfe: «wgas reload» als Administrator."));
         return;
     case ERROR_ACCESS_DENIED:
-        FormatBuf(out, cap, T(L"ERR\tKeine Berechtigung fuer den Tunneldienst. Abhilfe: \"wgas reload\" als Administrator."));
+        FormatBuf(out, cap, T(L"ERR\tKeine Berechtigung für den Tunneldienst. Abhilfe: «wgas reload» als Administrator."));
         return;
     case ERROR_TIMEOUT:
     case ERROR_SERVICE_REQUEST_TIMEOUT:
-        FormatBuf(out, cap, T(L"ERR\tDer Tunneldienst hat nicht rechtzeitig reagiert. Bitte erneut versuchen; Details auf der Seite \"Protokoll\"."));
+        FormatBuf(out, cap, T(L"ERR\tDer Tunneldienst hat nicht rechtzeitig reagiert. Bitte erneut versuchen; Details auf der Seite «Protokoll»."));
         return;
     default: {
         wchar_t sys[256];
         SysMessage(e, sys, _countof(sys));
-        FormatBuf(out, cap, T(L"ERR\tTunnel konnte nicht geschaltet werden: %ls (Fehler %lu). Details auf der Seite \"Protokoll\"."),
+        FormatBuf(out, cap, T(L"ERR\tTunnel konnte nicht geschaltet werden: %ls (Fehler %lu). Details auf der Seite «Protokoll»."),
                   sys[0] ? sys : L"-", e);
         return;
     }
@@ -168,14 +166,18 @@ struct SvcState {
     bool      captiveLogged;             // "wartet auf Portal-Anmeldung" schon protokolliert
     bool      portalLogged;              // "Portal erkannt, Tunnel bleibt an" schon protokolliert
     bool      lastPortal;                // Windows meldet Captive Portal (fuer PORTAL im Status)
-    CaptiveEpisode captive;              // begrenzte Wartezeit je Netz (H3)
-    bool      tunListOk;                 // letzte Dienstliste vollstaendig (L27)
+    CaptiveEpisode captive;              // begrenzte Wartezeit je Netz
+    bool      tunListOk;                 // letzte Dienstliste vollstaendig
+    ULONGLONG knownAt;                   // GetTickCount64 der letzten Dienstliste (g_known); 0 = neu lesen
     int       retryStage;
     bool      manual;                    // Benutzer hat manuell geschaltet
     wchar_t   manualTunnel[kNameLen];    // "" = manuell getrennt
     unsigned long long manualFp;         // gilt bis sich dieses Netz aendert
+    bool      manualFpPending;           // Netz beim Schalten unbekannt: naechstes bekanntes Netz uebernehmen
     // zuletzt bewertet (fuer "status")
     unsigned long long lastFp;
+    bool         lastFpValid;            // lastFp stammt aus einer gelungenen Netzabfrage
+    ULONGLONG    switchT0;               // GetTickCount64 des ausloesenden Netzereignisses; 0 = keins offen
     Connectivity lastConn;
     Decision     lastDecision;
     wchar_t      lastTarget[kNameLen];
@@ -188,7 +190,7 @@ struct SvcState {
     unsigned  portalEndSeq;              // PLEND: zaehlt jedes Ende
     int       portalEndReason;
     wchar_t   browserPath[MAX_PATH];
-    // Tunnel-Ueberwachung (B1): toten Tunnel erkennen, neu starten, ggf. Ersatztunnel
+    // Tunnel-Ueberwachung: toten Tunnel erkennen, neu starten, ggf. Ersatztunnel
     wchar_t   healthTunnel[kNameLen];    // ueberwachter Tunnel; "" = keine Ueberwachung (Zeitgeber aus)
     TunnelHealth health;                 // Messwerte (decide.h)
     int       healthFails;               // Ausfaelle in Folge ohne Lebenszeichen
@@ -200,8 +202,9 @@ struct SvcState {
     wchar_t   healthEventTunnel[kNameLen];
     bool      fallbackActive;            // Ersatztunnel statt des Tunnels aus den Regeln
     unsigned long long fallbackFp;       // gilt bis sich dieses Netz aendert (wie manualFp)
+    bool      fallbackFpPending;         // wie manualFpPending
     wchar_t   fallbackFrom[kNameLen];    // ausgefallener Tunnel (Protokoll, WHY)
-    // Schutz vor Datenlecks (B2). Sicht der Sperre auf den Soll-Zustand; gesetzt von Evaluate, der
+    // Schutz vor Datenlecks. Sicht der Sperre auf den Soll-Zustand; gesetzt von Evaluate, der
     // Vorpruefung bei Netzereignissen, manuellem Schalten und Neustarts. GuardSync leitet daraus ab.
     wchar_t   guardTarget[kNameLen];     // Soll-Tunnel ("" = keiner)
     bool      guardUntrusted;            // automatische Entscheidung fuer das Netz ist ein Tunnel
@@ -213,10 +216,10 @@ struct SvcState {
     unsigned long long guardCapFp;
     int       guardLuidTries;            // strict: Tunnel-Adapter (LUID) noch nicht gefunden, erneute Versuche
     bool      guardErrLogged;            // Fehler beim Setzen schon protokolliert (einmal je Fehlerphase)
+    unsigned long long guardBeforeFp;    // Netz des letzten GuardBefore (Vorpruefung: nichts Neues -> nichts tun)
     unsigned  guardSeq;                  // GUARD: zaehlt Ereignisse
     int       guardEvent;                // GuardEvent (common.h)
 };
-enum PortalReason : int { kPortalEndInternet = 1, kPortalEndTimeout = 2, kPortalEndCancel = 3, kPortalEndNetwork = 4 };
 SvcState g_st;
 
 // Auch aus CtrlHandler (Thread des SCM) aufgerufen: g_ss und der Zaehler nur unter dieser Sperre.
@@ -252,6 +255,8 @@ void PulseState() {
     if (g_stateEv[next]) SetEvent(g_stateEv[next]);
 }
 
+// Nur EcoQoS (effiziente Kerne, niedriger Takt), keine Hintergrund-Prioritaet (PROCESS_MODE_BACKGROUND_BEGIN):
+// Unter Last kaemen Umschalten und Sperre sonst erst spaet zum Zug - gerade dann, wenn es auf Sekunden ankommt.
 void EnterLowPowerMode() {
     PROCESS_POWER_THROTTLING_STATE p;
     ZeroMemory(&p, sizeof p);
@@ -262,7 +267,6 @@ void EnterLowPowerMode() {
 #endif
     p.StateMask = p.ControlMask;
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &p, sizeof p);
-    SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
 }
 
 void RefreshWireGuardLuids() {
@@ -278,25 +282,28 @@ void RefreshWireGuardLuids() {
     }
 }
 
-// Setzt den Soll-Zustand: hoechstens ein Tunnel aktiv. Protokolliert nur echte Wechsel (F9).
-// want == nullptr oder "" -> alle Tunnel aus.
-DWORD ApplyTunnel(SvcState& st, const wchar_t* want, const wchar_t* why) {
+// Setzt den Soll-Zustand: hoechstens ein Tunnel aktiv. Protokolliert nur echte Wechsel.
+// want == nullptr oder "" -> alle Tunnel aus. t0: Zeitpunkt des Ausloesers (Netzereignis, Anfrage) fuer die
+// Schaltdauer im Protokoll; 0 = ab jetzt. Rueckgabe: Fehler beim Schalten selbst. Eine unvollstaendige
+// Dienstliste ist KEIN Schaltfehler (der Soll-Tunnel kann laufen); sie steht in st.tunListOk (Wiederholung).
+DWORD ApplyTunnel(SvcState& st, const wchar_t* want, const wchar_t* why, ULONGLONG t0 = 0) {
+    if (!t0) t0 = GetTickCount64();
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
     if (!scm) return GetLastError();
-    // L27: Unvollstaendige Dienstliste ist ein Fehler (Protokoll + Wiederholung). Der gewuenschte
+    // Unvollstaendige Dienstliste: Protokoll + Wiederholung durch den Aufrufer. Der gewuenschte
     // Tunnel wird trotzdem geschaltet: Schutz geht vor; nicht gelistete Tunnel bleiben unberuehrt.
-    DWORD enumErr = NO_ERROR;
     st.tunListOk = EnumTunnels(scm, &g_cfg, g_known);
+    st.knownAt = GetTickCount64();
     if (!st.tunListOk) {
-        enumErr = GetLastError();
+        DWORD enumErr = GetLastError();
         if (enumErr == NO_ERROR) enumErr = ERROR_NOT_ENOUGH_MEMORY;
-        Log(EVENTLOG_WARNING_TYPE, T(L"Liste der Tunnel-Dienste unvollstaendig (Fehler %lu)."), enumErr);
+        Log(EVENTLOG_WARNING_TYPE, T(L"Liste der Tunnel-Dienste unvollständig (Fehler %lu)."), enumErr);
     }
     RefreshWireGuardLuids();
     g_applyingTunnel.Store(1);
     const bool wantAny = want && want[0];
     DWORD stopErr = NO_ERROR;
-    // M40: Erst alle Stopps anfordern (ohne Warten), dann mit EINER gemeinsamen Frist auf STOPPED warten:
+    // Erst alle Stopps anfordern (ohne Warten), dann mit EINER gemeinsamen Frist auf STOPPED warten:
     // die Stopp-Phase dauert so hoechstens kTunnelWaitMs, egal wie viele Tunnel laufen.
     bool stopping[kMaxKnown] = {};
     for (int i = 0; i < g_known.n; ++i) {
@@ -313,33 +320,35 @@ DWORD ApplyTunnel(SvcState& st, const wchar_t* want, const wchar_t* why) {
             const ULONGLONG nowMs = GetTickCount64();
             const DWORD left = nowMs < stopDeadline ? static_cast<DWORD>(stopDeadline - nowMs) : 0;
             const DWORD e = StopTunnel(scm, g_known.names[i], left);
-            if (e == NO_ERROR) Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" ausgeschaltet. %ls"), g_known.names[i], why);
+            if (e == NO_ERROR) Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel «%ls» ausgeschaltet. %ls"), g_known.names[i], why);
             else {
                 if (stopErr == NO_ERROR) stopErr = e;
-                Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" liess sich nicht stoppen (Fehler %lu)."), g_known.names[i], e);
+                Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel «%ls» liess sich nicht stoppen (Fehler %lu)."), g_known.names[i], e);
             }
         }
     }
-    // M29: Laeuft ein anderer Tunnel noch (Stopp gescheitert/abgelaufen), keinen zweiten starten.
+    // Laeuft ein anderer Tunnel noch (Stopp gescheitert/abgelaufen), keinen zweiten starten.
     DWORD err = stopErr;
     if (wantAny && stopErr == NO_ERROR) {
         const TState s = QueryTunnel(scm, want);
         if (s == TState::Missing) err = ERROR_SERVICE_DOES_NOT_EXIST;
         else if (s == TState::Error) err = ERROR_ACCESS_DENIED;
         else if (s != TState::Running) {
-            // M23: StartTunnel wartet begrenzt auf RUNNING und meldet sonst den Fehler des Dienstes.
+            // StartTunnel wartet begrenzt auf RUNNING und meldet sonst den Fehler des Dienstes.
             err = StartTunnel(scm, want);
-            if (err == NO_ERROR) Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" eingeschaltet. %ls"), want, why);
+            if (err == NO_ERROR) {
+                const ULONGLONG ms = GetTickCount64() - t0;
+                Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel «%ls» eingeschaltet. %ls Schaltdauer: %llu ms."), want, why, ms);
+            }
         }
     }
-    if (err == NO_ERROR) err = enumErr;
     RefreshWireGuardLuids();
     g_applyingTunnel.Store(0);
     CloseServiceHandle(scm);
     return err;
 }
 
-// ------------------------------------------------------------ Tunnel-Ueberwachung (B1)
+// ------------------------------------------------------------ Tunnel-Ueberwachung
 // Energie: Der Zeitgeber g_tmHealth laeuft nur, solange ein vom Dienst gestarteter Tunnel laeuft und der
 // Dienst zustaendig ist (keine Pause, keine Portal-Anmeldung, health_check = on). Je Takt ein GetIfEntry2.
 
@@ -389,7 +398,7 @@ void HealthFollow(SvcState& st, const wchar_t* tunnel, bool manual) {
 void FallbackClear(SvcState& st) {
     if (!st.fallbackActive) return;
     st.fallbackActive = false;
-    Log(EVENTLOG_INFORMATION_TYPE, T(L"Ersatztunnel aufgehoben (statt \"%ls\"): Automatik entscheidet wieder."), st.fallbackFrom);
+    Log(EVENTLOG_INFORMATION_TYPE, T(L"Ersatztunnel aufgehoben (statt «%ls»): Automatik entscheidet wieder."), st.fallbackFrom);
     st.fallbackFrom[0] = 0;
 }
 
@@ -406,7 +415,7 @@ DWORD RestartTunnel(const wchar_t* name) {
     return e;
 }
 
-// ------------------------------------------------------------ Schutz vor Datenlecks (B2)
+// ------------------------------------------------------------ Schutz vor Datenlecks
 // Ein Ort entscheidet: GuardSync leitet aus SvcState den Soll-Zustand ab (GuardDecide, decide.h) und setzt,
 // aktualisiert oder entfernt den WFP-Filtersatz (portal_fw.cpp). Jeder Pfad, der Soll-Tunnel, Pause,
 // manuelle Wahl oder Portal-Anmeldung aendert, ruft danach GuardSync (meist ueber GuardBefore/GuardAfter).
@@ -462,7 +471,7 @@ void GuardSync(SvcState& st) {
             if (!capHit) Log(EVENTLOG_INFORMATION_TYPE, T(L"Schutz vor Datenlecks: Sperre aufgehoben."));
         }
         if (capHit) {
-            Log(EVENTLOG_WARNING_TYPE, T(L"Schutz vor Datenlecks: Tunnel \"%ls\" laeuft nach 30 s noch nicht. Sperre aufgehoben - der Datenverkehr ist ungeschuetzt, bis der Tunnel laeuft. %ls"),
+            Log(EVENTLOG_WARNING_TYPE, T(L"Schutz vor Datenlecks: Tunnel «%ls» läuft nach 30 s noch nicht. Sperre aufgehoben – der Datenverkehr ist ungeschützt, bis der Tunnel läuft. %ls"),
                 st.guardTarget, st.lastWhy);
             ++st.guardSeq;
             st.guardEvent = kGuardUnprotected;
@@ -481,9 +490,12 @@ void GuardSync(SvcState& st) {
         } else {
             // Eine Sperre ohne Tunnel-Freigabe wuerde auch den laufenden Tunnel blockieren: fail-open.
             if (was) GuardFwStop();
-            if (!st.guardErrLogged)
-                Log(EVENTLOG_WARNING_TYPE, T(L"Schutz vor Datenlecks: Adapter des Tunnels \"%ls\" nicht gefunden. Sperre aufgehoben, der Tunnel laeuft ohne sie weiter."),
+            if (!st.guardErrLogged) {
+                Log(EVENTLOG_WARNING_TYPE, T(L"Schutz vor Datenlecks: Adapter des Tunnels «%ls» nicht gefunden. Sperre aufgehoben, der Tunnel läuft ohne sie weiter."),
                     st.guardTarget);
+                ++st.guardSeq;   // Oberflaeche: Hinweis, dass der Schutz ausgefallen ist (auch bei strict)
+                st.guardEvent = kGuardFailed;
+            }
             st.guardErrLogged = true;
             return;
         }
@@ -492,18 +504,21 @@ void GuardSync(SvcState& st) {
     }
     const DWORD e = GuardFwApply(g_paths.wgExe, luid);
     if (e != NO_ERROR) {   // GuardFwApply hat dann keinen Filtersatz aktiv gelassen
-        if (!st.guardErrLogged)
+        if (!st.guardErrLogged) {
             Log(EVENTLOG_WARNING_TYPE, T(L"Schutz vor Datenlecks: Firewall-Regeln konnten nicht gesetzt werden (Fehler 0x%08lX). Es wird ohne Sperre weiter geschaltet.%ls"),
-                e, e == ERROR_ACCESS_DENIED ? T(L" Abhilfe: \"wgas install\" als Administrator erneut ausfuehren.") : L"");
+                e, e == ERROR_ACCESS_DENIED ? T(L" Abhilfe: «wgas install» als Administrator erneut ausführen.") : L"");
+            ++st.guardSeq;
+            st.guardEvent = kGuardFailed;
+        }
         st.guardErrLogged = true;
         return;
     }
     st.guardErrLogged = false;
     if (!was) {
         if (g_cfg.leakMode == LeakMode::Strict)
-            Log(EVENTLOG_INFORMATION_TYPE, T(L"Schutz vor Datenlecks (streng): Sperre aktiv, nur der Tunnel \"%ls\" darf ins Netz."), st.guardTarget);
+            Log(EVENTLOG_INFORMATION_TYPE, T(L"Schutz vor Datenlecks (streng): Sperre aktiv, nur der Tunnel «%ls» darf ins Netz."), st.guardTarget);
         else
-            Log(EVENTLOG_INFORMATION_TYPE, T(L"Schutz vor Datenlecks: Sperre aktiv, bis Tunnel \"%ls\" laeuft (hoechstens 30 s)."), st.guardTarget);
+            Log(EVENTLOG_INFORMATION_TYPE, T(L"Schutz vor Datenlecks: Sperre aktiv, bis Tunnel «%ls» läuft (höchstens 30 s)."), st.guardTarget);
     }
 }
 
@@ -526,6 +541,7 @@ void GuardSwitchStart(SvcState& st, unsigned long long fp) {
 
 // Vor dem Schalten: Sicht der Sperre setzen und - falls der Soll-Tunnel erst startet - sperren.
 void GuardBefore(SvcState& st, const wchar_t* target, bool untrusted, unsigned long long fp) {
+    st.guardBeforeFp = fp;
     StrCopy(st.guardTarget, kNameLen, target);
     st.guardUntrusted = untrusted;
     st.guardTunnelUp = TunnelRunning(target);
@@ -568,7 +584,9 @@ void GuardTimer(SvcState& st) {
 void GuardPreCheck(SvcState& st) {
     if (g_cfg.leakMode == LeakMode::Off || st.pausedUntil || st.portalActive || st.portalEndPending) return;
     static Snapshot snap;   // eigener Puffer: g_snap gehoert zur letzten Bewertung (Status)
-    const bool ok = CollectInterfaces(&g_cfg, snap);
+    // Gateway-MAC nur aus dem Nachbar-Cache: keine blockierende ARP/ND-Aufloesung je Netzereignis. Fehlt sie, gilt
+    // das Netz als unbekannt (Standardtunnel) - das verschaerft hoechstens; Evaluate entscheidet danach genau.
+    const bool ok = CollectInterfaces(&g_cfg, snap, false);
     const Connectivity conn = QueryConnectivity();
     const int n = ok ? snap.n : 0;
     const unsigned long long fp = NetFingerprint(snap.ifs, n);
@@ -576,11 +594,18 @@ void GuardPreCheck(SvcState& st) {
     const Decision d = Decide(g_cfg, snap.ifs, n, conn, known, fp == st.captive.fp && st.captive.expired);
     if (d.tunnel < 0) return;
     // Soll wie in Evaluate: manuelle Wahl und Ersatztunnel gelten nur im selben Netz.
-    const bool useManual = st.manual && known && fp == st.manualFp;
-    const bool useFallback = !useManual && st.fallbackActive && known && fp == st.fallbackFp && g_cfg.fallbackTunnel >= 0;
+    // Pending: Das Netz beim Schalten war unbekannt; Evaluate uebernimmt das naechste bekannte (also dieses).
+    const bool useManual = st.manual && known && (st.manualFpPending || fp == st.manualFp);
+    const bool useFallback = !useManual && st.fallbackActive && known && (st.fallbackFpPending || fp == st.fallbackFp) &&
+                             g_cfg.fallbackTunnel >= 0;
     const wchar_t* target = useManual ? st.manualTunnel
                           : useFallback ? g_cfg.tunnels[g_cfg.fallbackTunnel] : g_cfg.tunnels[d.tunnel];
     if (!target[0]) return;   // manuell getrennt
+    // Nichts Neues: Sperre fuer dieses Netz und diesen Tunnel steht schon. Laeuft der Tunnel schon, sperrt switching
+    // nicht, und strict behaelt eine bestehende Sperre samt Freigabe (Evaluate gleicht nach der Entprellung an).
+    const bool blockSet = GuardFwActive() && st.guardUntrusted && StrIEq(target, st.guardTarget);
+    if (blockSet && fp == st.guardBeforeFp) return;
+    if ((g_cfg.leakMode == LeakMode::Switching || blockSet) && TunnelRunning(target)) return;
     const bool was = GuardFwActive();
     const unsigned seq = st.guardSeq;
     GuardBefore(st, target, true, fp);
@@ -593,10 +618,10 @@ void Describe(const Config& c, const Snapshot& s, Connectivity conn, wchar_t* ou
     else if (s.n == 0) Appendf(out, cap, T(L"Kein Netz verbunden. "));
     for (int i = 0; i < s.n; ++i) {
         const int r = MatchRule(c, s.ifs[i]);
-        if (r >= 0) Appendf(out, cap, T(L"%ls \"%ls\": Regel %ls. "), KindName(s.ifs[i].kind), s.ifs[i].alias, c.rules[r].name);
-        else        Appendf(out, cap, T(L"%ls \"%ls\": unbekanntes Netz. "), KindName(s.ifs[i].kind), s.ifs[i].alias);
+        if (r >= 0) Appendf(out, cap, T(L"%ls «%ls»: Regel %ls. "), KindName(s.ifs[i].kind), s.ifs[i].alias, c.rules[r].name);
+        else        Appendf(out, cap, T(L"%ls «%ls»: unbekanntes Netz. "), KindName(s.ifs[i].kind), s.ifs[i].alias);
     }
-    Appendf(out, cap, T(L"Konnektivitaet: %ls."), ConnName(conn));
+    Appendf(out, cap, T(L"Konnektivität: %ls."), ConnName(conn));
 }
 
 // Ende der Portal-Anmeldung, Schritte 2-4 (Schritt 1, der Tunnelstart, ist schon gelaufen):
@@ -623,10 +648,14 @@ void Evaluate(SvcState& st, bool fromRetry) {
     const Connectivity conn = QueryConnectivity();
     const unsigned long long fp = NetFingerprint(g_snap.ifs, ok ? g_snap.n : 0);
     st.lastFp = fp;
+    st.lastFpValid = ok;   // sonst ist fp nur der Fingerabdruck "kein Netz" und taugt nicht als Bezug
     st.lastConn = conn;
+    // Schaltdauer: ab dem ersten Netzereignis seit der letzten Bewertung (sonst ab jetzt)
+    const ULONGLONG t0 = st.switchT0;
+    st.switchT0 = 0;
     Describe(g_cfg, g_snap, conn, st.lastWhy, _countof(st.lastWhy));
 
-    // H3: Captive Portal. Windows-Meldung unabhaengig vom Modus merken; mit "wait" den Tunnel
+    // Captive Portal. Windows-Meldung unabhaengig vom Modus merken; mit "wait" den Tunnel
     // hoechstens kCaptiveTimeoutMs je Netz-Episode zurueckhalten, danach bleibt er an.
     const ULONGLONG now = GetTickCount64();
     const ULONGLONG captiveTo = static_cast<ULONGLONG>(kCaptiveTimeoutMs);
@@ -648,15 +677,25 @@ void Evaluate(SvcState& st, bool fromRetry) {
 
     // Manuelle Wahl gilt bis zum naechsten echten Netzwechsel; bei unklarem Zustand gewinnt Fail-safe.
     const bool stateKnown = ok && st.cfgValid;
+    // Manuelle Wahl bzw. Ersatztunnel ohne gueltigen Netzbezug (Netzabfrage beim Schalten gescheitert): das erste
+    // bekannte Netz uebernehmen statt zu vergleichen - sonst hiesse das falsch "Netzwechsel".
+    if (st.manual && stateKnown && st.manualFpPending) {
+        st.manualFp = fp;
+        st.manualFpPending = false;
+    }
+    if (st.fallbackActive && stateKnown && st.fallbackFpPending) {
+        st.fallbackFp = fp;
+        st.fallbackFpPending = false;
+    }
     if (st.manual && stateKnown && fp != st.manualFp) {
         st.manual = false;
         Log(EVENTLOG_INFORMATION_TYPE, T(L"Netzwechsel: manuelle Wahl aufgehoben, Automatik entscheidet wieder."));
     }
     const bool useManual = st.manual && stateKnown && !st.portalActive;
-    // B1: Ersatztunnel gilt wie die manuelle Wahl bis zum naechsten echten Netzwechsel. Er ersetzt nur einen
+    // Ersatztunnel gilt wie die manuelle Wahl bis zum naechsten echten Netzwechsel. Er ersetzt nur einen
     // Tunnel; "kein Tunnel" (vertrautes Netz, kein Netz, Captive-Wartezeit) bleibt "kein Tunnel".
     if (st.fallbackActive && stateKnown && fp != st.fallbackFp) FallbackClear(st);
-    if (st.fallbackActive && g_cfg.fallbackTunnel < 0) FallbackClear(st);
+    if (st.fallbackActive && (g_cfg.fallbackTunnel < 0 || g_cfg.fallbackTunnel >= g_cfg.tunnelCount)) FallbackClear(st);
     const bool useFallback = st.fallbackActive && !useManual && !st.portalActive && d.tunnel >= 0;
     // Portal-Anmeldung uebersteuert Regeln und manuelle Wahl: Tunnel aus (eigener Zustand, st.manual bleibt).
     const wchar_t* target = st.portalActive ? L""
@@ -665,13 +704,13 @@ void Evaluate(SvcState& st, bool fromRetry) {
                           : (d.tunnel >= 0 ? g_cfg.tunnels[d.tunnel] : L"");
     StrCopy(st.lastTarget, kNameLen, target);
     if (useFallback)
-        Appendf(st.lastWhy, _countof(st.lastWhy), T(L" Ersatztunnel, weil \"%ls\" nicht antwortet."), st.fallbackFrom);
+        Appendf(st.lastWhy, _countof(st.lastWhy), T(L" Ersatztunnel, weil «%ls» nicht antwortet."), st.fallbackFrom);
 
     const bool hold = !useManual && !st.portalActive && d.captiveHold;
     const ULONGLONG remaining = CaptiveRemaining(st.captive, hold, now, captiveTo);
     if (hold) {
         if (!st.captiveLogged) {
-            Log(EVENTLOG_WARNING_TYPE, T(L"Captive Portal erkannt: Tunnel wartet hoechstens 5 Minuten auf die Anmeldung. %ls"), st.lastWhy);
+            Log(EVENTLOG_WARNING_TYPE, T(L"Captive Portal erkannt: Tunnel wartet höchstens 5 Minuten auf die Anmeldung. %ls"), st.lastWhy);
             st.captiveLogged = true;
         }
         // Ablauf der Wartezeit weckt den Dienst (sonst kaeme ohne Netzereignis keine Neubewertung).
@@ -680,31 +719,33 @@ void Evaluate(SvcState& st, bool fromRetry) {
         st.captiveLogged = false;
         CancelWaitableTimer(g_tmCaptive);
         if (portal && !st.portalLogged && !st.captive.expired && target[0]) {
-            Log(EVENTLOG_INFORMATION_TYPE, T(L"Captive Portal erkannt; der Tunnel bleibt an. Zum Anmelden \"Im Portal anmelden\" waehlen (Tray-Menue oder wgas portal). %ls"),
+            Log(EVENTLOG_INFORMATION_TYPE, T(L"Captive Portal erkannt; der Tunnel bleibt an. Zum Anmelden «Im Portal anmelden» wählen (Tray-Menü oder wgas portal). %ls"),
                 st.lastWhy);
         }
     }
     if (portal) st.portalLogged = true;
 
-    // B2: vor dem Schalten sperren, wenn der Soll-Tunnel erst noch startet (bzw. strict: immer im fremden Netz).
+    // Vor dem Schalten sperren, wenn der Soll-Tunnel erst noch startet (bzw. strict: immer im fremden Netz).
     GuardBefore(st, target, d.tunnel >= 0, fp);
     const DWORD err = ApplyTunnel(st, target, st.portalActive ? T(L"Portal-Anmeldung")
-                                              : useManual ? T(L"(manuell)") : st.lastWhy);
+                                              : useManual ? T(L"(manuell)") : st.lastWhy, t0);
     // Ende-Reihenfolge: erst Zieltunnel gestartet (wireguard.exe ist freigegeben), dann Filter weg.
     if (st.portalEndPending) PortalFinish(st);
     GuardAfter(st);   // nach PortalFinish: Portal-Filter und Sperre nie gleichzeitig
     if (err == NO_ERROR) HealthFollow(st, target, useManual);
     else HealthStop(st);   // Startfehler: Wiederholungen unten (g_tmRetry), danach erneut HealthFollow
     PulseState();
-    if (err == NO_ERROR) { st.retryStage = 0; return; }
+    if (err == NO_ERROR && st.tunListOk) { st.retryStage = 0; return; }
+    // Wiederholen bei Startfehler und bei unvollstaendiger Dienstliste (nicht gelistete Tunnel koennten noch laufen);
+    // gemeldet als Startfehler wird nur ein echter.
     if (st.retryStage < 3) {
-        if (st.retryStage == 0)
-            Log(EVENTLOG_ERROR_TYPE, T(L"Tunnel \"%ls\" konnte nicht gestartet werden (Fehler %lu). Neue Versuche nach 30 s, 2 min, 10 min. %ls"),
+        if (st.retryStage == 0 && err != NO_ERROR)
+            Log(EVENTLOG_ERROR_TYPE, T(L"Tunnel «%ls» konnte nicht gestartet werden (Fehler %lu). Neue Versuche nach 30 s, 2 min, 10 min. %ls"),
                 target, err, st.lastWhy);
         ArmTimer(g_tmRetry, kRetryMs[st.retryStage]);
         ++st.retryStage;
-    } else {
-        Log(EVENTLOG_ERROR_TYPE, T(L"Tunnel \"%ls\" weiterhin nicht startbar (Fehler %lu). Naechster Versuch beim naechsten Netzwechsel."),
+    } else if (err != NO_ERROR) {
+        Log(EVENTLOG_ERROR_TYPE, T(L"Tunnel «%ls» weiterhin nicht startbar (Fehler %lu). Nächster Versuch beim nächsten Netzwechsel."),
             target, err);
     }
 }
@@ -715,24 +756,24 @@ void LoadState(SvcState& st) {
                     LoadConfig(g_paths.cfg, g_cfg, st.cfgErr, _countof(st.cfgErr));
     if (!ok) {
         if (BuildFailsafeConfig(g_cfg)) {
-            Log(EVENTLOG_ERROR_TYPE, T(L"Konfiguration nicht verwendbar: %ls Fail-safe: Tunnel \"%ls\" bleibt an."),
+            Log(EVENTLOG_ERROR_TYPE, T(L"Konfiguration nicht verwendbar: %ls Fail-safe: Tunnel «%ls» bleibt an."),
                 st.cfgErr, TunnelLabel(g_cfg, g_cfg.defaultTunnel));
         } else {
-            // M22: ohne gespeicherten Fail-safe-Tunnel kein Schutz vortaeuschen; Grund geht ueber CFG an die Oberflaeche.
+            // Ohne gespeicherten Fail-safe-Tunnel kein Schutz vortaeuschen; Grund geht ueber CFG an die Oberflaeche.
             Appendf(st.cfgErr, _countof(st.cfgErr),
-                    T(L" Kein Fail-safe-Tunnel gespeichert - ohne Tunnel! (Gueltige Konfiguration uebernehmen oder \"wgas install\" ausfuehren.)"));
+                    T(L" Kein Fail-safe-Tunnel gespeichert – ohne Tunnel! (Sicherung wiederherstellen oder als Administrator «wgas setconfig <Datei> /force» bzw. «wgas install» ausführen.)"));
             Log(EVENTLOG_ERROR_TYPE, T(L"Konfiguration nicht verwendbar: %ls"), st.cfgErr);
         }
     }
     st.cfgValid = ok;
 }
 
-// false: Zeitgeber nicht gesetzt -> Pause nicht aktiv (GetLastError()).
-bool SetPause(SvcState& st, unsigned minutes) {
+// false: Zeitgeber nicht gesetzt -> Pause nicht aktiv (GetLastError()). who: anfragender Benutzer (Protokoll).
+bool SetPause(SvcState& st, unsigned minutes, const wchar_t* who) {
     if (minutes == 0) {
         FallbackClear(st);   // Fortsetzen ist eine Benutzeraktion
         CancelWaitableTimer(g_tmPause);
-        if (st.pausedUntil) Log(EVENTLOG_INFORMATION_TYPE, T(L"Pause aufgehoben."));
+        if (st.pausedUntil) Log(EVENTLOG_INFORMATION_TYPE, T(L"Pause aufgehoben. Benutzer: %ls"), who);
         st.pausedUntil = 0;
         return true;
     }
@@ -755,7 +796,7 @@ bool SetPause(SvcState& st, unsigned minutes) {
     GuardSync(st);       // Pause hebt die Sperre immer auf
     wchar_t t[32];
     FormatLocalTime(st.pausedUntil, t, _countof(t));
-    Log(EVENTLOG_INFORMATION_TYPE, T(L"Automatik pausiert bis %ls."), t);
+    Log(EVENTLOG_INFORMATION_TYPE, T(L"Automatik pausiert bis %ls. Benutzer: %ls"), t, who);
     return true;
 }
 
@@ -771,11 +812,11 @@ void PortalEnd(SvcState& st, int reason) {
 
 // Pipe "portal\tstart[\t<Browser>]": Filter -> Zeitlimit -> Tunnel aus -> Antwort "OK\t<Browser-Pfad>".
 // <Browser> ist der Standardbrowser des Benutzers; ResolvePortalBrowser prueft ihn und nimmt sonst Edge.
-void PortalStart(SvcState& st, const wchar_t* requested, wchar_t* rsp, size_t cap) {
+void PortalStart(SvcState& st, const wchar_t* requested, const wchar_t* who, wchar_t* rsp, size_t cap) {
     if (st.portalActive) { FormatBuf(rsp, cap, L"OK\t%ls", st.browserPath); return; }   // idempotent
     wchar_t edge[MAX_PATH];
     if (!ResolvePortalBrowser(requested, edge, _countof(edge))) {
-        FormatBuf(rsp, cap, L"ERR\t%ls", T(L"Kein geeigneter Browser gefunden. Fuer die Portal-Anmeldung wird Microsoft Edge oder ein fuer alle Benutzer installierter Browser (Chrome, Firefox, Brave, Vivaldi) benoetigt."));
+        FormatBuf(rsp, cap, L"ERR\t%ls", T(L"Kein geeigneter Browser gefunden. Für die Portal-Anmeldung wird Microsoft Edge oder ein für alle Benutzer installierter Browser (Chrome, Firefox, Brave, Vivaldi) benötigt."));
         return;
     }
     if (!CollectInterfaces(&g_cfg, g_snap) || g_snap.n == 0) {
@@ -783,11 +824,11 @@ void PortalStart(SvcState& st, const wchar_t* requested, wchar_t* rsp, size_t ca
         return;
     }
     const unsigned long long fp = NetFingerprint(g_snap.ifs, g_snap.n);
-    // Portal-Filter haben Vorrang: Sperre (B2) vorher aufheben, nie beide zugleich. Scheitert der Start,
+    // Portal-Filter haben Vorrang: Sperre vorher aufheben, nie beide zugleich. Scheitert der Start,
     // stellt GuardSync sie wieder her (Zustand unveraendert).
     if (GuardFwActive()) {
         GuardFwStop();
-        Log(EVENTLOG_INFORMATION_TYPE, T(L"Schutz vor Datenlecks: Sperre fuer die Portal-Anmeldung aufgehoben."));
+        Log(EVENTLOG_INFORMATION_TYPE, T(L"Schutz vor Datenlecks: Sperre für die Portal-Anmeldung aufgehoben."));
     }
     GuardSwitchEnd(st);
     const DWORD e = PortalFwStart(edge, g_paths.wgExe);
@@ -795,11 +836,11 @@ void PortalStart(SvcState& st, const wchar_t* requested, wchar_t* rsp, size_t ca
         GuardSync(st);
         Log(EVENTLOG_ERROR_TYPE, T(L"Portal-Anmeldung: Firewall-Regeln konnten nicht gesetzt werden (Fehler 0x%08lX)."), e);
         if (e == ERROR_ACCESS_DENIED) {   // Rechte fuer das Dienstkonto setzt "wgas install" (PortalFwGrantService)
-            FormatBuf(rsp, cap, T(L"ERR\tKeine Berechtigung fuer Firewall-Regeln. Abhilfe: \"wgas install\" als Administrator erneut ausfuehren."));
+            FormatBuf(rsp, cap, T(L"ERR\tKeine Berechtigung für Firewall-Regeln. Abhilfe: «wgas install» als Administrator erneut ausführen."));
         } else {
             wchar_t sys[256];
             SysMessage(e, sys, _countof(sys));
-            FormatBuf(rsp, cap, T(L"ERR\tFirewall-Regeln fuer die Portal-Anmeldung konnten nicht gesetzt werden: %ls (Fehler 0x%08lX)."),
+            FormatBuf(rsp, cap, T(L"ERR\tFirewall-Regeln für die Portal-Anmeldung konnten nicht gesetzt werden: %ls (Fehler 0x%08lX)."),
                       sys[0] ? sys : L"-", e);
         }
         return;
@@ -811,14 +852,14 @@ void PortalStart(SvcState& st, const wchar_t* requested, wchar_t* rsp, size_t ca
         FormatBuf(rsp, cap, T(L"ERR\tPortal-Anmeldung konnte nicht gestartet werden (Zeitgeber, Fehler %lu). Bitte erneut versuchen."), te);
         return;
     }
-    if (st.pausedUntil) SetPause(st, 0);   // Pause wuerde Neubewertungen und damit das Ende blockieren
+    if (st.pausedUntil) SetPause(st, 0, who);   // Pause wuerde Neubewertungen und damit das Ende blockieren
     FallbackClear(st);
     st.portalActive = true;
     st.portalEndPending = 0;
     st.portalFp = fp;
     st.portalUntil = GetTickCount64() + static_cast<ULONGLONG>(kCaptiveTimeoutMs);
     StrCopy(st.browserPath, _countof(st.browserPath), edge);
-    Log(EVENTLOG_INFORMATION_TYPE, T(L"Portal-Anmeldung gestartet: Tunnel aus, nur %ls erhaelt hoechstens 5 Minuten Netzzugang."),
+    Log(EVENTLOG_INFORMATION_TYPE, T(L"Portal-Anmeldung gestartet: Tunnel aus, nur %ls erhält höchstens 5 Minuten Netzzugang."),
         st.browserPath);
     Evaluate(st, false);
     FormatBuf(rsp, cap, L"OK\t%ls", st.browserPath);
@@ -843,7 +884,7 @@ int PortalSecondsLeft(const SvcState& st) {
     return left > 0 ? static_cast<int>(left) : 1;   // aktiv = mindestens 1
 }
 
-// Neustart durch die Ueberwachung (B1) ist auch ein Umschalten: switching sperrt bis der Tunnel wieder laeuft,
+// Neustart durch die Ueberwachung ist auch ein Umschalten: switching sperrt bis der Tunnel wieder laeuft,
 // strict behaelt die Sperre und gibt danach die (neue) LUID frei (GuardAfter).
 void GuardBeforeRestart(SvcState& st) {
     if (g_cfg.leakMode != LeakMode::Switching) return;   // strict: Sperre bleibt einfach bestehen
@@ -867,7 +908,7 @@ void HealthTick(SvcState& st) {
     if (scm) CloseServiceHandle(scm);
     if (ts == TState::Stopped || ts == TState::Missing) {
         // Von aussen beendet (WireGuard-Oberflaeche, Absturz): nicht eigenmaechtig wieder starten.
-        Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" laeuft nicht mehr (ausserhalb von WG-AutoSwitch beendet?). Ueberwachung ruht bis zum naechsten Schaltvorgang."),
+        Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel «%ls» läuft nicht mehr (ausserhalb von WG-AutoSwitch beendet?). Überwachung ruht bis zum nächsten Schaltvorgang."),
             name);
         HealthStop(st);
         GuardAfter(st);   // strict: Sperre bleibt, aber ohne Freigabe des verschwundenen Adapters
@@ -886,7 +927,7 @@ void HealthTick(SvcState& st) {
         ULONG64 rx = 0, tx = 0;
         if (TunnelTraffic(name, rx, tx) && st.health.have && rx > st.health.lastRx) {
             st.healthFails = 0;
-            Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" antwortet wieder."), name);
+            Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel «%ls» antwortet wieder."), name);
             HealthRaise(st, kHealthRecovered, name);
             PulseState();
             HealthBaseline(st);
@@ -897,12 +938,12 @@ void HealthTick(SvcState& st) {
         const DWORD e = RestartTunnel(name);
         GuardAfter(st);
         if (e != NO_ERROR) {
-            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" liess sich nicht neu starten (Fehler %lu)."), name, e);
+            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel «%ls» liess sich nicht neu starten (Fehler %lu)."), name, e);
             HealthStop(st);        // Evaluate startet die Ueberwachung nach erfolgreichem Start neu
             Evaluate(st, false);   // Startfehler: uebliche Wiederholungen (30 s, 2 min, 10 min)
             return;
         }
-        Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" nach Wartezeit erneut neu gestartet (Ausfall %d in Folge)."), name,
+        Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel «%ls» nach Wartezeit erneut neu gestartet (Ausfall %d in Folge)."), name,
             st.healthFails);
         HealthBaseline(st);
         HealthArm(st, kHealthTickMs);
@@ -916,7 +957,7 @@ void HealthTick(SvcState& st) {
     const HealthVerdict v = HealthUpdate(st.health, GetTickCount64(), rx, tx, disc);
     if (v == HealthVerdict::Alive && st.healthFails > 0) {
         st.healthFails = 0;
-        Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel \"%ls\" antwortet wieder."), name);
+        Log(EVENTLOG_INFORMATION_TYPE, T(L"Tunnel «%ls» antwortet wieder."), name);
         HealthRaise(st, kHealthRecovered, name);
         PulseState();
     }
@@ -940,16 +981,16 @@ void HealthTick(SvcState& st) {
     case HealthAction::Restart: {
         const bool unreachable = st.health.unreachable;
         if (unreachable)
-            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" erreicht den Server nicht (kein Handshake seit 30 s). Blockiert das Netz den WireGuard-Port (UDP), oder ist eine Portal-Anmeldung noetig? Neustart %d von 2."),
+            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel «%ls» erreicht den Server nicht (kein Handshake seit 30 s). Blockiert das Netz den WireGuard-Port (UDP), oder ist eine Portal-Anmeldung nötig? Neustart %d von 2."),
                 name, st.healthFails);
         else
-            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" antwortet nicht (seit 30 s nichts empfangen, obwohl gesendet wurde): Neustart %d von 2."),
+            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel «%ls» antwortet nicht (seit 30 s nichts empfangen, obwohl gesendet wurde): Neustart %d von 2."),
                 name, st.healthFails);
         GuardBeforeRestart(st);
         const DWORD e = RestartTunnel(name);
         GuardAfter(st);
         if (e != NO_ERROR) {
-            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" liess sich nicht neu starten (Fehler %lu)."), name, e);
+            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel «%ls» liess sich nicht neu starten (Fehler %lu)."), name, e);
             HealthStop(st);
             Evaluate(st, false);   // Startfehler: uebliche Wiederholungen; signalisiert selbst
             return;
@@ -961,10 +1002,11 @@ void HealthTick(SvcState& st) {
         return;
     }
     case HealthAction::Fallback:
-        Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" antwortet auch nach 2 Neustarts nicht: Ersatztunnel \"%ls\" wird verwendet (bis zum naechsten Netzwechsel)."),
+        Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel «%ls» antwortet auch nach 2 Neustarts nicht: Ersatztunnel «%ls» wird verwendet (bis zum nächsten Netzwechsel)."),
             name, fb);
         st.fallbackActive = true;
         st.fallbackFp = st.lastFp;
+        st.fallbackFpPending = !st.lastFpValid;
         StrCopy(st.fallbackFrom, kNameLen, name);
         HealthRaise(st, kHealthFallback, fb);
         HealthStop(st);
@@ -974,17 +1016,17 @@ void HealthTick(SvcState& st) {
     default: {
         const ULONGLONG wait = HealthBackoffMs(st.healthFails);
         if (st.healthFails == kHealthRestarts + 1) {   // einmal melden, danach nur noch protokollieren
-            Log(EVENTLOG_ERROR_TYPE, T(L"Tunnel \"%ls\" antwortet auch nach 2 Neustarts nicht. Weitere Neustarts nach 1 min, 5 min, dann alle 15 min. %ls"),
+            Log(EVENTLOG_ERROR_TYPE, T(L"Tunnel «%ls» antwortet auch nach 2 Neustarts nicht. Weitere Neustarts nach 1 min, 5 min, dann alle 15 min. %ls"),
                 name, st.lastWhy);
             if (st.health.unreachable)
-                Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" bekommt keinen Handshake mit dem Server. Das Netz blockiert vermutlich den WireGuard-Port (UDP) oder verlangt eine Portal-Anmeldung."),
+                Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel «%ls» bekommt keinen Handshake mit dem Server. Das Netz blockiert vermutlich den WireGuard-Port (UDP) oder verlangt eine Portal-Anmeldung."),
                     name);
             if (fb[0] && !fbInstalled && !st.healthManual && !st.fallbackActive)
-                Log(EVENTLOG_WARNING_TYPE, T(L"Ersatztunnel \"%ls\" ist nicht installiert (wgas import <datei>.conf)."), fb);
+                Log(EVENTLOG_WARNING_TYPE, T(L"Ersatztunnel «%ls» ist nicht installiert (wgas import <datei>.conf)."), fb);
             HealthRaise(st, kHealthStillDead, name);
             PulseState();
         } else {
-            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel \"%ls\" antwortet weiterhin nicht. Naechster Neustart in %u min."), name,
+            Log(EVENTLOG_WARNING_TYPE, T(L"Tunnel «%ls» antwortet weiterhin nicht. Nächster Neustart in %u min."), name,
                 static_cast<unsigned>(wait / 60000ull));
         }
         st.healthRestartDue = true;
@@ -1063,36 +1105,73 @@ void PipeStartWrite() {
         PipeReset();
 }
 
-// Statusantwort: Tab-getrennte Zeilen (Format siehe gui.cpp, ParseStatus).
+// Benutzer der laufenden Pipe-Anfrage fuer das Protokoll: "DOMAENE\Benutzer", sonst die SID, sonst "?". Nie ein
+// Grund, die Anfrage abzulehnen. Die Clients verbinden mit SECURITY_IDENTIFICATION: Das genuegt, um das Token zu
+// lesen, und der Dienst kann damit nichts im Namen des Benutzers tun. Nur fuer Schaltbefehle, nicht fuer "status"
+// (LookupAccountSid kann bei Domaenenkonten kurz dauern).
+void PipeClientUser(wchar_t* out, size_t cap) {
+    StrCopy(out, cap, L"?");
+    if (g_pipe.h == INVALID_HANDLE_VALUE || !ImpersonateNamedPipeClient(g_pipe.h)) return;
+    HANDLE tok = nullptr;
+    const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok);
+    // Sofort zurueck zur eigenen Identitaet. Scheitert das, darf der Dienst-Thread keinesfalls als Benutzer
+    // weiterlaufen: Prozess beenden (der SCM startet den Dienst neu).
+    if (!RevertToSelf()) TerminateProcess(GetCurrentProcess(), ERROR_BAD_IMPERSONATION_LEVEL);
+    if (!opened) return;
+    alignas(8) BYTE buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD len = 0;
+    const bool haveUser = GetTokenInformation(tok, TokenUser, buf, sizeof buf, &len) != FALSE;
+    CloseHandle(tok);
+    if (!haveUser) return;
+    PSID sid = reinterpret_cast<TOKEN_USER*>(buf)->User.Sid;
+    wchar_t name[128], dom[128];
+    DWORD cn = static_cast<DWORD>(_countof(name)), cd = static_cast<DWORD>(_countof(dom));
+    SID_NAME_USE use;
+    if (LookupAccountSidW(nullptr, sid, name, &cn, dom, &cd, &use)) {
+        if (dom[0]) FormatBuf(out, cap, L"%ls\\%ls", dom, name);
+        else        StrCopy(out, cap, name);
+        return;
+    }
+    LPWSTR s = nullptr;
+    if (ConvertSidToStringSidW(sid, &s)) {
+        StrCopy(out, cap, s);
+        LocalFree(s);
+    }
+}
+
+// Statusantwort: Tab-getrennte Zeilen (Format siehe common.cpp, ParseStatus).
 void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
     out[0] = 0;
-    const wchar_t* mode = st.pausedUntil ? L"paused" : st.manual ? L"manual" : L"auto";
+    const wchar_t* mode = st.pausedUntil ? kModePaused : st.manual ? kModeManual : kModeAuto;
     wchar_t f1[kDnsLen], f2[kDnsLen], f3[kDnsLen];
-    Appendf(out, cap, L"V\t2\nSEQ\t%llu\nVER\t%ls\nSVC\t%ls\t%llu\t%ls\n", g_stateSeq, WGAS_VERSION_WSTR, mode, st.pausedUntil,
-            st.manual ? st.manualTunnel : L"");
-    SanitizeField(st.cfgErr, f1, _countof(f1));
-    Appendf(out, cap, L"CFG\t%d\t%ls\n", st.cfgValid ? 1 : 0, f1);
+    // Eigene Puffer in voller Groesse: f1 (kDnsLen) wuerde Hinweise am Ende abschneiden (z. B. "Kein Fail-safe-Tunnel").
+    wchar_t fErr[_countof(st.cfgErr)], fWhy[_countof(st.lastWhy)];
+    Appendf(out, cap, L"V\t%u\nSEQ\t%llu\nVER\t%ls\nSVC\t%ls\t%llu\t%ls\n", kStatusProtoMajor, g_stateSeq, WGAS_VERSION_WSTR, mode,
+            st.pausedUntil, st.manual ? st.manualTunnel : L"");
+    SanitizeField(st.cfgErr, fErr, _countof(fErr));
+    Appendf(out, cap, L"CFG\t%d\t%ls\n", st.cfgValid ? 1 : 0, fErr);
     Appendf(out, cap, L"OPT\t%u\t%d\t%d\t%ls\n", g_cfg.debounceMs, g_cfg.noNetworkOn ? 1 : 0, g_cfg.captiveWait ? 1 : 0,
             g_cfg.defaultTunnel >= 0 ? g_cfg.tunnels[g_cfg.defaultTunnel] : L"");
-    // OPT2 (B1): eigene Zeile, damit aeltere Oberflaechen OPT unveraendert lesen
+    // OPT2: eigene Zeile, damit aeltere Oberflaechen OPT unveraendert lesen
     Appendf(out, cap, L"OPT2\t%d\t%ls\n", g_cfg.healthCheck ? 1 : 0,
             g_cfg.fallbackTunnel >= 0 ? g_cfg.tunnels[g_cfg.fallbackTunnel] : L"");
     Appendf(out, cap, L"TARGET\t%ls\t%d\t%d\t%d\nCONN\t%d\n", st.lastTarget, st.lastDecision.captiveHold ? 1 : 0,
             st.lastDecision.failSafe ? 1 : 0, st.lastDecision.conflict ? 1 : 0, static_cast<int>(st.lastConn));
-    // SNAP: Netzabfrage gelungen (L37). PORTAL: Windows meldet Captive Portal. CAPTIVETO: Wartezeit abgelaufen (H3).
+    // SNAP: Netzabfrage gelungen. PORTAL: Windows meldet Captive Portal. CAPTIVETO: Wartezeit abgelaufen.
     Appendf(out, cap, L"SNAP\t%d\nPORTAL\t%d\nCAPTIVETO\t%d\n", g_snap.ok ? 1 : 0, st.lastPortal ? 1 : 0,
             st.captive.expired ? 1 : 0);
-    SanitizeField(st.lastWhy, f1, _countof(f1));
-    Appendf(out, cap, L"WHY\t%ls\n", f1);
+    SanitizeField(st.lastWhy, fWhy, _countof(fWhy));
+    Appendf(out, cap, L"WHY\t%ls\n", fWhy);
     // Portal-Anmeldung: Restsekunden (0 = aus); Ende-Zaehler und letzter Grund
     Appendf(out, cap, L"PLOGIN\t%d\nPLEND\t%u\t%d\n", PortalSecondsLeft(st), st.portalEndSeq, st.portalEndReason);
     // Tunnel-Ueberwachung: Ereigniszaehler, letztes Ereignis (HealthEvent) und betroffener Tunnel
     Appendf(out, cap, L"HEALTH\t%u\t%d\t%ls\n", st.healthSeq, st.healthEvent, st.healthEventTunnel);
     // Ersatztunnel aktiv (Soll-Tunnel in TARGET) und der ausgefallene Tunnel
     Appendf(out, cap, L"FALLBACK\t%d\t%ls\n", st.fallbackActive ? 1 : 0, st.fallbackActive ? st.fallbackFrom : L"");
-    // Schutz vor Datenlecks (B2): Sperre aktiv, Modus (0 aus, 1 beim Umschalten, 2 streng), Ereigniszaehler, Ereignis
-    Appendf(out, cap, L"GUARD\t%d\t%d\t%u\t%d\n", GuardFwActive() ? 1 : 0, static_cast<int>(g_cfg.leakMode), st.guardSeq,
-            st.guardEvent);
+    // Schutz vor Datenlecks: Sperre aktiv, Modus (0 aus, 1 beim Umschalten, 2 streng), Ereigniszaehler, Ereignis,
+    // Sperre noetig, aber nicht setzbar (ausgefallen)
+    Appendf(out, cap, L"GUARD\t%d\t%d\t%u\t%d\t%d\n", GuardFwActive() ? 1 : 0, static_cast<int>(g_cfg.leakMode), st.guardSeq,
+            st.guardEvent, st.guardErrLogged ? 1 : 0);
 
     for (int i = 0; i < g_snap.n; ++i) {
         const IfInfo& f = g_snap.ifs[i];
@@ -1102,14 +1181,24 @@ void BuildStatus(SvcState& st, wchar_t* out, size_t cap) {
         SanitizeField(f.alias, f1, _countof(f1));
         SanitizeField(f.hasSsid ? f.ssid : L"", f2, _countof(f2));
         SanitizeField(f.dnsSuffix, f3, _countof(f3));
+        // WLAN-Name ohne gueltiges UTF-8: nur zur Anzeige, als eigenes letztes Feld. Das SSID-Feld bleibt leer,
+        // damit auch aeltere Oberflaechen daraus keine Regel bauen.
+        wchar_t lossy[kSsidLen] = L"";
+        if (f.ssidLossy) SanitizeField(f.ssid, lossy, _countof(lossy));
         const int r = MatchRule(g_cfg, f);
-        Appendf(out, cap, L"IF\t%d\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\n", static_cast<int>(f.kind), f1, mac, f3, f2,
-                bssid, r >= 0 ? g_cfg.rules[r].name : L"");
+        Appendf(out, cap, L"IF\t%d\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\t%ls\n", static_cast<int>(f.kind), f1, mac, f3, f2,
+                bssid, r >= 0 ? g_cfg.rules[r].name : L"", lossy);
     }
 
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
-    st.tunListOk = EnumTunnels(scm, &g_cfg, g_known);
-    Appendf(out, cap, L"TUNOK\t%d\n", st.tunListOk ? 1 : 0);   // L27: Liste vollstaendig?
+    // Dienstliste hoechstens alle kKnownMaxAgeMs neu lesen: Die Oberflaeche fragt alle 2 s, und EnumServicesStatusEx
+    // ueber alle Dienste laeuft im einzigen Dienst-Thread. Schalten (ApplyTunnel, connect) liest immer frisch.
+    const ULONGLONG nowMs = GetTickCount64();
+    if (st.knownAt == 0 || nowMs - st.knownAt >= kKnownMaxAgeMs) {
+        st.tunListOk = EnumTunnels(scm, &g_cfg, g_known);
+        st.knownAt = nowMs;
+    }
+    Appendf(out, cap, L"TUNOK\t%d\n", st.tunListOk ? 1 : 0);   // Liste vollstaendig?
     for (int i = 0; i < g_known.n; ++i) {
         ULONG64 rx = 0, tx = 0;
         const TState s = scm ? QueryTunnel(scm, g_known.names[i]) : TState::Error;
@@ -1139,9 +1228,11 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
     const wchar_t* arg = NextField(p);
     rsp[0] = 0;
     if (StrEq(cmd, L"status")) { BuildStatus(st, rsp, cap); return; }
+    wchar_t who[260];   // fuer das Protokoll der Schaltbefehle
+    PipeClientUser(who, _countof(who));
 
     if (StrEq(cmd, L"portal")) {
-        if (StrEq(arg, L"start")) { PortalStart(st, NextField(p), rsp, cap); return; }
+        if (StrEq(arg, L"start")) { PortalStart(st, NextField(p), who, rsp, cap); return; }
         if (StrEq(arg, L"stop")) {
             PortalEnd(st, kPortalEndCancel);   // nicht aktiv: nichts zu tun
             FormatBuf(rsp, cap, L"OK");
@@ -1153,11 +1244,12 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
     // Waehrend der Portal-Anmeldung keine anderen Schaltbefehle: der Tunnel muss aus bleiben.
     if (st.portalActive && (StrEq(cmd, L"connect") || StrEq(cmd, L"disconnect") || StrEq(cmd, L"auto") ||
                             StrEq(cmd, L"pause") || StrEq(cmd, L"resume"))) {
-        FormatBuf(rsp, cap, T(L"ERR\tDie Portal-Anmeldung laeuft noch. Bitte zuerst beenden."));
+        FormatBuf(rsp, cap, T(L"ERR\tDie Portal-Anmeldung läuft noch. Bitte zuerst beenden."));
         return;
     }
 
     if (StrEq(cmd, L"connect") || StrEq(cmd, L"disconnect")) {
+        const ULONGLONG t0 = GetTickCount64();
         const bool connect = StrEq(cmd, L"connect");
         if (connect) {
             SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
@@ -1171,23 +1263,32 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
         FallbackClear(st);
         st.manual = true;
         st.manualFp = st.lastFp;
+        st.manualFpPending = !st.lastFpValid;
         StrCopy(st.manualTunnel, kNameLen, connect ? arg : L"");
         StrCopy(st.lastTarget, kNameLen, st.manualTunnel);
-        if (connect) Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell verbunden: \"%ls\" (gilt bis zum naechsten Netzwechsel)."), st.manualTunnel);
-        else         Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell getrennt (gilt bis zum naechsten Netzwechsel)."));
+        if (connect) Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell verbunden: «%ls» (gilt bis zum nächsten Netzwechsel). Benutzer: %ls"),
+                         st.manualTunnel, who);
+        else         Log(EVENTLOG_INFORMATION_TYPE, T(L"Manuell getrennt (gilt bis zum nächsten Netzwechsel). Benutzer: %ls"), who);
         CancelWaitableTimer(g_tmCaptive);
-        // B2: Trennen hebt die Sperre auf; Verbinden sperrt im fremden Netz, bis der Tunnel laeuft (switching).
+        // Trennen hebt die Sperre auf; Verbinden sperrt im fremden Netz, bis der Tunnel laeuft (switching).
         GuardBefore(st, st.manualTunnel, st.lastDecision.tunnel >= 0, st.lastFp);
-        const DWORD e = ApplyTunnel(st, st.manualTunnel, T(L"(manuell)"));
+        const DWORD e = ApplyTunnel(st, st.manualTunnel, T(L"(manuell)"), t0);
         GuardAfter(st);
         if (e == NO_ERROR) HealthFollow(st, st.manualTunnel, true);
         else HealthStop(st);
+        // Unvollstaendige Dienstliste: geschaltet ist trotzdem (OK), aber spaeter erneut, damit auch nicht gelistete
+        // Tunnel sicher aus sind (Evaluate wendet die manuelle Wahl wieder an).
+        if (e == NO_ERROR && !st.tunListOk && st.retryStage < 3) {
+            ArmTimer(g_tmRetry, kRetryMs[st.retryStage]);
+            ++st.retryStage;
+        }
         if (e == NO_ERROR) FormatBuf(rsp, cap, L"OK");
         else SwitchErrorText(e, rsp, cap);
         PulseState();
         return;
     }
     if (StrEq(cmd, L"auto")) {
+        Log(EVENTLOG_INFORMATION_TYPE, T(L"Zurück zur Automatik. Benutzer: %ls"), who);
         FallbackClear(st);
         st.manual = false;
         if (!st.pausedUntil) Evaluate(st, false);
@@ -1201,14 +1302,14 @@ void HandleRequest(SvcState& st, wchar_t* req, wchar_t* rsp, size_t cap) {
             FormatBuf(rsp, cap, T(L"ERR\tMinuten 0..1440."));
             return;
         }
-        if (!SetPause(st, minutes)) {
+        if (!SetPause(st, minutes, who)) {
             const DWORD pe = GetLastError();
             wchar_t sys[256];
             SysMessage(pe, sys, _countof(sys));
             FormatBuf(rsp, cap, T(L"ERR\tPause konnte nicht gesetzt werden: %ls (Fehler %lu). Bitte erneut versuchen."), sys[0] ? sys : L"-", pe);
             return;
         }
-        // L1: genau ein Zustandssignal je Anfrage (Evaluate signalisiert selbst).
+        // Genau ein Zustandssignal je Anfrage (Evaluate signalisiert selbst).
         if (!st.pausedUntil) {
             st.manual = false;   // Automatik fortsetzen hebt auch eine manuelle Wahl auf
             Evaluate(st, false);
@@ -1252,10 +1353,49 @@ bool PipeCreate() {
     g_pipe.h = CreateNamedPipeW(kPipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
                                 kPipeRspChars * sizeof(wchar_t), kPipeReqChars * sizeof(wchar_t), 0, &sa);
+    const DWORD err = g_pipe.h == INVALID_HANDLE_VALUE ? GetLastError() : NO_ERROR;
     LocalFree(sa.lpSecurityDescriptor);
-    if (g_pipe.h == INVALID_HANDLE_VALUE) return false;
+    if (g_pipe.h == INVALID_HANDLE_VALUE) { SetLastError(err); return false; }
     PipeListen();
     return true;
+}
+
+// Prozess-ID des Servers einer fremden Pipe gleichen Namens (0 = unbekannt). Verbindet anonym
+// (SECURITY_ANONYMOUS): Der fremde Server kann den Dienst so weder imitieren noch identifizieren.
+DWORD PipeSquatterPid() {
+    const DWORD access[2] = { GENERIC_READ, FILE_READ_ATTRIBUTES };
+    for (DWORD a : access) {
+        HANDLE h = CreateFileW(kPipeName, a, 0, nullptr, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        ULONG pid = 0;
+        if (!GetNamedPipeServerProcessId(h, &pid)) pid = 0;
+        CloseHandle(h);
+        if (pid) return pid;
+    }
+    return 0;
+}
+
+// Legt die Pipe an. Scheitert das (z. B. belegt ein anderer Prozess den Namen schon), einmal protokollieren und
+// alle kPipeRetryMs erneut versuchen (g_tmPipe), bis es gelingt - sonst bliebe die Oberflaeche bis zum
+// naechsten Dienststart ohne Verbindung.
+bool g_pipeErrLogged;
+void PipeTryCreate() {
+    if (PipeCreate()) {
+        if (g_pipeErrLogged) Log(EVENTLOG_INFORMATION_TYPE, T(L"Status-Pipe jetzt verfügbar."));
+        g_pipeErrLogged = false;
+        return;
+    }
+    const DWORD e = GetLastError();
+    if (!g_pipeErrLogged) {
+        const DWORD pid = PipeSquatterPid();
+        if (pid)
+            Log(EVENTLOG_WARNING_TYPE, T(L"Status-Pipe ist von Prozess %lu belegt (Fehler %lu); Oberfläche ohne Verbindung. Neuer Versuch alle 10 s."),
+                pid, e);
+        else
+            Log(EVENTLOG_WARNING_TYPE, T(L"Status-Pipe nicht verfügbar (Fehler %lu); Oberfläche ohne Verbindung. Neuer Versuch alle 10 s."), e);
+        g_pipeErrLogged = true;
+    }
+    ArmTimer(g_tmPipe, kPipeRetryMs);
 }
 
 // =====================================================================================
@@ -1281,7 +1421,7 @@ void SignalUnlessStopping(HANDLE* ev) {
 
 // Benachrichtigungen laufen auf Threads des Systems: nur filtern und Ereignis setzen.
 VOID WINAPI OnIpInterface(PVOID, PMIB_IPINTERFACE_ROW row, MIB_NOTIFICATION_TYPE) {
-    if (row && IsWireGuardLuid(row->InterfaceLuid)) return;    // F7: keine Rueckkopplung
+    if (row && IsWireGuardLuid(row->InterfaceLuid)) return;    // keine Rueckkopplung
     SignalUnlessStopping(&g_evNet);
 }
 
@@ -1305,9 +1445,10 @@ DWORD WINAPI CtrlHandler(DWORD ctrl, DWORD type, LPVOID, LPVOID) {
         case SERVICE_CONTROL_STOP:
         case SERVICE_CONTROL_SHUTDOWN:
             // Sofort STOP_PENDING melden: Sonst sieht ein Aufrufer (z. B. wgas update) noch RUNNING, solange der
-            // Hauptthread beschaeftigt ist, und haelt den Stopp faelschlich fuer gescheitert.
+            // Hauptthread beschaeftigt ist, und haelt den Stopp faelschlich fuer gescheitert. Wartehinweis: Der
+            // Hauptthread kann noch einen Schaltvorgang beenden (bis kSwitchBudgetMs), ohne den Checkpoint zu erhoehen.
             if (g_evStop) {
-                SetSvcStatus(SERVICE_STOP_PENDING, NO_ERROR, 5000);
+                SetSvcStatus(SERVICE_STOP_PENDING, NO_ERROR, kSvcWaitMs);
                 SetEvent(g_evStop);
             }
             break;
@@ -1337,9 +1478,9 @@ void CloseServiceHandles() {
     }
 }
 
-// Beendet den Dienst geordnet (L32): g_stopping exklusiv setzen -> Rueckrufe abmelden
+// Beendet den Dienst geordnet: g_stopping exklusiv setzen -> Rueckrufe abmelden
 // (CancelMibChangeNotify2 wartet laufende ab) -> SERVICE_STOPPED -> Handles schliessen.
-// exitCode != NO_ERROR loest die Wiederherstellungsaktion des SCM aus (M24).
+// exitCode != NO_ERROR loest die Wiederherstellungsaktion des SCM aus.
 void ShutdownService(DWORD exitCode, HANDLE hIf, HANDLE hAddr, HANDLE hHint, bool wasRunning) {
     AcquireSRWLockExclusive(&g_stopLock);
     g_stopping = true;
@@ -1377,12 +1518,12 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
     InitLanguage(true);   // Ereignisprotokoll in der Systemsprache
     EnterLowPowerMode();
 
-    if (!InitPaths(g_paths)) {
+    if (!InitPaths()) {
         Log(EVENTLOG_ERROR_TYPE, T(L"Dienst kann nicht starten: %ls (Fehler %lu)."), T(L"Programmpfade"), ERROR_ENVVAR_NOT_FOUND);
         ShutdownService(ERROR_ENVVAR_NOT_FOUND, nullptr, nullptr, nullptr, false);
         return;
     }
-    // M24: Ohne Ereignisse/Zeitgeber/Zustandssignal ist der Dienst nutzlos -> Start abbrechen (echter Fehlercode).
+    // Ohne Ereignisse/Zeitgeber/Zustandssignal ist der Dienst nutzlos -> Start abbrechen (echter Fehlercode).
     DWORD startErr = NO_ERROR;
     auto need = [&startErr](HANDLE h) {
         if (!h && startErr == NO_ERROR) {
@@ -1431,7 +1572,7 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
                 if (h) CloseHandle(h);
                 h = nullptr;
             }
-            Log(EVENTLOG_WARNING_TYPE, T(L"Zustandssignal fuer die Oberflaeche nicht verfuegbar (Fehler %lu); sie zeigt Aenderungen etwas spaeter an."), evErr);
+            Log(EVENTLOG_WARNING_TYPE, T(L"Zustandssignal für die Oberfläche nicht verfügbar (Fehler %lu); sie zeigt Änderungen etwas später an."), evErr);
         }
     }
     if (startErr != NO_ERROR) {
@@ -1445,28 +1586,29 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
     st.tunListOk = true;
     LoadState(st);
 
-    if (!PipeCreate()) Log(EVENTLOG_WARNING_TYPE, T(L"Status-Pipe nicht verfuegbar (Fehler %lu); Oberflaeche ohne Verbindung."), GetLastError());
+    g_pipeErrLogged = false;
+    PipeTryCreate();
 
     HANDLE hIf = nullptr, hAddr = nullptr, hHint = nullptr;
     const DWORD e1 = NotifyIpInterfaceChange(AF_UNSPEC, OnIpInterface, nullptr, FALSE, &hIf);
     const DWORD e2 = NotifyUnicastIpAddressChange(AF_UNSPEC, OnUnicastAddress, nullptr, FALSE, &hAddr);
     const DWORD e3 = NotifyNetworkConnectivityHintChange(OnConnectivityHint, nullptr, FALSE, &hHint);
     if (e1 != NO_ERROR || e2 != NO_ERROR || e3 != NO_ERROR) {
-        // M24: Ohne Netz-Benachrichtigungen bliebe der Tunnel bei jedem Netzwechsel im alten Zustand.
-        Log(EVENTLOG_ERROR_TYPE, T(L"Netzwerk-Benachrichtigungen unvollstaendig (%lu/%lu/%lu)."), e1, e2, e3);
+        // Ohne Netz-Benachrichtigungen bliebe der Tunnel bei jedem Netzwechsel im alten Zustand.
+        Log(EVENTLOG_ERROR_TYPE, T(L"Netzwerk-Benachrichtigungen unvollständig (%lu/%lu/%lu)."), e1, e2, e3);
         ShutdownService(e1 != NO_ERROR ? e1 : e2 != NO_ERROR ? e2 : e3, hIf, hAddr, hHint, false);
         return;
     }
 
     SetSvcStatus(SERVICE_RUNNING);
-    Log(EVENTLOG_INFORMATION_TYPE, T(L"WG-AutoSwitch gestartet. Regeln: %d, Standardtunnel \"%ls\"."),
+    Log(EVENTLOG_INFORMATION_TYPE, T(L"WG-AutoSwitch gestartet. Regeln: %d, Standardtunnel «%ls»."),
         g_cfg.ruleCount, TunnelLabel(g_cfg, g_cfg.defaultTunnel));
     Evaluate(st, false);
 
-    // Pipe-Handles zuletzt: ohne Pipe werden sie nicht mitgewartet.
+    // Pipe-Handles immer mitwarten: ohne Pipe bleibt g_evPipe frei, und g_tmPipe weckt fuer den naechsten Versuch.
     HANDLE hs[12] = { g_evStop, g_evNet, g_evReload, g_tmDebounce, g_tmRetry, g_tmPause, g_tmCaptive, g_tmPortal,
                       g_tmHealth, g_tmGuard, g_evPipe, g_tmPipe };
-    const DWORD count = g_pipe.h != INVALID_HANDLE_VALUE ? 12 : 10;
+    const DWORD count = _countof(hs);
     DWORD exitCode = NO_ERROR;
     bool run = true;
     while (run) {
@@ -1474,14 +1616,19 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
         const DWORD w = WaitForMultipleObjects(count, hs, FALSE, INFINITE);
         switch (w) {
         case WAIT_OBJECT_0 + 0: run = false; break;                                   // Stopp
-        case WAIT_OBJECT_0 + 1:                                                       // F6: entprellen
+        case WAIT_OBJECT_0 + 1:                                                       // entprellen
             if (!st.pausedUntil) {
-                GuardPreCheck(st);   // B2: schon vor der Entprellung sperren, wenn gleich ein Tunnel startet
+                if (!st.switchT0) st.switchT0 = GetTickCount64();   // Beginn fuer die Schaltdauer im Protokoll
+                GuardPreCheck(st);   // schon vor der Entprellung sperren, wenn gleich ein Tunnel startet
                 if (!ArmTimer(g_tmDebounce, g_cfg.debounceMs)) Evaluate(st, false);
             }
             break;
         case WAIT_OBJECT_0 + 2:                                                       // SCM-Reload
-            LoadState(st);
+            LoadState(st);   // Fehler protokolliert LoadState selbst
+            st.knownAt = 0;  // Tunnel der neuen Konfiguration in die Liste aufnehmen
+            if (st.cfgValid)
+                Log(EVENTLOG_INFORMATION_TYPE, T(L"Konfiguration neu geladen. Regeln: %d, Standardtunnel «%ls»."),
+                    g_cfg.ruleCount, TunnelLabel(g_cfg, g_cfg.defaultTunnel));
             st.manual = false;   // neue Regeln/Konfiguration direkt anwenden
             FallbackClear(st);
             CancelWaitableTimer(g_tmDebounce);
@@ -1498,11 +1645,14 @@ VOID WINAPI ServiceMain(DWORD, LPWSTR*) {
             break;
         case WAIT_OBJECT_0 + 6: if (!st.pausedUntil) Evaluate(st, false); break;     // Captive-Wartezeit vorbei
         case WAIT_OBJECT_0 + 7: PortalTick(st); break;                                // Portal-Anmeldung: Probe/Zeitlimit
-        case WAIT_OBJECT_0 + 8: HealthTick(st); break;                                // Tunnel-Ueberwachung (B1)
-        case WAIT_OBJECT_0 + 9: GuardTimer(st); break;                                // Schutz vor Datenlecks (B2)
+        case WAIT_OBJECT_0 + 8: HealthTick(st); break;                                // Tunnel-Ueberwachung
+        case WAIT_OBJECT_0 + 9: GuardTimer(st); break;                                // Schutz vor Datenlecks
         case WAIT_OBJECT_0 + 10: PipeOnEvent(st); break;                              // Pipe
-        case WAIT_OBJECT_0 + 11: PipeReset(); break;                                  // Pipe-Zeitlimit
-        default:   // WAIT_FAILED: mit echtem Fehlercode enden, damit der SCM neu startet (M24)
+        case WAIT_OBJECT_0 + 11:                                                      // Pipe-Zeitlimit bzw. neuer Versuch
+            if (g_pipe.h == INVALID_HANDLE_VALUE) PipeTryCreate();
+            else PipeReset();
+            break;
+        default:   // WAIT_FAILED: mit echtem Fehlercode enden, damit der SCM neu startet
             exitCode = GetLastError();
             if (exitCode == NO_ERROR) exitCode = ERROR_INVALID_HANDLE;
             Log(EVENTLOG_ERROR_TYPE, T(L"Dienst kann nicht weiterlaufen: %ls (Fehler %lu)."), L"WaitForMultipleObjects", exitCode);
@@ -1519,7 +1669,7 @@ int RunService() {
         { nullptr, nullptr },
     };
     if (!StartServiceCtrlDispatcherW(table)) {
-        PrintError(T(L"\"wgas service\" wird nur vom Dienststeuerungs-Manager gestartet"), GetLastError());
+        PrintError(T(L"«wgas service» wird nur vom Dienststeuerungs-Manager gestartet"), GetLastError());
         return 1;
     }
     return 0;
@@ -1531,31 +1681,31 @@ int RunService() {
 
 bool RequireAdmin() {
     if (IsElevatedAdmin()) return true;
-    Err(T(L"Dieser Befehl braucht eine Eingabeaufforderung \"Als Administrator ausfuehren\".\n"));
+    Err(T(L"Dieser Befehl braucht eine Eingabeaufforderung «Als Administrator ausführen».\n"));
     return false;
 }
 
-// M26: Serialisiert aendernde Admin-Befehle systemweit. Nur SYSTEM und Administratoren duerfen das
+// Serialisiert aendernde Admin-Befehle systemweit. Nur SYSTEM und Administratoren duerfen das
 // Objekt oeffnen; Standardbenutzer koennen im Global-Namensraum ohnehin keine Objekte vorab anlegen.
 // nullptr = nicht erhalten (Meldung ist ausgegeben).
 HANDLE AcquireAdminLock() {
     SECURITY_ATTRIBUTES sa;
     if (!CreateSa(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", sa)) {
-        PrintError(T(L"Sperre fuer Admin-Aktionen"), GetLastError());
+        PrintError(T(L"Sperre für Admin-Aktionen"), GetLastError());
         return nullptr;
     }
     HANDLE h = CreateMutexW(&sa, FALSE, kAdminMutex);
     const DWORD ce = h ? NO_ERROR : GetLastError();
     LocalFree(sa.lpSecurityDescriptor);
-    if (!h) { PrintError(T(L"Sperre fuer Admin-Aktionen"), ce); return nullptr; }
+    if (!h) { PrintError(T(L"Sperre für Admin-Aktionen"), ce); return nullptr; }
     const DWORD w = WaitForSingleObject(h, kAdminLockMs);
     if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) return h;   // ABANDONED: Vorgaenger abgestuerzt
     const DWORD we = GetLastError();
     CloseHandle(h);
     if (w == WAIT_TIMEOUT)
-        Err(T(L"Fehler: Eine andere Admin-Aktion von WG-AutoSwitch laeuft noch. Bitte warten und erneut versuchen.\n"));
+        Err(T(L"Fehler: Eine andere Admin-Aktion von WG-AutoSwitch läuft noch. Bitte warten und erneut versuchen.\n"));
     else
-        PrintError(T(L"Sperre fuer Admin-Aktionen"), we);
+        PrintError(T(L"Sperre für Admin-Aktionen"), we);
     return nullptr;
 }
 
@@ -1577,9 +1727,9 @@ DWORD SendControl(DWORD code) {
 // false nur bei einem echten Fehler (Dienst nicht installiert/gestartet ist nur ein Hinweis).
 bool NotifyService() {
     const DWORD e = SendControl(kCtrlReload);
-    if (e == NO_ERROR) Out(T(L"Dienst hat die Aenderung uebernommen.\n"));
-    else if (e == ERROR_SERVICE_NOT_ACTIVE) Out(T(L"Hinweis: Dienst laeuft nicht (\"sc start WgAutoSwitch\").\n"));
-    else if (e == ERROR_SERVICE_DOES_NOT_EXIST) Out(T(L"Hinweis: Dienst ist noch nicht installiert (\"wgas install\").\n"));
+    if (e == NO_ERROR) Out(T(L"Dienst hat die Änderung übernommen.\n"));
+    else if (e == ERROR_SERVICE_NOT_ACTIVE) Out(T(L"Hinweis: Dienst läuft nicht («sc start WgAutoSwitch»).\n"));
+    else if (e == ERROR_SERVICE_DOES_NOT_EXIST) Out(T(L"Hinweis: Dienst ist noch nicht installiert («wgas install»).\n"));
     else { PrintError(T(L"Dienst benachrichtigen"), e); return false; }
     return true;
 }
@@ -1646,7 +1796,7 @@ bool PrepareTunnelService(SC_HANDLE scm, const wchar_t* tunnel, const wchar_t* s
 bool PrepareAllTunnels(const wchar_t* svcSid) {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
     if (!scm) {
-        Warn(T(L"WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"), T(L"Dienststeuerung oeffnen"), GetLastError());
+        Warn(T(L"WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"), T(L"Dienststeuerung öffnen"), GetLastError());
         return false;
     }
     static Config cfg;
@@ -1659,7 +1809,7 @@ bool PrepareAllTunnels(const wchar_t* svcSid) {
     }
     for (int i = 0; i < g_known.n; ++i) {
         if (QueryTunnel(scm, g_known.names[i]) != TState::Missing && !PrepareTunnelService(scm, g_known.names[i], svcSid)) {
-            Warn(T(L"WARNUNG: Rechte fuer \"%ls\" nicht vollstaendig gesetzt (erst \"wgas install\"?).\n"), g_known.names[i]);
+            Warn(T(L"WARNUNG: Rechte für «%ls» nicht vollständig gesetzt (erst «wgas install»?).\n"), g_known.names[i]);
             ok = false;
         }
     }
@@ -1710,7 +1860,10 @@ void PrintSnapshot(const Config* c, const Snapshot& s, Connectivity conn) {
         Out(T(L"      Gateway-MAC : %ls\n"), f.hasMac ? mac : T(L"(nicht ermittelbar)"));
         Out(T(L"      DNS-Suffix  : %ls\n"), f.dnsSuffix[0] ? f.dnsSuffix : T(L"(keines)"));
         if (f.kind == IfKind::Wifi) {
-            Out(L"      SSID        : %ls\n", f.hasSsid ? f.ssid : T(L"(nicht lesbar - Standortdienste?)"));
+            if (f.ssidLossy)
+                Out(T(L"      SSID        : %ls (kein gültiges UTF-8 – für Regeln nicht verwendbar)\n"), f.ssid);
+            else
+                Out(L"      SSID        : %ls\n", f.hasSsid ? f.ssid : T(L"(nicht lesbar – Standortdienste?)"));
             MacToStr(f.bssid, mac, _countof(mac));
             Out(L"      BSSID       : %ls\n", f.hasBssid ? mac : T(L"(nicht lesbar)"));
         }
@@ -1720,7 +1873,7 @@ void PrintSnapshot(const Config* c, const Snapshot& s, Connectivity conn) {
             else        Out(T(L"      Regel       : keine passende -> Standard %ls\n"), TunnelLabel(*c, c->defaultTunnel));
         }
     }
-    Out(T(L"  Konnektivitaet: %ls\n"), ConnName(conn));
+    Out(T(L"  Konnektivität: %ls\n"), ConnName(conn));
 }
 
 void PrintSuggestions(const Config* c, const Snapshot& s) {
@@ -1728,16 +1881,16 @@ void PrintSuggestions(const Config* c, const Snapshot& s) {
     for (int i = 0; i < s.n; ++i) {
         const IfInfo& f = s.ifs[i];
         if (c && MatchRule(*c, f) >= 0) continue;
-        if (k++ == 0) Out(T(L"\nVorschlag fuer config.ini (Name anpassen; tunnel = none oder ein Tunnelname):\n"));
-        Out(L"\n[network.net-%d]\ntype = %ls\n", k, KindKey(f.kind));   // L52: neutraler Name in jeder Sprache
+        if (k++ == 0) Out(T(L"\nVorschlag für config.ini (Name anpassen; tunnel = none oder ein Tunnelname):\n"));
+        Out(L"\n[network.net-%d]\ntype = %ls\n", k, KindKey(f.kind));   // neutraler Name in jeder Sprache
         if (f.hasSsid) Out(L"ssid = %ls\n", f.ssid);
         wchar_t mac[24];
         if (f.hasMac) { MacToStr(f.gwMac, mac, _countof(mac)); Out(L"gateway_mac = %ls\n", mac); }
         if (f.dnsSuffix[0]) Out(L"dns_suffix = %ls\n", f.dnsSuffix);
         Out(L"tunnel = none\n");
-        if (!f.hasMac) Out(T(L"; ACHTUNG: Gateway-MAC nicht ermittelbar - dieses Netz kann nicht als vertraut gelten.\n"));
+        if (!f.hasMac) Out(T(L"; ACHTUNG: Gateway-MAC nicht ermittelbar – dieses Netz kann nicht als vertraut gelten.\n"));
         else if (!f.dnsSuffix[0] && !f.hasSsid)
-            Out(T(L"; ACHTUNG: nur Gateway-MAC vorhanden - fuer tunnel = none fehlt ein zweites Merkmal.\n"));
+            Out(T(L"; ACHTUNG: nur Gateway-MAC vorhanden – für tunnel = none fehlt ein zweites Merkmal.\n"));
     }
 }
 
@@ -1752,7 +1905,7 @@ void CheckEncoding(const wchar_t* path) {
     if (!ok || n < 2 || (b[0] == 0xFF && b[1] == 0xFE)) return;
     for (DWORD i = 0; i < n; ++i) {
         if (b[i] >= 0x80) {
-            Warn(T(L"WARNUNG: config.ini enthaelt Sonderzeichen, ist aber nicht als UTF-16 LE gespeichert.\n         Umlaute in SSIDs werden falsch gelesen. Editor: Speichern unter > Codierung UTF-16 LE.\n"));
+            Warn(T(L"WARNUNG: config.ini enthält Sonderzeichen, ist aber nicht als UTF-16 LE gespeichert.\n         Umlaute in SSIDs werden falsch gelesen. Editor: Speichern unter > Codierung UTF-16 LE.\n"));
             return;
         }
     }
@@ -1763,15 +1916,15 @@ void CheckEncoding(const wchar_t* path) {
 int ValidateConfig(const wchar_t* path, Config& c) {
     wchar_t err[512];
     if (!LoadConfig(path, c, err, _countof(err))) {
-        Out(T(L"Konfiguration UNGUELTIG: %ls\n"), err);
+        Out(T(L"Konfiguration UNGÜLTIG: %ls\n"), err);
         return 0;
     }
-    Out(T(L"Konfiguration gueltig. Regeln: %d, Standardtunnel \"%ls\".\n"), c.ruleCount, c.tunnels[c.defaultTunnel]);
+    Out(T(L"Konfiguration gültig. Regeln: %d, Standardtunnel «%ls».\n"), c.ruleCount, c.tunnels[c.defaultTunnel]);
     int result = 2;
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     for (int i = 0; scm && i < c.tunnelCount; ++i) {
         if (QueryTunnel(scm, c.tunnels[i]) == TState::Missing) {
-            Warn(T(L"WARNUNG: Tunnel \"%ls\" ist nicht installiert (wgas import <datei>.conf).\n"), c.tunnels[i]);
+            Warn(T(L"WARNUNG: Tunnel «%ls» ist nicht installiert (wgas import <datei>.conf).\n"), c.tunnels[i]);
             result = 1;
         }
     }
@@ -1779,27 +1932,27 @@ int ValidateConfig(const wchar_t* path, Config& c) {
     return result;
 }
 
-// M27: Einzige Stelle, die den Fail-safe-Tunnel (Registry) aus einer gueltigen Konfiguration nachfuehrt.
+// Einzige Stelle, die den Fail-safe-Tunnel (Registry) aus einer gueltigen Konfiguration nachfuehrt.
 // Nur ein installierter Standardtunnel wird uebernommen; sonst bleibt der bisherige Fail-safe stehen.
 bool CommitFailsafe(const Config& c) {
     if (c.defaultTunnel < 0 || c.defaultTunnel >= c.tunnelCount) return false;
     const wchar_t* def = c.tunnels[c.defaultTunnel];
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) { PrintError(T(L"Dienststeuerung oeffnen"), GetLastError()); return false; }
+    if (!scm) { PrintError(T(L"Dienststeuerung öffnen"), GetLastError()); return false; }
     const TState s = QueryTunnel(scm, def);
     CloseServiceHandle(scm);
     if (s == TState::Missing) {
-        Warn(T(L"WARNUNG: Fail-safe-Tunnel nicht geaendert - Standardtunnel \"%ls\" ist nicht installiert.\n"), def);
+        Warn(T(L"WARNUNG: Fail-safe-Tunnel nicht geändert – Standardtunnel «%ls» ist nicht installiert.\n"), def);
         return true;
     }
-    if (!RegWriteFailsafe(def)) {   // L3/M22: Schreibfehler ist ein Fehler, kein stiller Erfolg
+    if (!RegWriteFailsafe(def)) {   // Schreibfehler ist ein Fehler, kein stiller Erfolg
         PrintError(T(L"Fail-safe-Tunnel speichern"), GetLastError());
         return false;
     }
     return true;
 }
 
-// M29: true nur, wenn der Dienst wirklich STOPPED erreicht hat (sonst GetLastError()).
+// true nur, wenn der Dienst wirklich STOPPED erreicht hat (sonst GetLastError()).
 // Wartet, bis der Dienst wirklich SERVICE_STOPPED meldet - nicht nur, solange er STOP_PENDING meldet: Ein
 // Dienst kann den Stopp annehmen und noch einen Moment RUNNING melden (aeltere wgas.exe als Dienst tat das).
 bool WaitStopped(SC_HANDLE svc, DWORD timeoutMs) {
@@ -1920,7 +2073,7 @@ DWORD UninstallTunnelService(SC_HANDLE scm, const wchar_t* name) {
     return WaitServiceExists(scm, name, false) ? NO_ERROR : ERROR_TIMEOUT;
 }
 
-// Ueberschreibt und loescht alle Dateien eines Tunnels (L21). false, wenn eine Datei bleibt.
+// Ueberschreibt und loescht alle Dateien eines Tunnels. false, wenn eine Datei bleibt.
 bool WipeTunnelFiles(const wchar_t* name) {
     bool ok = true;
     for (const wchar_t* sfx : kTunSuffixes) {
@@ -1936,8 +2089,8 @@ bool WipeTunnelFiles(const wchar_t* name) {
     return ok;
 }
 
-// M28: Einziger Weg, einen Tunnel zu entfernen (remove und uninstall /purge). Dateien mit dem
-// privaten Schluessel werden erst geloescht, wenn der Dienst sicher weg ist (M1/M19).
+// Einziger Weg, einen Tunnel zu entfernen (remove und uninstall /purge). Dateien mit dem
+// privaten Schluessel werden erst geloescht, wenn der Dienst sicher weg ist.
 bool RemoveTunnel(SC_HANDLE scm, const wchar_t* name) {
     const DWORD e = UninstallTunnelService(scm, name);
     if (e != NO_ERROR) {
@@ -1954,14 +2107,14 @@ bool WriteTunnelDpapi(const wchar_t* stem, const BYTE* plain, DWORD len, const w
     BYTE* enc = nullptr;
     DWORD encLen = 0;
     if (!ProtectTunnelData(plain, len, stem, enc, encLen)) return false;
-    const bool wrote = WriteNewSecureFile(path, enc, encLen, kTunFileSddl);
+    const bool wrote = WriteNewSecureFile(path, enc, encLen, kSddlAdminFile);
     DWORD err = wrote ? NO_ERROR : GetLastError();
     LocalFree(enc);
     bool verified = false;
     if (wrote) {
         BYTE* raw = nullptr;
         DWORD rawLen = 0;
-        if (!ReadSmallFile(path, 1024 * 1024, true, raw, rawLen)) {
+        if (!ReadSmallFile(path, kMaxTunnelFileBytes, true, raw, rawLen)) {
             err = GetLastError();
         } else {
             BYTE* back = nullptr;
@@ -1983,38 +2136,117 @@ bool WriteTunnelDpapi(const wchar_t* stem, const BYTE* plain, DWORD len, const w
     return false;
 }
 
-// C1: Installiert bzw. ersetzt einen Tunnel transaktional. Bisherige Datei und bisheriger Dienst
-// bleiben erhalten, bis der neue Dienst sicher installiert ist; jeder Fehler stellt sie wieder her.
-// Gespeichert wird nur verschluesselt (<name>.conf.dpapi, L20); ein Klartext-Altbestand wird erst
-// nach Erfolg sicher geloescht.
-bool InstallTunnelTx(SC_HANDLE scm, const wchar_t* stem, const BYTE* plain, DWORD len, const wchar_t* sid) {
+// Dateien eines Tunnels im Tunnelordner: <name>.conf.dpapi, Zwischenstand .tmp, Sicherung .bak, Altbestand .conf.
+struct TunnelFiles {
     wchar_t finalPath[MAX_PATH], staged[MAX_PATH], bak[MAX_PATH], legacy[MAX_PATH];
-    if (!TunnelFilePath(g_paths, stem, true, finalPath, MAX_PATH) ||
-        !TunnelFilePath(g_paths, stem, false, legacy, MAX_PATH) ||
-        !FormatExact(staged, _countof(staged), L"%ls.tmp", finalPath) ||
-        !FormatExact(bak, _countof(bak), L"%ls.bak", finalPath)) {
+};
+
+bool GetTunnelFiles(const wchar_t* stem, TunnelFiles& f) {
+    return TunnelFilePath(g_paths, stem, true, f.finalPath, MAX_PATH) &&
+           TunnelFilePath(g_paths, stem, false, f.legacy, MAX_PATH) &&
+           FormatExact(f.staged, _countof(f.staged), L"%ls.tmp", f.finalPath) &&
+           FormatExact(f.bak, _countof(f.bak), L"%ls.bak", f.finalPath);
+}
+
+// Bisheriger Stand eines Tunnels, festgehalten von InstallTunnelTx: genug, um ihn zurueckzusetzen.
+struct TunnelUndo {
+    wchar_t stem[kNameLen];
+    bool    hadFinal;            // <name>.conf.dpapi gab es schon; sie liegt jetzt als .bak daneben
+    bool    hadService;
+    bool    wasRunning;
+    wchar_t oldConf[MAX_PATH];   // Konfigurationspfad des bisherigen Dienstes ("" = unbekannt)
+};
+
+// Eine liegengebliebene .bak stammt aus einem abgebrochenen Vorgang und kann die einzige Kopie des bisherigen
+// Schluessels sein: nie ueberschreiben. true = vorhanden (Meldung ist ausgegeben, nichts geaendert).
+bool LeftoverTunnelBak(const wchar_t* stem, const wchar_t* bak) {
+    if (!FileExists(bak)) return false;
+    Err(T(L"Fehler: %ls stammt von einem abgebrochenen Vorgang und enthält vielleicht die einzige Kopie des bisherigen Tunnels «%ls». Sie wird nicht überschrieben. Bitte prüfen: Wird sie noch gebraucht, kopiere sie in einen anderen Ordner, benenne sie in «%ls.conf.dpapi» um und importiere sie mit «wgas import»; sonst lösche sie. Danach erneut versuchen.\n"),
+        bak, stem, stem);
+    return true;
+}
+
+// Setzt einen Tunnel auf den Stand u zurueck: neuen Dienst und neue Datei entfernen, Sicherung zurueck,
+// bisherigen Dienst wieder einrichten (Zustand wie vorher). moved: die neue Datei liegt schon an ihrem Platz,
+// sonst nur der Zwischenstand. Meldet das Ergebnis selbst; false = nicht vollstaendig zurueckgesetzt.
+bool RollbackTunnel(SC_HANDLE scm, const TunnelUndo& u, bool moved, const wchar_t* sid) {
+    TunnelFiles f;
+    if (!GetTunnelFiles(u.stem, f)) { PrintError(u.stem, ERROR_FILENAME_EXCED_RANGE); return false; }
+    const bool wasNew = !u.hadFinal && !u.hadService;
+    const wchar_t* keep = u.hadFinal ? f.bak : u.hadService ? (u.oldConf[0] ? u.oldConf : f.legacy) : g_paths.tunDir;
+    bool restored = true;
+    if (moved) {
+        if (UninstallTunnelService(scm, u.stem) != NO_ERROR) restored = false;
+        else WipeFile(f.finalPath);
+    } else {
+        WipeFile(f.staged);
+    }
+    if (restored && u.hadFinal) {
+        if (MoveFileExW(f.bak, f.finalPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) keep = f.finalPath;
+        else restored = false;
+    }
+    if (restored && u.hadService && QueryTunnel(scm, u.stem) == TState::Missing) {
+        const wchar_t* conf = u.oldConf[0] ? u.oldConf : u.hadFinal ? f.finalPath : f.legacy;
+        if (!FileExists(conf) || RunWireGuard(L"/installtunnelservice", conf) != 0 || !WaitServiceExists(scm, u.stem, true)) {
+            restored = false;
+        } else {
+            PrepareTunnelService(scm, u.stem, sid);
+            if (!u.wasRunning) StopTunnel(scm, u.stem);
+        }
+    }
+    if (restored) Out(T(L"Der bisherige Stand von «%ls» wurde wiederhergestellt.\n"), u.stem);
+    else if (wasNew) Err(T(L"Fehler: Der neue Tunnel «%ls» liess sich nicht wieder entfernen. Bitte mit «wgas remove %ls» entfernen.\n"), u.stem, u.stem);
+    else Err(T(L"Fehler: Der bisherige Tunnel «%ls» konnte nicht vollständig wiederhergestellt werden. Die Konfiguration liegt in %ls.\n"),
+             u.stem, keep);
+    return restored;
+}
+
+// Abschluss nach Erfolg: Sicherung und Klartext-Altbestand sicher loeschen.
+void FinishTunnelTx(const TunnelUndo& u) {
+    TunnelFiles f;
+    if (!GetTunnelFiles(u.stem, f)) return;
+    if (u.hadFinal && !WipeFile(f.bak))
+        Warn(T(L"WARNUNG: %ls liess sich nicht löschen (Fehler %lu).\n"), f.bak, GetLastError());
+    if (FileExists(f.legacy) && !WipeFile(f.legacy))
+        Warn(T(L"WARNUNG: %ls liess sich nicht löschen (Fehler %lu).\n"), f.legacy, GetLastError());
+}
+
+// Installiert bzw. ersetzt einen Tunnel transaktional. Bisherige Datei und bisheriger Dienst
+// bleiben erhalten, bis der neue Dienst sicher installiert ist; jeder Fehler stellt sie wieder her.
+// Gespeichert wird nur verschluesselt (<name>.conf.dpapi); ein Klartext-Altbestand wird erst
+// nach Erfolg sicher geloescht.
+// keepUndo: Sicherung (.bak) und Altbestand bleiben nach Erfolg liegen, *keepUndo beschreibt den bisherigen
+// Stand. Der Aufrufer schliesst spaeter mit FinishTunnelTx ab oder setzt mit RollbackTunnel(.., true, ..) zurueck
+// (Wiederherstellung einer Sicherung: alle Tunnel oder keiner).
+bool InstallTunnelTx(SC_HANDLE scm, const wchar_t* stem, const BYTE* plain, DWORD len, const wchar_t* sid,
+                     TunnelUndo* keepUndo = nullptr) {
+    TunnelFiles f;
+    if (!GetTunnelFiles(stem, f)) {
         PrintError(stem, ERROR_FILENAME_EXCED_RANGE);
         return false;
     }
+    if (LeftoverTunnelBak(stem, f.bak)) return false;
     // 1. Neue Fassung verschluesselt und geprueft neben die bisherige legen.
-    if (!WriteTunnelDpapi(stem, plain, len, staged)) { PrintError(staged, GetLastError()); return false; }
+    if (!WriteTunnelDpapi(stem, plain, len, f.staged)) { PrintError(f.staged, GetLastError()); return false; }
 
     // 2. Bisherigen Stand festhalten: Dienst, dessen Konfigurationspfad, Datei als Sicherung.
     const TState before = QueryTunnel(scm, stem);
     if (before == TState::Error) {
-        WipeFile(staged);
+        WipeFile(f.staged);
         PrintError(stem, ERROR_ACCESS_DENIED);
         return false;
     }
-    const bool hadService = before != TState::Missing;
-    const bool wasRunning = before == TState::Running || before == TState::StartPending;
-    wchar_t oldConf[MAX_PATH] = L"";
-    if (hadService) TunnelServiceConfPath(scm, stem, oldConf, _countof(oldConf));
-    const bool hadFinal = FileExists(finalPath);
-    if (hadFinal && !MoveFileExW(finalPath, bak, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    TunnelUndo u;
+    ZeroMemory(&u, sizeof u);
+    StrCopy(u.stem, kNameLen, stem);
+    u.hadService = before != TState::Missing;
+    u.wasRunning = before == TState::Running || before == TState::StartPending;
+    if (u.hadService) TunnelServiceConfPath(scm, stem, u.oldConf, _countof(u.oldConf));
+    u.hadFinal = FileExists(f.finalPath);
+    if (u.hadFinal && !MoveFileExW(f.finalPath, f.bak, MOVEFILE_WRITE_THROUGH)) {   // nie eine .bak ersetzen
         const DWORD e = GetLastError();
-        WipeFile(staged);
-        PrintError(finalPath, e);
+        WipeFile(f.staged);
+        PrintError(f.finalPath, e);
         return false;
     }
 
@@ -2022,19 +2254,19 @@ bool InstallTunnelTx(SC_HANDLE scm, const wchar_t* stem, const BYTE* plain, DWOR
     DWORD err = NO_ERROR;
     const wchar_t* what = L"";
     bool moved = false;
-    if (hadService) {
-        Out(T(L"Bestehender Tunnel \"%ls\" wird ersetzt.\n"), stem);
+    if (u.hadService) {
+        Out(T(L"Bestehender Tunnel «%ls» wird ersetzt.\n"), stem);
         err = UninstallTunnelService(scm, stem);
         what = L"wireguard.exe /uninstalltunnelservice";
     }
     if (err == NO_ERROR) {
-        if (!MoveFileExW(staged, finalPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (!MoveFileExW(f.staged, f.finalPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             err = GetLastError();
-            what = finalPath;
+            what = f.finalPath;
         } else {
             moved = true;
             what = L"wireguard.exe /installtunnelservice";
-            const DWORD rc = RunWireGuard(L"/installtunnelservice", finalPath);
+            const DWORD rc = RunWireGuard(L"/installtunnelservice", f.finalPath);
             if (rc != 0) err = rc;
             else if (!WaitServiceExists(scm, stem, true)) err = ERROR_SERVICE_DOES_NOT_EXIST;
         }
@@ -2042,44 +2274,19 @@ bool InstallTunnelTx(SC_HANDLE scm, const wchar_t* stem, const BYTE* plain, DWOR
     if (err != NO_ERROR) {
         PrintError(what, err);
         // Rueckabwicklung: neuen (evtl. halb installierten) Dienst und neue Datei entfernen, alten Stand zurueck.
-        const wchar_t* keep = hadFinal ? bak : hadService ? (oldConf[0] ? oldConf : legacy) : g_paths.tunDir;
-        bool restored = true;
-        if (moved) {
-            if (UninstallTunnelService(scm, stem) != NO_ERROR) restored = false;
-            else WipeFile(finalPath);
-        } else {
-            WipeFile(staged);
-        }
-        if (restored && hadFinal) {
-            if (MoveFileExW(bak, finalPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) keep = finalPath;
-            else restored = false;
-        }
-        if (restored && hadService && QueryTunnel(scm, stem) == TState::Missing) {
-            const wchar_t* conf = oldConf[0] ? oldConf : hadFinal ? finalPath : legacy;
-            if (!FileExists(conf) || RunWireGuard(L"/installtunnelservice", conf) != 0 || !WaitServiceExists(scm, stem, true)) {
-                restored = false;
-            } else {
-                PrepareTunnelService(scm, stem, sid);
-                if (!wasRunning) StopTunnel(scm, stem);
-            }
-        }
-        if (restored) Out(T(L"Der bisherige Stand von \"%ls\" wurde wiederhergestellt.\n"), stem);
-        else Err(T(L"Fehler: Der bisherige Tunnel \"%ls\" konnte nicht vollstaendig wiederhergestellt werden. Die Konfiguration liegt in %ls.\n"),
-                 stem, keep);
+        RollbackTunnel(scm, u, moved, sid);
         return false;
     }
 
     // 4. Erfolg: Starttyp/Rechte, Zustand wie vorher, Sicherung und Klartext-Altbestand sicher loeschen.
     if (!PrepareTunnelService(scm, stem, sid))
-        Warn(T(L"WARNUNG: Rechte fuer \"%ls\" nicht vollstaendig gesetzt (erst \"wgas install\"?).\n"), stem);
-    if (!wasRunning) {   // WireGuard startet den Tunnel sofort - ab jetzt entscheidet WG-AutoSwitch.
+        Warn(T(L"WARNUNG: Rechte für «%ls» nicht vollständig gesetzt (erst «wgas install»?).\n"), stem);
+    if (!u.wasRunning) {   // WireGuard startet den Tunnel sofort - ab jetzt entscheidet WG-AutoSwitch.
         const DWORD se = StopTunnel(scm, stem);
         if (se != NO_ERROR) Warn(T(L"WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"), T(L"Tunnel anhalten"), se);
     }
-    if (hadFinal && !WipeFile(bak))
-        Warn(T(L"WARNUNG: %ls liess sich nicht loeschen (Fehler %lu).\n"), bak, GetLastError());
-    if (FileExists(legacy) && !WipeFile(legacy))
-        Warn(T(L"WARNUNG: %ls liess sich nicht loeschen (Fehler %lu).\n"), legacy, GetLastError());
+    if (keepUndo) *keepUndo = u;
+    else FinishTunnelTx(u);
     return true;
 }
 
@@ -2097,7 +2304,7 @@ bool MigrateLegacyTunnels(const wchar_t* sid) {
     }
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) {
-        PrintError(T(L"Dienststeuerung oeffnen"), GetLastError());
+        PrintError(T(L"Dienststeuerung öffnen"), GetLastError());
         FindClose(h);
         return false;
     }
@@ -2117,7 +2324,7 @@ bool MigrateLegacyTunnels(const wchar_t* sid) {
         }
         BYTE* plain = nullptr;
         DWORD len = 0;
-        if (!ReadSmallFile(legacy, kMaxConfBytes, true, plain, len)) {
+        if (!ReadSmallFile(legacy, kMaxTunnelBytes, true, plain, len)) {
             PrintError(legacy, GetLastError());
             ok = false;
             continue;
@@ -2128,19 +2335,19 @@ bool MigrateLegacyTunnels(const wchar_t* sid) {
             if (TunnelServiceConfPath(scm, stem, conf, _countof(conf)) && _wcsicmp(conf, legacy) == 0) {
                 done = InstallTunnelTx(scm, stem, plain, len, sid);
             } else {
-                Warn(T(L"WARNUNG: Der Dienst von \"%ls\" verwendet nicht %ls - Datei nicht umgestellt.\n"), stem, legacy);
+                Warn(T(L"WARNUNG: Der Dienst von «%ls» verwendet nicht %ls – Datei nicht umgestellt.\n"), stem, legacy);
             }
         } else if (FileExists(finalPath)) {
-            Warn(T(L"WARNUNG: Fuer \"%ls\" gibt es schon eine verschluesselte Datei; %ls bleibt unveraendert. Bitte pruefen.\n"), stem, legacy);
+            Warn(T(L"WARNUNG: Für «%ls» gibt es schon eine verschlüsselte Datei; %ls bleibt unverändert. Bitte prüfen.\n"), stem, legacy);
         } else if (!WriteTunnelDpapi(stem, plain, len, finalPath)) {
             PrintError(finalPath, GetLastError());
         } else {
             done = true;
-            if (!WipeFile(legacy)) Warn(T(L"WARNUNG: %ls liess sich nicht loeschen (Fehler %lu).\n"), legacy, GetLastError());
+            if (!WipeFile(legacy)) Warn(T(L"WARNUNG: %ls liess sich nicht löschen (Fehler %lu).\n"), legacy, GetLastError());
         }
         SecureZeroMemory(plain, len);
         LocalFree(plain);
-        if (done) Out(T(L"Tunnel \"%ls\" wird jetzt verschluesselt gespeichert (DPAPI).\n"), stem);
+        if (done) Out(T(L"Tunnel «%ls» wird jetzt verschlüsselt gespeichert (DPAPI).\n"), stem);
         else ok = false;
     } while (FindNextFileW(h, &fd));
     FindClose(h);
@@ -2148,14 +2355,12 @@ bool MigrateLegacyTunnels(const wchar_t* sid) {
     return ok;
 }
 
-// Uebernimmt neuen config.ini-Inhalt (L2/L4/H2/M21): Zwischenstand im geschuetzten Datenordner neu
+// Uebernimmt neuen config.ini-Inhalt: Zwischenstand im geschuetzten Datenordner neu
 // anlegen (Rechte ab dem ersten Byte, auf die Platte geschrieben), pruefen, bisherige Datei als
 // config.ini.bak sichern, atomar mit Write-Through tauschen. Bei Erfolg steht die neue Konfiguration in cfg.
 bool CommitConfigBytes(const BYTE* data, DWORD len, const wchar_t* sid, Config& cfg) {
     wchar_t staged[MAX_PATH], bak[MAX_PATH], sddl[256];
-    const bool sddlOk = sid && sid[0]
-        ? FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;%ls)", sid)
-        : FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)");
+    const bool sddlOk = AdminSddl(false, sid, sddl, _countof(sddl));
     if (!sddlOk || !FormatExact(staged, _countof(staged), L"%ls.tmp", g_paths.cfg) ||
         !FormatExact(bak, _countof(bak), L"%ls.bak", g_paths.cfg)) {
         PrintError(T(L"config.ini schreiben"), ERROR_FILENAME_EXCED_RANGE);
@@ -2213,12 +2418,12 @@ int CmdInstall() {
     if (!RequireAdmin()) return 1;
     bool hadFail = false;
     if (!FileExists(g_paths.wgExe))
-        Warn(T(L"WARNUNG: WireGuard fuer Windows nicht gefunden (%ls).\n         Bitte zuerst installieren: https://www.wireguard.com/install/ (ARM64-MSI)\n"), g_paths.wgExe);
+        Warn(T(L"WARNUNG: WireGuard für Windows nicht gefunden (%ls).\n         Bitte zuerst installieren: https://www.wireguard.com/install/\n"), g_paths.wgExe);
 
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE | SC_MANAGER_ENUMERATE_SERVICE);
-    if (!scm) { PrintError(T(L"Dienststeuerung oeffnen"), GetLastError()); return 1; }
+    if (!scm) { PrintError(T(L"Dienststeuerung öffnen"), GetLastError()); return 1; }
     SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_ALL_ACCESS);
-    bool restartOnFail = false;   // lief die alte Version, startet ein Abbruch sie wieder (M1)
+    bool restartOnFail = false;   // lief die alte Version, startet ein Abbruch sie wieder
     auto fail = [&]() {
         if (svc) {
             if (restartOnFail) StartServiceW(svc, 0, nullptr);
@@ -2227,12 +2432,12 @@ int CmdInstall() {
         CloseServiceHandle(scm);
         return 1;
     };
-    // Aktualisierung: alte Version anhalten - Dateien erst ersetzen, wenn sie wirklich steht (M29).
+    // Aktualisierung: alte Version anhalten - Dateien erst ersetzen, wenn sie wirklich steht.
     if (svc) {
         SERVICE_STATUS ss0;
         ZeroMemory(&ss0, sizeof ss0);
         restartOnFail = QueryServiceStatus(svc, &ss0) && ss0.dwCurrentState != SERVICE_STOPPED;
-        if (!StopAndWait(svc, 15000)) { PrintError(T(L"Dienst anhalten"), GetLastError()); return fail(); }
+        if (!StopAndWait(svc, kSvcWaitMs)) { PrintError(T(L"Dienst anhalten"), GetLastError()); return fail(); }
     }
 
     // 1. Programme nach %ProgramFiles%\WgAutoSwitch (nur Admins duerfen dort schreiben)
@@ -2251,7 +2456,7 @@ int CmdInstall() {
         wchar_t* slash = wcsrchr(gui, L'\\');
         if (slash && FormatExact(slash + 1, static_cast<size_t>(MAX_PATH - (slash + 1 - gui)), L"wgas-gui.exe")) {
             if (FileExists(gui) && !CopyFileW(gui, g_paths.guiExe, FALSE))
-                Warn(T(L"WARNUNG: wgas-gui.exe liess sich nicht kopieren (laeuft sie noch? Im Tray beenden).\n"));
+                Warn(T(L"WARNUNG: wgas-gui.exe liess sich nicht kopieren (läuft sie noch? Im Tray beenden).\n"));
         }
     }
 
@@ -2286,8 +2491,8 @@ int CmdInstall() {
     SERVICE_REQUIRED_PRIVILEGES_INFOW priv;
     priv.pmszRequiredPrivileges = const_cast<LPWSTR>(L"SeChangeNotifyPrivilege\0SeCreateGlobalPrivilege\0");
     if (!ChangeServiceConfig2W(svc, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &priv))
-        Warn(T(L"WARNUNG: Dienst-Privilegien konnten nicht eingeschraenkt werden (Fehler %lu).\n"), GetLastError());
-    // Neustart nach Absturz UND nach Beenden mit Fehlercode (M24: z. B. fehlende Netz-Benachrichtigungen).
+        Warn(T(L"WARNUNG: Dienst-Privilegien konnten nicht eingeschränkt werden (Fehler %lu).\n"), GetLastError());
+    // Neustart nach Absturz UND nach Beenden mit Fehlercode (z. B. fehlende Netz-Benachrichtigungen).
     SC_ACTION acts[2] = { { SC_ACTION_RESTART, 60000 }, { SC_ACTION_RESTART, 60000 } };
     SERVICE_FAILURE_ACTIONSW fa;
     ZeroMemory(&fa, sizeof fa);
@@ -2296,9 +2501,12 @@ int CmdInstall() {
     fa.lpsaActions = acts;
     SERVICE_FAILURE_ACTIONS_FLAG faFlag;
     faFlag.fFailureActionsOnNonCrashFailures = TRUE;
+    // Fehler wie bei der Dienst-SID: ohne Neustart nach Fehlern bliebe ein abgestuerzter Dienst aus (MSI scheitert sichtbar).
     if (!ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &fa) ||
-        !ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &faFlag))
-        Warn(T(L"WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"), T(L"Neustart nach Fehlern einrichten"), GetLastError());
+        !ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &faFlag)) {
+        PrintError(T(L"Neustart nach Fehlern einrichten"), GetLastError());
+        return fail();
+    }
 
     // 3. Ereignisquelle (Meldungstext steckt als Ressource in wgas.exe)
     HKEY k = nullptr;
@@ -2321,9 +2529,8 @@ int CmdInstall() {
     wchar_t sid[128];
     if (!GetServiceSidString(sid, _countof(sid))) { PrintError(T(L"Dienst-SID ermitteln"), GetLastError()); return fail(); }
     wchar_t dataSddl[256];
-    if (!FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid) ||
-        !CreateSecureDir(g_paths.dataDir, dataSddl) ||
-        !CreateSecureDir(g_paths.tunDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
+    if (!AdminSddl(true, sid, dataSddl, _countof(dataSddl)) || !CreateSecureDir(g_paths.dataDir, dataSddl) ||
+        !CreateSecureDir(g_paths.tunDir, kSddlAdminDir)) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
         return fail();
     }
@@ -2335,7 +2542,7 @@ int CmdInstall() {
         }
         Out(T(L"Beispielkonfiguration angelegt: %ls\n"), g_paths.cfg);
     }
-    // M30: Eine vorgefundene config.ini, die Nicht-Admins aendern konnten, wird nicht durch neue
+    // Eine vorgefundene config.ini, die Nicht-Admins aendern konnten, wird nicht durch neue
     // Rechte "geheilt" und nicht uebernommen (der Dienst bleibt im Fail-safe, bis setconfig sie ersetzt).
     wchar_t secErr[512] = L"";
     const bool cfgSecure = !cfgExisted || ConfigIsSecure(g_paths, secErr, _countof(secErr));
@@ -2346,23 +2553,23 @@ int CmdInstall() {
         hadFail = true;
     }
 
-    // 5. Tunnel: Klartext-Altbestand verschluesseln (L20), Starttyp Manuell + Start/Stop-Recht fuer den Dienst
+    // 5. Tunnel: Klartext-Altbestand verschluesseln, Starttyp Manuell + Start/Stop-Recht fuer den Dienst
     if (!MigrateLegacyTunnels(sid))
-        Warn(T(L"WARNUNG: Nicht alle Tunnel wurden auf verschluesselte Speicherung umgestellt; die betroffenen Dateien und Dienste sind unveraendert.\n"));
+        Warn(T(L"WARNUNG: Nicht alle Tunnel wurden auf verschlüsselte Speicherung umgestellt; die betroffenen Dateien und Dienste sind unverändert.\n"));
     PrepareAllTunnels(sid);   // meldet Probleme selbst als Warnung
     // Portal-Anmeldung: Das Dienstkonto darf WFP-Transaktionen oeffnen und eigene Filter anlegen
     // (die Standardrechte der Filter-Engine erlauben das nur Administratoren und Netzwerkdiensten).
     const DWORD fwe = PortalFwGrantService(sid, true);
     if (fwe != NO_ERROR)
-        Warn(T(L"WARNUNG: Firewall-Rechte fuer die Portal-Anmeldung nicht gesetzt (Fehler 0x%08lX); die Portal-Anmeldung ist nicht verfuegbar.\n"), fwe);
+        Warn(T(L"WARNUNG: Firewall-Rechte für die Portal-Anmeldung nicht gesetzt (Fehler 0x%08lX); die Portal-Anmeldung ist nicht verfügbar.\n"), fwe);
     int valid = 0;
     if (cfgSecure) {
         valid = ValidateConfig(g_paths.cfg, g_cfg);
-        if (valid == 0) Warn(T(L"WARNUNG: Konfiguration ungueltig - Fail-safe-Tunnel nicht gespeichert.\n"));
+        if (valid == 0) Warn(T(L"WARNUNG: Konfiguration ungültig – Fail-safe-Tunnel nicht gespeichert.\n"));
         else if (!CommitFailsafe(g_cfg)) hadFail = true;
     }
 
-    // 6. Starten - Erfolg erst, wenn der Dienst wirklich laeuft (M1)
+    // 6. Starten - Erfolg erst, wenn der Dienst wirklich laeuft
     DWORD se = NO_ERROR;
     if (!StartServiceW(svc, 0, nullptr)) {
         se = GetLastError();
@@ -2371,7 +2578,7 @@ int CmdInstall() {
     if (se == NO_ERROR) {
         SERVICE_STATUS ss;
         ZeroMemory(&ss, sizeof ss);
-        if (!WaitWhile(svc, SERVICE_START_PENDING, 15000) || !QueryServiceStatus(svc, &ss))
+        if (!WaitWhile(svc, SERVICE_START_PENDING, kSvcWaitMs) || !QueryServiceStatus(svc, &ss))
             se = ERROR_SERVICE_REQUEST_TIMEOUT;
         else if (ss.dwCurrentState != SERVICE_RUNNING)
             se = ss.dwWin32ExitCode != NO_ERROR ? ss.dwWin32ExitCode : ERROR_SERVICE_REQUEST_TIMEOUT;
@@ -2380,13 +2587,13 @@ int CmdInstall() {
         PrintError(T(L"Dienst starten"), se);
         hadFail = true;
     } else {
-        Out(T(L"Dienst \"%ls\" installiert und gestartet (startet automatisch mit Windows).\n"), kSvcName);
+        Out(T(L"Dienst «%ls» installiert und gestartet (startet automatisch mit Windows).\n"), kSvcName);
     }
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
 
     if (valid < 2 && !g_guiMode)
-        Out(T(L"\nNaechste Schritte:\n  1. %ls starten (Tray-Symbol)\n  2. Seite \"Tunnel\" > Importieren (z. B. Datei aus dem OPNsense-Peer-Generator)\n  3. Tray-Symbol anklicken > Als vertraut speichern (aktuelles Netz), oder Seite \"Regeln\" > Aus aktuellem Netz, dann Uebernehmen\n"), g_paths.guiExe);
+        Out(T(L"\nNächste Schritte:\n  1. %ls starten (Tray-Symbol)\n  2. Seite «Tunnel» › Importieren (z. B. Datei aus dem OPNsense-Peer-Generator)\n  3. Tray-Symbol anklicken › Als vertraut speichern (aktuelles Netz), oder Seite «Regeln» › Aus aktuellem Netz, dann Übernehmen\n"), g_paths.guiExe);
     return hadFail ? 1 : 0;
 }
 
@@ -2412,8 +2619,8 @@ bool CleanDir(const wchar_t* dir, bool wipe) {
     return ok;
 }
 
-// uninstall /purge: alle Tunnel ueber denselben Weg wie "remove" (M28), Schluesseldateien
-// ueberschrieben (L21), dann Konfiguration und Ordner. false, wenn etwas zurueckbleibt.
+// uninstall /purge: alle Tunnel ueber denselben Weg wie "remove", Schluesseldateien
+// ueberschrieben, dann Konfiguration und Ordner. false, wenn etwas zurueckbleibt.
 bool PurgeData(SC_HANDLE scm) {
     bool ok = true;
     wchar_t pattern[MAX_PATH];
@@ -2427,7 +2634,7 @@ bool PurgeData(SC_HANDLE scm) {
             if (TunnelStemFromFile(fd.cFileName, stem, _countof(stem))) {
                 const bool hadService = QueryTunnel(scm, stem) != TState::Missing;
                 if (!RemoveTunnel(scm, stem)) ok = false;
-                else if (hadService) Out(T(L"Tunnel \"%ls\" entfernt.\n"), stem);
+                else if (hadService) Out(T(L"Tunnel «%ls» entfernt.\n"), stem);
             } else {
                 wchar_t file[MAX_PATH];
                 if (!FormatExact(file, _countof(file), L"%ls\\%ls", g_paths.tunDir, fd.cFileName)) ok = false;
@@ -2464,25 +2671,25 @@ bool PurgeData(SC_HANDLE scm) {
 int CmdUninstall(bool purge, bool keepFiles) {
     if (!RequireAdmin()) return 1;
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
-    if (!scm) { PrintError(T(L"Dienststeuerung oeffnen"), GetLastError()); return 1; }
+    if (!scm) { PrintError(T(L"Dienststeuerung öffnen"), GetLastError()); return 1; }
     bool hadFail = false;
     SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
     if (svc) {
-        if (!StopAndWait(svc, 15000)) { PrintError(T(L"Dienst anhalten"), GetLastError()); hadFail = true; }
+        if (!StopAndWait(svc, kSvcWaitMs)) { PrintError(T(L"Dienst anhalten"), GetLastError()); hadFail = true; }
         // Firewall-Rechte der Portal-Anmeldung zuruecknehmen, solange sich die Dienst-SID noch aufloesen laesst.
         wchar_t sid[128];
         const DWORD fwe = GetServiceSidString(sid, _countof(sid)) ? PortalFwGrantService(sid, false) : GetLastError();
         if (fwe != NO_ERROR)
             Warn(T(L"WARNUNG: Firewall-Rechte der Portal-Anmeldung nicht entfernt (Fehler 0x%08lX).\n"), fwe);
-        if (!DeleteService(svc)) { PrintError(T(L"Dienst loeschen"), GetLastError()); hadFail = true; }
+        if (!DeleteService(svc)) { PrintError(T(L"Dienst löschen"), GetLastError()); hadFail = true; }
         else Out(T(L"Dienst entfernt.\n"));
         CloseServiceHandle(svc);
     } else {
         const DWORD e = GetLastError();
-        if (e != ERROR_SERVICE_DOES_NOT_EXIST) { PrintError(T(L"Dienst loeschen"), e); hadFail = true; }
+        if (e != ERROR_SERVICE_DOES_NOT_EXIST) { PrintError(T(L"Dienst löschen"), e); hadFail = true; }
     }
     if (hadFail) {
-        // M1: Ohne entfernten Dienst keine Daten loeschen (der Dienst wuerde sonst ohne Konfiguration weiterlaufen).
+        // Ohne entfernten Dienst keine Daten loeschen (der Dienst wuerde sonst ohne Konfiguration weiterlaufen).
         CloseServiceHandle(scm);
         return 1;
     }
@@ -2493,15 +2700,15 @@ int CmdUninstall(bool purge, bool keepFiles) {
     if (rs != ERROR_SUCCESS && rs != ERROR_FILE_NOT_FOUND)
         Warn(T(L"WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"), kRegKey, static_cast<DWORD>(rs));
     HKEY run;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &run) == ERROR_SUCCESS) {
-        RegDeleteValueW(run, L"WgAutoSwitchGui");
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &run) == ERROR_SUCCESS) {
+        RegDeleteValueW(run, kRunValue);
         RegCloseKey(run);
     }
 
     if (purge) {
         if (PurgeData(scm)) Out(T(L"Konfiguration und Tunnel-Dateien entfernt.\n"));
         else {
-            Err(T(L"Fehler: Nicht alle Tunnel-Dateien konnten entfernt werden (siehe oben); %ls bitte pruefen.\n"), g_paths.dataDir);
+            Err(T(L"Fehler: Nicht alle Tunnel-Dateien konnten entfernt werden (siehe oben); %ls bitte prüfen.\n"), g_paths.dataDir);
             hadFail = true;
         }
     } else {
@@ -2520,7 +2727,7 @@ int CmdUninstall(bool purge, bool keepFiles) {
         MoveFileExW(g_paths.exe, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);   // laufende Datei: beim Neustart
         deleteOrDefer(g_paths.guiExe);
         MoveFileExW(g_paths.progDir, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-        Out(T(L"%ls wird beim naechsten Neustart geloescht.\n"), g_paths.progDir);
+        Out(T(L"%ls wird beim nächsten Neustart gelöscht.\n"), g_paths.progDir);
     } else {
         deleteOrDefer(g_paths.exe);
         deleteOrDefer(g_paths.guiExe);
@@ -2539,7 +2746,7 @@ bool EqNoCase(const unsigned char* p, DWORD n, const char* lit) {
     return i == n && lit[i] == 0;
 }
 
-// Prueft eine wg-quick-/OPNsense-Konfiguration zeilenweise (L35): Kommentare (#) zaehlen nicht,
+// Prueft eine wg-quick-/OPNsense-Konfiguration zeilenweise: Kommentare (#) zaehlen nicht,
 // genau eine [Interface] mit PrivateKey, mindestens ein [Peer], jeder mit PublicKey. Endpoint ist optional.
 bool CheckTunnelConf(const wchar_t* path, const unsigned char* buf, DWORD len) {
     if (len >= 2 && buf[0] == 0xFF && buf[1] == 0xFE) {
@@ -2583,11 +2790,11 @@ bool CheckTunnelConf(const wchar_t* path, const unsigned char* buf, DWORD len) {
     const char* missing = interfaces == 0 ? "[Interface]" : !privateKey ? "PrivateKey"
                         : peers == 0 ? "[Peer]" : peersWithKey < peers ? "PublicKey" : nullptr;
     if (interfaces > 1) {
-        Err(T(L"Fehler: %ls enthaelt mehr als eine [Interface]-Sektion.\n"), path);
+        Err(T(L"Fehler: %ls enthält mehr als eine [Interface]-Sektion.\n"), path);
         return false;
     }
     if (missing) {
-        Err(T(L"Fehler: %ls ist keine vollstaendige WireGuard-Konfiguration (\"%hs\" fehlt).\n"), path, missing);
+        Err(T(L"Fehler: %ls ist keine vollständige WireGuard-Konfiguration («%hs» fehlt).\n"), path, missing);
         return false;
     }
     return true;
@@ -2597,16 +2804,16 @@ bool ReadTunnelConf(const wchar_t* path, unsigned char* buf, DWORD& len) {
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) { PrintError(path, GetLastError()); return false; }
     LARGE_INTEGER size;
-    const bool ok = GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart <= kMaxConfBytes &&
+    const bool ok = GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart <= kMaxTunnelBytes &&
                     ReadFile(f, buf, static_cast<DWORD>(size.QuadPart), &len, nullptr) && len == size.QuadPart;
     CloseHandle(f);
     if (!ok) {
-        SecureZeroMemory(buf, kMaxConfBytes);
+        SecureZeroMemory(buf, kMaxTunnelBytes);
         Err(T(L"Fehler: %ls ist leer, zu gross oder nicht lesbar.\n"), path);
         return false;
     }
     if (!CheckTunnelConf(path, buf, len)) {
-        SecureZeroMemory(buf, kMaxConfBytes);
+        SecureZeroMemory(buf, kMaxTunnelBytes);
         return false;
     }
     return true;
@@ -2634,18 +2841,18 @@ bool ReadTunnelDpapi(const wchar_t* path, const wchar_t* stem, unsigned char* bu
     len = 0;
     BYTE* enc = nullptr;
     DWORD encLen = 0;
-    if (!ReadSmallFile(path, 1024 * 1024, false, enc, encLen)) { PrintError(path, GetLastError()); return false; }
+    if (!ReadSmallFile(path, kMaxTunnelFileBytes, false, enc, encLen)) { PrintError(path, GetLastError()); return false; }
     BYTE* plain = nullptr;
     DWORD plainLen = 0;
     const bool ok = UnprotectTunnelData(enc, encLen, stem, plain, plainLen);
     const DWORD ue = ok ? NO_ERROR : GetLastError();
     LocalFree(enc);
     if (!ok) {
-        Err(T(L"Fehler: %ls laesst sich nicht entschluesseln (Fehler %lu). Verschluesselte Tunneldateien gelten nur auf dem Rechner, auf dem sie gespeichert wurden, und nur unter ihrem urspruenglichen Namen.\n"),
+        Err(T(L"Fehler: %ls lässt sich nicht entschlüsseln (Fehler %lu). Verschlüsselte Tunneldateien gelten nur auf dem Rechner, auf dem sie gespeichert wurden, und nur unter ihrem ursprünglichen Namen.\n"),
             path, ue);
         return false;
     }
-    const bool fits = plainLen > 0 && plainLen <= kMaxConfBytes;
+    const bool fits = plainLen > 0 && plainLen <= kMaxTunnelBytes;
     if (fits) {
         memcpy(buf, plain, plainLen);
         len = plainLen;
@@ -2657,7 +2864,7 @@ bool ReadTunnelDpapi(const wchar_t* path, const wchar_t* stem, unsigned char* bu
         return false;
     }
     if (!CheckTunnelConf(path, buf, len)) {
-        SecureZeroMemory(buf, kMaxConfBytes);
+        SecureZeroMemory(buf, kMaxTunnelBytes);
         len = 0;
         return false;
     }
@@ -2684,16 +2891,16 @@ bool InstallFromStoredFile(SC_HANDLE scm, const wchar_t* stem, const wchar_t* st
         if (se != NO_ERROR) Warn(T(L"WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"), T(L"Tunnel anhalten"), se);
     }
     if (!PrepareTunnelService(scm, stem, sid))
-        Warn(T(L"WARNUNG: Rechte fuer \"%ls\" nicht vollstaendig gesetzt (erst \"wgas install\"?).\n"), stem);
+        Warn(T(L"WARNUNG: Rechte für «%ls» nicht vollständig gesetzt (erst «wgas install»?).\n"), stem);
     return true;
 }
 
 // Ist der Standardtunnel der Konfiguration nicht installiert (Beispielkonfiguration), den ersten Import
-// eintragen - ueber denselben gepruefen, atomaren Weg wie setconfig (L2/L10). Danach Fail-safe nachfuehren.
+// eintragen - ueber denselben gepruefen, atomaren Weg wie setconfig. Danach Fail-safe nachfuehren.
 bool AdoptImportedDefault(SC_HANDLE scm, const wchar_t* imported, const wchar_t* sid) {
     if (!FileExists(g_paths.cfg)) return true;
     wchar_t err[512];
-    if (!ConfigIsSecure(g_paths, err, _countof(err))) {   // M30: nichts aus einer unsicheren Datei uebernehmen
+    if (!ConfigIsSecure(g_paths, err, _countof(err))) {   // nichts aus einer unsicheren Datei uebernehmen
         Warn(T(L"WARNUNG: %ls\n"), err);
         return true;
     }
@@ -2702,7 +2909,7 @@ bool AdoptImportedDefault(SC_HANDLE scm, const wchar_t* imported, const wchar_t*
     if (QueryTunnel(scm, cfg.tunnels[cfg.defaultTunnel]) == TState::Missing) {
         const int idx = AddTunnel(cfg, imported);
         if (idx < 0) {
-            Err(T(L"Fehler: config.ini enthaelt schon %d Tunnel.\n"), kMaxTunnels);
+            Err(T(L"Fehler: config.ini enthält schon %d Tunnel.\n"), kMaxTunnels);
             return false;
         }
         cfg.defaultTunnel = idx;
@@ -2714,22 +2921,20 @@ bool AdoptImportedDefault(SC_HANDLE scm, const wchar_t* imported, const wchar_t*
 
 int CmdImport(int count, wchar_t** files) {
     if (!RequireAdmin()) return 1;
-    if (!FileExists(g_paths.wgExe)) { PrintError(T(L"WireGuard fuer Windows nicht installiert"), ERROR_FILE_NOT_FOUND); return 1; }
+    if (!FileExists(g_paths.wgExe)) { PrintError(T(L"WireGuard für Windows nicht installiert"), ERROR_FILE_NOT_FOUND); return 1; }
     wchar_t sid[128] = L"";
     const bool haveSid = GetServiceSidString(sid, _countof(sid));
     wchar_t dataSddl[256];
-    const bool sddlOk = haveSid
-        ? FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid)
-        : FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    const bool sddlOk = AdminSddl(true, haveSid ? sid : nullptr, dataSddl, _countof(dataSddl));
     if (!sddlOk || !CreateSecureDir(g_paths.dataDir, dataSddl) ||
-        !CreateSecureDir(g_paths.tunDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
+        !CreateSecureDir(g_paths.tunDir, kSddlAdminDir)) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
         return 1;
     }
 
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) { PrintError(T(L"Dienststeuerung oeffnen"), GetLastError()); return 1; }
-    static unsigned char buf[kMaxConfBytes];
+    if (!scm) { PrintError(T(L"Dienststeuerung öffnen"), GetLastError()); return 1; }
+    static unsigned char buf[kMaxTunnelBytes];
     wchar_t firstImported[kNameLen] = L"";
     int failures = 0;
     bool anyPlain = false;
@@ -2744,14 +2949,14 @@ int CmdImport(int count, wchar_t** files) {
         const bool isDpapi = bn > dn && StrIEq(base + bn - dn, kDpapiSuffix);
         const int sn = isDpapi ? dn : pn;
         if (!isDpapi && !(bn > pn && StrIEq(base + bn - pn, kPlainSuffix))) {
-            Err(T(L"Fehler: %ls - erwartet wird eine .conf- oder .conf.dpapi-Datei.\n"), src);
+            Err(T(L"Fehler: %ls – erwartet wird eine .conf- oder .conf.dpapi-Datei.\n"), src);
             ++failures;
             continue;
         }
         wchar_t stem[MAX_PATH];
         StrCopy(stem, static_cast<SizeT>(bn - sn + 1 < MAX_PATH ? bn - sn + 1 : MAX_PATH), base);
         if (!IsValidTunnelName(stem)) {
-            Err(T(L"Fehler: Dateiname \"%ls\" ist kein gueltiger Tunnelname (A-Z a-z 0-9 _ = + . -, max. 32).\n"), base);
+            Err(T(L"Fehler: Dateiname «%ls» ist kein gültiger Tunnelname (A-Z a-z 0-9 _ = + . -, max. 32).\n"), base);
             ++failures;
             continue;
         }
@@ -2760,7 +2965,7 @@ int CmdImport(int count, wchar_t** files) {
         const DWORD skip = (len >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) ? 3 : 0;   // UTF-8-BOM
         wchar_t stored[MAX_PATH];
         const bool fromStore = isDpapi && TunnelFilePath(g_paths, stem, true, stored, MAX_PATH) && SameFile(src, stored);
-        // C1/L20: verschluesselt und transaktional - ein Fehler laesst den bisherigen Tunnel unangetastet.
+        // Verschluesselt und transaktional - ein Fehler laesst den bisherigen Tunnel unangetastet.
         const bool ok = fromStore
             ? InstallFromStoredFile(scm, stem, stored, buf + skip, len - skip, haveSid ? sid : nullptr)
             : InstallTunnelTx(scm, stem, buf + skip, len - skip, haveSid ? sid : nullptr);
@@ -2768,60 +2973,64 @@ int CmdImport(int count, wchar_t** files) {
         if (ok && !isDpapi) anyPlain = true;
         if (!ok) { ++failures; continue; }
         if (!firstImported[0]) StrCopy(firstImported, kNameLen, stem);
-        Out(T(L"Tunnel \"%ls\" importiert.\n"), stem);
+        Out(T(L"Tunnel «%ls» importiert.\n"), stem);
     }
 
     if (firstImported[0]) {
         if (!AdoptImportedDefault(scm, firstImported, haveSid ? sid : nullptr)) ++failures;
         if (!g_guiMode && anyPlain)
-            Out(T(L"\nSICHERHEIT: Die Quelldatei enthaelt den privaten Schluessel. Bitte loeschen,\n            die Kopie liegt geschuetzt in %ls.\n"), g_paths.tunDir);
+            Out(T(L"\nSICHERHEIT: Die Quelldatei enthält den privaten Schlüssel. Bitte löschen,\n            die Kopie liegt geschützt in %ls.\n"), g_paths.tunDir);
         if (!NotifyService()) ++failures;
     }
     CloseServiceHandle(scm);
     return failures ? 1 : 0;
 }
 
-int CmdRemove(const wchar_t* name) {
+// force (/force): auch entfernen, wenn sich eine vorhandene config.ini nicht lesen laesst.
+int CmdRemove(const wchar_t* name, bool force) {
     if (!RequireAdmin()) return 1;
-    if (!IsValidTunnelName(name)) { Err(T(L"Ungueltiger Tunnelname.\n")); return 2; }
-    // M27: Einen Tunnel, den config.ini oder der Fail-safe noch braucht, nicht entfernen.
+    if (!IsValidTunnelName(name)) { Err(T(L"Ungültiger Tunnelname.\n")); return 2; }
+    // Einen Tunnel, den config.ini oder der Fail-safe noch braucht, nicht entfernen.
     wchar_t err[512];
     static Config cfg;
     if (LoadConfig(g_paths.cfg, cfg, err, _countof(err))) {
         for (int i = 0; i < cfg.tunnelCount; ++i) {
             if (StrIEq(cfg.tunnels[i], name)) {
-                Err(T(L"Fehler: config.ini verwendet \"%ls\" noch (Standardtunnel oder Regel). Bitte zuerst dort einen anderen Tunnel waehlen.\n"), name);
+                Err(T(L"Fehler: config.ini verwendet «%ls» noch (Standardtunnel oder Regel). Bitte zuerst dort einen anderen Tunnel wählen.\n"), name);
                 return 1;
             }
         }
+    } else if (FileExists(g_paths.cfg) && !force) {
+        // Ungueltige Datei: ob sie den Tunnel noch braucht, laesst sich nicht pruefen - nicht still entfernen.
+        Err(T(L"Fehler: config.ini ist ungültig (%ls), daher lässt sich nicht prüfen, ob sie «%ls» noch verwendet. Bitte zuerst die Konfiguration korrigieren, oder trotzdem entfernen mit «wgas remove %ls /force».\n"),
+            err, name, name);
+        return 1;
     }
     wchar_t failsafe[kNameLen];
     if (RegReadFailsafe(failsafe, kNameLen) && StrIEq(failsafe, name)) {
-        Err(T(L"Fehler: \"%ls\" ist der Fail-safe-Tunnel. Bitte zuerst einen anderen installierten Standardtunnel festlegen und uebernehmen.\n"), name);
+        Err(T(L"Fehler: «%ls» ist der Fail-safe-Tunnel. Bitte zuerst einen anderen installierten Standardtunnel festlegen und übernehmen.\n"), name);
         return 1;
     }
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) { PrintError(T(L"Dienststeuerung oeffnen"), GetLastError()); return 1; }
-    const bool removed = RemoveTunnel(scm, name);   // M1/M19/M28: Dateien erst nach erfolgreicher Deinstallation
+    if (!scm) { PrintError(T(L"Dienststeuerung öffnen"), GetLastError()); return 1; }
+    const bool removed = RemoveTunnel(scm, name);   // Dateien erst nach erfolgreicher Deinstallation
     CloseServiceHandle(scm);
     if (!removed) return 1;
-    Out(T(L"Tunnel \"%ls\" entfernt.\n"), name);
+    Out(T(L"Tunnel «%ls» entfernt.\n"), name);
     return NotifyService() ? 0 : 1;
 }
 
 // Uebernimmt eine von der Oberflaeche erzeugte Konfiguration (keine Geheimnisse darin).
-// M21: Die Quelle liegt im Temp-Ordner des Benutzers: einmal ueber ein Handle lesen (Reparse-Points
+// Die Quelle liegt im Temp-Ordner des Benutzers: einmal ueber ein Handle lesen (Reparse-Points
 // und harte Links abgelehnt), nie loeschen - das Aufraeumen ist Sache der Oberflaeche.
-// H2: Eine vorhandene, aber ungueltige config.ini wird nur mit /force ersetzt; die bisherige Datei
+// Eine vorhandene, aber ungueltige config.ini wird nur mit /force ersetzt; die bisherige Datei
 // bleibt immer als config.ini.bak erhalten.
 int CmdSetConfig(const wchar_t* src, bool force) {
     if (!RequireAdmin()) return 1;
     wchar_t sid[128] = L"";
     const bool haveSid = GetServiceSidString(sid, _countof(sid));
     wchar_t dataSddl[256];
-    const bool sddlOk = haveSid
-        ? FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid)
-        : FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    const bool sddlOk = AdminSddl(true, haveSid ? sid : nullptr, dataSddl, _countof(dataSddl));
     if (!sddlOk || !CreateSecureDir(g_paths.dataDir, dataSddl)) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
         return 1;
@@ -2830,13 +3039,13 @@ int CmdSetConfig(const wchar_t* src, bool force) {
         static Config cur;
         wchar_t err[512];
         if (!LoadConfig(g_paths.cfg, cur, err, _countof(err))) {
-            Err(T(L"Fehler: Die bisherige config.ini ist ungueltig (%ls).\nSie wird nur mit \"wgas setconfig <datei> /force\" ersetzt; die alte Datei bleibt dann als config.ini.bak erhalten.\n"), err);
+            Err(T(L"Fehler: Die bisherige config.ini ist ungültig (%ls).\nSie wird nur mit «wgas setconfig <datei> /force» ersetzt; die alte Datei bleibt dann als config.ini.bak erhalten.\n"), err);
             return 1;
         }
     }
     BYTE* data = nullptr;
     DWORD len = 0;
-    if (!ReadSmallFile(src, kMaxCfgBytes, true, data, len)) {
+    if (!ReadSmallFile(src, kMaxConfigBytes, true, data, len)) {
         PrintError(src, GetLastError());
         return 1;
     }
@@ -2849,7 +3058,7 @@ int CmdSetConfig(const wchar_t* src, bool force) {
 }
 
 // =====================================================================================
-// Sicherung und Wiederherstellung (B3): wgas backup|restore <datei> [/pwfile:<pfad>]
+// Sicherung und Wiederherstellung: wgas backup|restore <datei> [/pwfile:<pfad>]
 // =====================================================================================
 
 constexpr int   kMaxPwChars     = 256;
@@ -2885,7 +3094,7 @@ bool PromptPassword(const wchar_t* prompt, wchar_t* out, int cap, int& n) {
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode = 0;
     if (g_guiMode || g_silentMode || !in || in == INVALID_HANDLE_VALUE || !GetConsoleMode(in, &mode)) {
-        Err(T(L"Fehler: Keine Konsole fuer die Passworteingabe. Passwort mit /pwfile:<datei> angeben.\n"));
+        Err(T(L"Fehler: Keine Konsole für die Passworteingabe. Passwort mit /pwfile:<datei> angeben.\n"));
         return false;
     }
     g_savedConsoleMode = mode;
@@ -2916,7 +3125,7 @@ bool PromptPassword(const wchar_t* prompt, wchar_t* out, int cap, int& n) {
     if (!complete || len > kMaxPwChars * 2) {
         FlushConsoleInputBuffer(in);
         SecureZeroMemory(out, static_cast<SizeT>(cap) * sizeof(wchar_t));
-        Err(T(L"Fehler: Das Passwort ist zu lang (hoechstens %d Zeichen).\n"), kMaxPwChars);
+        Err(T(L"Fehler: Das Passwort ist zu lang (höchstens %d Zeichen).\n"), kMaxPwChars);
         return false;
     }
     n = len;
@@ -2959,7 +3168,7 @@ bool ReadPasswordFile(const wchar_t* path, Password& pw) {
     if (!GetFileInformationByHandle(f, &fi) || (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
         fi.nNumberOfLinks != 1) {
         CloseHandle(f);
-        Err(T(L"Fehler: Die Passwortdatei %ls wird nicht gelesen (Verknuepfung, harter Link oder Verzeichnis).\n"), path);
+        Err(T(L"Fehler: Die Passwortdatei %ls wird nicht gelesen (Verknüpfung, harter Link oder Verzeichnis).\n"), path);
         return false;
     }
     if (canWipe && !OwnedByCaller(f)) canWipe = false;
@@ -2981,7 +3190,7 @@ bool ReadPasswordFile(const wchar_t* path, Password& pw) {
     }
     CloseHandle(f);
     if (!wiped)
-        Warn(T(L"WARNUNG: Die Passwortdatei %ls wurde nicht geloescht (sie gehoert nicht dem aufrufenden Benutzer oder ist schreibgeschuetzt). Bitte selbst loeschen.\n"), path);
+        Warn(T(L"WARNUNG: Die Passwortdatei %ls wurde nicht gelöscht (sie gehört nicht dem aufrufenden Benutzer oder ist schreibgeschützt). Bitte selbst löschen.\n"), path);
 
     DWORD s = (got >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) ? 3 : 0;
     DWORD e = got;
@@ -2999,7 +3208,7 @@ bool ReadPasswordFile(const wchar_t* path, Password& pw) {
     SecureZeroMemory(raw, sizeof raw);
     SecureZeroMemory(wide, sizeof wide);
     if (!ok) {
-        Err(T(L"Fehler: Die Passwortdatei %ls ist leer, zu gross oder kein UTF-8 (hoechstens %d Zeichen, eine Zeile).\n"), path, kMaxPwChars);
+        Err(T(L"Fehler: Die Passwortdatei %ls ist leer, zu gross oder kein UTF-8 (höchstens %d Zeichen, eine Zeile).\n"), path, kMaxPwChars);
         return false;
     }
     return true;
@@ -3022,12 +3231,12 @@ bool GetBackupPassword(const wchar_t* pwfile, bool forBackup, Password& pw) {
     }
     static wchar_t a[kMaxPwChars * 2 + 8], b[kMaxPwChars * 2 + 8];
     int an = 0, bn = 0;
-    bool ok = PromptPassword(forBackup ? T(L"Passwort fuer die Sicherung: ") : T(L"Passwort der Sicherung: "), a, _countof(a), an);
+    bool ok = PromptPassword(forBackup ? T(L"Passwort für die Sicherung: ") : T(L"Passwort der Sicherung: "), a, _countof(a), an);
     if (ok && an == 0) {
         Err(T(L"Fehler: Kein Passwort angegeben.\n"));
         ok = false;
     } else if (ok && CountChars(a, an) > kMaxPwChars) {
-        Err(T(L"Fehler: Das Passwort ist zu lang (hoechstens %d Zeichen).\n"), kMaxPwChars);
+        Err(T(L"Fehler: Das Passwort ist zu lang (höchstens %d Zeichen).\n"), kMaxPwChars);
         ok = false;
     } else if (ok && forBackup && CountChars(a, an) < kMinBackupPasswordChars) {
         Err(T(L"Fehler: Das Passwort muss mindestens %d Zeichen lang sein.\n"), kMinBackupPasswordChars);
@@ -3036,14 +3245,14 @@ bool GetBackupPassword(const wchar_t* pwfile, bool forBackup, Password& pw) {
     if (ok && forBackup) {
         ok = PromptPassword(T(L"Passwort wiederholen: "), b, _countof(b), bn);
         if (ok && (bn != an || memcmp(a, b, static_cast<SizeT>(an) * sizeof(wchar_t)) != 0)) {
-            Err(T(L"Fehler: Die Passwoerter stimmen nicht ueberein.\n"));
+            Err(T(L"Fehler: Die Passwörter stimmen nicht überein.\n"));
             ok = false;
         }
     }
     if (ok) {
         const int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, a, an, pw.utf8, static_cast<int>(sizeof pw.utf8), nullptr, nullptr);
         if (n <= 0) {
-            Err(T(L"Fehler: Das Passwort enthaelt ungueltige Zeichen.\n"));
+            Err(T(L"Fehler: Das Passwort enthält ungültige Zeichen.\n"));
             ok = false;
         } else {
             pw.len = static_cast<DWORD>(n);
@@ -3055,16 +3264,46 @@ bool GetBackupPassword(const wchar_t* pwfile, bool forBackup, Password& pw) {
     return ok;
 }
 
-// Liest config.ini und alle Tunnel (entschluesselt) in den Container. false = Meldung ist ausgegeben.
-bool CollectBackup(BackupBuf& b, int& tunnels) {
+// Haengt «name» an eine Komma-Liste an (Meldungen mit mehreren Tunneln).
+void AppendName(wchar_t* list, size_t cap, const wchar_t* name) {
+    Appendf(list, cap, list[0] ? L", «%ls»" : L"«%ls»", name);
+}
+
+// Tunnel, die die Regeln verwenden oder als Dienst installiert sind, aber nicht unter den gespeicherten
+// (saved) - z. B. in der WireGuard-App angelegt. Ihre Schluessel kennt WG-AutoSwitch nicht; die Sicherung
+// soll sie nennen statt sie still wegzulassen.
+void ListUnsavedTunnels(const wchar_t (*saved)[kNameLen], int n, wchar_t* out, size_t cap) {
+    out[0] = 0;
+    static Config cfg;
+    wchar_t err[512];
+    const bool cfgOk = LoadConfig(g_paths.cfg, cfg, err, _countof(err));
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
+    const DWORD scmErr = scm ? NO_ERROR : GetLastError();
+    KnownTunnels k;
+    if (!EnumTunnels(scm, cfgOk ? &cfg : nullptr, k)) {
+        const DWORD e = scm ? GetLastError() : scmErr;
+        Warn(T(L"WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"), T(L"Tunnel-Dienste auflisten"), e ? e : ERROR_NOT_ENOUGH_MEMORY);
+    }
+    if (scm) CloseServiceHandle(scm);
+    for (int i = 0; i < k.n; ++i) {
+        bool found = false;
+        for (int j = 0; j < n && !found; ++j) found = StrIEq(saved[j], k.names[i]);
+        if (!found) AppendName(out, cap, k.names[i]);
+    }
+}
+
+// Liest config.ini und alle von WG-AutoSwitch gespeicherten Tunnel (entschluesselt) in den Container.
+// notSaved: Tunnel, die nicht hineinkommen (siehe ListUnsavedTunnels). false = Meldung ist ausgegeben.
+bool CollectBackup(BackupBuf& b, int& tunnels, wchar_t* notSaved, size_t notSavedCap) {
     tunnels = 0;
+    notSaved[0] = 0;
     if (!FileExists(g_paths.cfg)) {
-        Err(T(L"Fehler: Keine config.ini vorhanden (%ls) - es gibt nichts zu sichern.\n"), g_paths.cfg);
+        Err(T(L"Fehler: Keine config.ini vorhanden (%ls) – es gibt nichts zu sichern.\n"), g_paths.cfg);
         return false;
     }
     BYTE* cfg = nullptr;
     DWORD cfgLen = 0;
-    if (!ReadSmallFile(g_paths.cfg, kBackupMaxConfigBytes, true, cfg, cfgLen)) {
+    if (!ReadSmallFile(g_paths.cfg, kMaxConfigBytes, true, cfg, cfgLen)) {
         PrintError(g_paths.cfg, GetLastError());
         return false;
     }
@@ -3082,9 +3321,12 @@ bool CollectBackup(BackupBuf& b, int& tunnels) {
     HANDLE h = FindFirstFileW(pattern, &fd);
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD e = GetLastError();
-        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return true;   // noch keine Tunnel
-        PrintError(g_paths.tunDir, e);
-        return false;
+        if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) {
+            PrintError(g_paths.tunDir, e);
+            return false;
+        }
+        ListUnsavedTunnels(names, 0, notSaved, notSavedCap);   // noch keine eigenen Tunnel
+        return true;
     }
     bool ok = true;
     do {
@@ -3102,7 +3344,7 @@ bool CollectBackup(BackupBuf& b, int& tunnels) {
         for (int i = 0; i < n && !dup; ++i) dup = StrIEq(names[i], stem);
         if (dup) continue;
         if (n >= kBackupMaxEntries - 1) {
-            Err(T(L"Fehler: Zu viele Tunnel fuer eine Sicherung (hoechstens %d).\n"), kBackupMaxEntries - 1);
+            Err(T(L"Fehler: Zu viele Tunnel für eine Sicherung (höchstens %d).\n"), kBackupMaxEntries - 1);
             ok = false;
             break;
         }
@@ -3114,18 +3356,19 @@ bool CollectBackup(BackupBuf& b, int& tunnels) {
         DWORD len = 0;
         DWORD e = NO_ERROR;
         if (!ReadTunnelConfig(g_paths, names[i], plain, len)) e = GetLastError();
-        else if (!BackupAddEntry(b, kBackupTunnel, names[i], plain, len)) e = len > kBackupMaxTunnelBytes ? ERROR_FILE_TOO_LARGE : GetLastError();
+        else if (!BackupAddEntry(b, kBackupTunnel, names[i], plain, len)) e = len > kMaxTunnelBytes ? ERROR_FILE_TOO_LARGE : GetLastError();
         if (plain) {
             SecureZeroMemory(plain, len);
             LocalFree(plain);
         }
         if (e != NO_ERROR) {
-            Err(T(L"Fehler: Tunnel \"%ls\" laesst sich nicht sichern (Fehler %lu). Die Sicherung wurde abgebrochen.\n"), names[i], e);
+            Err(T(L"Fehler: Tunnel «%ls» lässt sich nicht sichern (Fehler %lu). Die Sicherung wurde abgebrochen.\n"), names[i], e);
             ok = false;
         } else {
             ++tunnels;
         }
     }
+    if (ok) ListUnsavedTunnels(names, n, notSaved, notSavedCap);
     return ok;
 }
 
@@ -3160,7 +3403,7 @@ bool WriteBackupFile(const wchar_t* target, const BYTE* data, DWORD len, const B
         }
         if (err != NO_ERROR) {
             DeleteFileW(tmp);
-            Err(T(L"Fehler: Die geschriebene Sicherung liess sich nicht pruefen (Fehler %lu) und wurde verworfen.\n"), err);
+            Err(T(L"Fehler: Die geschriebene Sicherung liess sich nicht prüfen (Fehler %lu) und wurde verworfen.\n"), err);
             return false;
         }
     }
@@ -3177,18 +3420,22 @@ int CmdBackup(const wchar_t* file, const Password& pw) {
     BackupBuf b = {};
     int tunnels = 0;
     int rc = 1;
-    if (CollectBackup(b, tunnels)) {
+    wchar_t notSaved[kMaxKnown * (kNameLen + 4)];
+    if (CollectBackup(b, tunnels, notSaved, _countof(notSaved))) {
         BYTE* enc = nullptr;
         DWORD encLen = 0;
         if (!BackupEncrypt(b.p, b.len, reinterpret_cast<const BYTE*>(pw.utf8), pw.len, kBackupIterations, enc, encLen)) {
-            PrintError(T(L"Sicherung verschluesseln"), GetLastError());
+            PrintError(T(L"Sicherung verschlüsseln"), GetLastError());
         } else if (WriteBackupFile(file, enc, encLen, b, pw)) {
             wchar_t full[MAX_PATH];
             const DWORD fn = GetFullPathNameW(file, MAX_PATH, full, nullptr);
-            Out(T(L"Sicherung gespeichert: %ls\nInhalt: config.ini und %d Tunnel, verschluesselt mit AES-256-GCM (Schluessel aus dem Passwort, PBKDF2-HMAC-SHA256).\n"),
+            Out(T(L"Sicherung gespeichert: %ls\nInhalt: config.ini und %d Tunnel, verschlüsselt mit AES-256-GCM (Schlüssel aus dem Passwort, PBKDF2-HMAC-SHA256).\n"),
                 fn && fn < MAX_PATH ? full : file, tunnels);
             if (tunnels > 0)
-                Out(T(L"WICHTIG: Die Datei enthaelt die privaten Schluessel der Tunnel und ist nur durch das Passwort geschuetzt. Ohne das Passwort laesst sie sich nicht wiederherstellen.\n"));
+                Out(T(L"WICHTIG: Die Datei enthält die privaten Schlüssel der Tunnel und ist nur durch das Passwort geschützt. Ohne das Passwort lässt sie sich nicht wiederherstellen.\n"));
+            if (notSaved[0])
+                Warn(T(L"WARNUNG: Nicht in der Sicherung: %ls. Diese Tunnel sind nicht in WG-AutoSwitch gespeichert (zum Beispiel in der WireGuard-App angelegt) oder fehlen. Zum Mitsichern ihre .conf-Datei mit «wgas import» (oder Seite «Tunnel» › Importieren) übernehmen und die Sicherung wiederholen.\n"),
+                     notSaved);
             rc = 0;
         }
         BackupFreeBytes(enc, encLen);
@@ -3200,9 +3447,7 @@ int CmdBackup(const wchar_t* file, const Password& pw) {
 // Prueft config.ini-Inhalt wie setconfig (gleicher Parser), ohne die aktive Datei anzufassen.
 bool CheckRestoreConfig(const BYTE* data, DWORD len, const wchar_t* sid) {
     wchar_t staged[MAX_PATH], sddl[256];
-    const bool sddlOk = sid && sid[0]
-        ? FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;%ls)", sid)
-        : FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)");
+    const bool sddlOk = AdminSddl(false, sid, sddl, _countof(sddl));
     if (!sddlOk || !FormatExact(staged, _countof(staged), L"%ls.restore.tmp", g_paths.cfg)) {
         PrintError(T(L"config.ini schreiben"), ERROR_FILENAME_EXCED_RANGE);
         return false;
@@ -3213,7 +3458,7 @@ bool CheckRestoreConfig(const BYTE* data, DWORD len, const wchar_t* sid) {
     wchar_t err[512];
     const bool ok = LoadConfig(staged, c, err, _countof(err));
     DeleteFileW(staged);
-    if (!ok) Err(T(L"Fehler: Die Konfiguration in der Sicherung ist ungueltig: %ls\n"), err);
+    if (!ok) Err(T(L"Fehler: Die Konfiguration in der Sicherung ist ungültig: %ls\n"), err);
     return ok;
 }
 
@@ -3233,17 +3478,17 @@ bool TunnelUnchanged(SC_HANDLE scm, const wchar_t* name, const BYTE* data, DWORD
     return same;
 }
 
-// Reihenfolge: alles pruefen -> Tunnel ergaenzen/ersetzen (je Tunnel transaktional) -> config.ini ersetzen
-// (nur wenn alle Tunnel da sind, denn sie verweist auf sie) -> Fail-safe -> Dienst neu laden.
+// Reihenfolge: alles pruefen -> Tunnel ergaenzen/ersetzen -> config.ini ersetzen (verweist auf die Tunnel)
+// -> Fail-safe -> Dienst neu laden. Alles oder nichts: Scheitert ein Tunnel oder config.ini, werden die schon
+// eingespielten Tunnel aus ihren Sicherungen (.bak) zurueckgesetzt; die Sicherungen fallen erst am Ende weg.
 int RestoreEntries(const BackupEntry* e, int n) {
     wchar_t sid[128] = L"";
     const bool haveSid = GetServiceSidString(sid, _countof(sid));
+    const wchar_t* svcSid = haveSid ? sid : nullptr;
     wchar_t dataSddl[256];
-    const bool sddlOk = haveSid
-        ? FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid)
-        : FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    const bool sddlOk = AdminSddl(true, svcSid, dataSddl, _countof(dataSddl));
     if (!sddlOk || !CreateSecureDir(g_paths.dataDir, dataSddl) ||
-        !CreateSecureDir(g_paths.tunDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
+        !CreateSecureDir(g_paths.tunDir, kSddlAdminDir)) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
         return 1;
     }
@@ -3253,61 +3498,85 @@ int RestoreEntries(const BackupEntry* e, int n) {
         if (e[i].type == kBackupConfig) cfg = &e[i];
         else ++tunnels;
     }
-    // 1. Pruefen, bevor irgendetwas geaendert wird
-    bool valid = cfg && CheckRestoreConfig(cfg->data, cfg->len, haveSid ? sid : nullptr);
-    for (int i = 0; valid && i < n; ++i)
-        if (e[i].type == kBackupTunnel && !CheckTunnelConf(e[i].name, e[i].data, e[i].len)) valid = false;
+    // 1. Pruefen, bevor irgendetwas geaendert wird (auch: keine liegengebliebene .bak eines Tunnels)
+    bool valid = cfg && CheckRestoreConfig(cfg->data, cfg->len, svcSid);
+    for (int i = 0; valid && i < n; ++i) {
+        if (e[i].type != kBackupTunnel) continue;
+        TunnelFiles f;
+        if (!CheckTunnelConf(e[i].name, e[i].data, e[i].len)) valid = false;
+        else if (!GetTunnelFiles(e[i].name, f)) { PrintError(e[i].name, ERROR_FILENAME_EXCED_RANGE); valid = false; }
+        else if (LeftoverTunnelBak(e[i].name, f.bak)) valid = false;
+    }
     if (valid && tunnels > 0 && !FileExists(g_paths.wgExe)) {
-        PrintError(T(L"WireGuard fuer Windows nicht installiert"), ERROR_FILE_NOT_FOUND);
+        PrintError(T(L"WireGuard für Windows nicht installiert"), ERROR_FILE_NOT_FOUND);
         valid = false;
     }
     if (!valid) {
-        Out(T(L"Es wurde nichts geaendert.\n"));
+        Out(T(L"Es wurde nichts geändert.\n"));
         return 1;
     }
 
-    // 2. Tunnel ergaenzen bzw. gleichnamige ersetzen; andere bleiben unberuehrt.
+    // 2. Tunnel ergaenzen bzw. gleichnamige ersetzen; andere bleiben unberuehrt. Beim ersten Fehler aufhoeren.
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) { PrintError(T(L"Dienststeuerung oeffnen"), GetLastError()); return 1; }
-    int added = 0, replaced = 0, unchanged = 0, failed = 0;
-    for (int i = 0; i < n; ++i) {
+    if (!scm) { PrintError(T(L"Dienststeuerung öffnen"), GetLastError()); return 1; }
+    static TunnelUndo undo[kBackupMaxEntries];
+    int nUndo = 0, added = 0, replaced = 0, unchanged = 0;
+    bool ok = true;
+    for (int i = 0; ok && i < n; ++i) {
         if (e[i].type != kBackupTunnel) continue;
         const BYTE* data = e[i].data;
         DWORD len = e[i].len;
         if (len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) { data += 3; len -= 3; }   // UTF-8-BOM wie import
         if (TunnelUnchanged(scm, e[i].name, data, len)) {
             ++unchanged;
-            Out(T(L"Tunnel \"%ls\" ist unveraendert.\n"), e[i].name);
+            Out(T(L"Tunnel «%ls» ist unverändert.\n"), e[i].name);
             continue;
         }
         const bool existed = QueryTunnel(scm, e[i].name) != TState::Missing || TunnelConfigExists(g_paths, e[i].name);
-        if (InstallTunnelTx(scm, e[i].name, data, len, haveSid ? sid : nullptr)) {
+        if (InstallTunnelTx(scm, e[i].name, data, len, svcSid, &undo[nUndo])) {
+            ++nUndo;
             ++(existed ? replaced : added);
-            Out(T(L"Tunnel \"%ls\" wiederhergestellt.\n"), e[i].name);
+            Out(T(L"Tunnel «%ls» wiederhergestellt.\n"), e[i].name);
         } else {
-            ++failed;
+            Err(T(L"Fehler: Tunnel «%ls» konnte nicht wiederhergestellt werden (siehe oben).\n"), e[i].name);
+            ok = false;
         }
     }
-    CloseServiceHandle(scm);
-    if (failed) {
-        Err(T(L"Fehler: %d von %d Tunneln konnten nicht wiederhergestellt werden. Die Konfiguration wurde deshalb nicht ersetzt; bereits eingespielte Tunnel bleiben. Bitte die Ursache beheben und die Wiederherstellung wiederholen.\n"),
-            failed, tunnels);
-        NotifyService();
-        return 1;
-    }
 
-    // 3. Regeln und Einstellungen ersetzen (bisherige Datei bleibt als config.ini.bak), Fail-safe, Dienst
+    // 3. Regeln und Einstellungen ersetzen (bisherige Datei bleibt als config.ini.bak)
     const bool hadCfg = FileExists(g_paths.cfg);
-    if (!CommitConfigBytes(cfg->data, cfg->len, haveSid ? sid : nullptr, g_cfg)) {
-        Err(T(L"Fehler: config.ini wurde nicht ersetzt. Die Tunnel aus der Sicherung sind eingespielt; die bisherige Konfiguration gilt weiter.\n"));
+    if (ok && !CommitConfigBytes(cfg->data, cfg->len, svcSid, g_cfg)) ok = false;
+    if (!ok) {
+        // Alles oder nichts: eingespielte Tunnel rueckwaerts zuruecksetzen.
+        wchar_t notRolledBack[kBackupMaxEntries * (kNameLen + 4)] = L"";
+        for (int i = nUndo - 1; i >= 0; --i)
+            if (!RollbackTunnel(scm, undo[i], true, svcSid)) AppendName(notRolledBack, _countof(notRolledBack), undo[i].stem);
+        CloseServiceHandle(scm);
+        if (notRolledBack[0])
+            Err(T(L"Fehler: Die Wiederherstellung wurde abgebrochen. Regeln und Einstellungen sind unverändert, aber diese Tunnel liessen sich nicht auf den bisherigen Stand zurücksetzen (siehe oben): %ls\n"),
+                notRolledBack);
+        else if (nUndo > 0)
+            Err(T(L"Fehler: Die Wiederherstellung wurde abgebrochen. Alle bereits eingespielten Tunnel sind wieder auf dem bisherigen Stand; Regeln und Einstellungen sind unverändert.\n"));
         NotifyService();
         return 1;
     }
+    for (int i = 0; i < nUndo; ++i) FinishTunnelTx(undo[i]);   // erst jetzt die Sicherungen (.bak) loeschen
+
+    // Regeln, die auf Tunnel verweisen, die es hier nicht gibt (weder installiert noch in der Sicherung)
+    wchar_t missing[kMaxTunnels * (kNameLen + 4)] = L"";
+    for (int t = 0; t < g_cfg.tunnelCount; ++t)
+        if (QueryTunnel(scm, g_cfg.tunnels[t]) == TState::Missing && !TunnelConfigExists(g_paths, g_cfg.tunnels[t]))
+            AppendName(missing, _countof(missing), g_cfg.tunnels[t]);
+    CloseServiceHandle(scm);
+
     const bool failsafeOk = CommitFailsafe(g_cfg);
     const bool notified = NotifyService();
-    Out(T(L"Wiederherstellung abgeschlossen: Regeln und Einstellungen ersetzt. Tunnel: %d neu, %d ersetzt, %d unveraendert.\n"),
+    Out(T(L"Wiederherstellung abgeschlossen: Regeln und Einstellungen ersetzt. Tunnel: %d neu, %d ersetzt, %d unverändert.\n"),
         added, replaced, unchanged);
     if (hadCfg) Out(T(L"Die bisherige config.ini ist als config.ini.bak gesichert.\n"));
+    if (missing[0])
+        Warn(T(L"WARNUNG: Die Regeln verwenden Tunnel, die es auf diesem PC nicht gibt und die nicht in der Sicherung sind: %ls. Bitte importieren («wgas import» oder Seite «Tunnel» › Importieren) oder in den Regeln einen anderen Tunnel wählen.\n"),
+             missing);
     return failsafeOk && notified ? 0 : 1;
 }
 
@@ -3316,7 +3585,7 @@ int CmdRestore(const wchar_t* file, const Password& pw) {
     DWORD rawLen = 0;
     if (!ReadSmallFile(file, kBackupMaxFileBytes, false, raw, rawLen)) {
         const DWORD e = GetLastError();
-        if (e == ERROR_INVALID_DATA) Err(T(L"Fehler: %ls ist leer oder zu gross fuer eine Sicherung.\n"), file);
+        if (e == ERROR_INVALID_DATA) Err(T(L"Fehler: %ls ist leer oder zu gross für eine Sicherung.\n"), file);
         else PrintError(file, e);
         return 1;
     }
@@ -3327,18 +3596,30 @@ int CmdRestore(const wchar_t* file, const Password& pw) {
     LocalFree(raw);
     if (!dec) {
         if (de == ERROR_BAD_FORMAT) Err(T(L"Fehler: %ls ist keine WG-AutoSwitch-Sicherung (oder stammt aus einer neueren Version).\n"), file);
-        else if (de == ERROR_INVALID_PASSWORD) Err(T(L"Fehler: Falsches Passwort, oder die Sicherung ist beschaedigt bzw. wurde veraendert.\n"));
-        else PrintError(T(L"Sicherung entschluesseln"), de);
+        else if (de == ERROR_INVALID_PASSWORD) Err(T(L"Fehler: Falsches Passwort, oder die Sicherung ist beschädigt bzw. wurde verändert.\n"));
+        else PrintError(T(L"Sicherung entschlüsseln"), de);
         return 1;
     }
     static BackupEntry entries[kBackupMaxEntries];
     int n = 0;
     int rc = 1;
-    if (!BackupParse(plain, plainLen, entries, kBackupMaxEntries, n)) Err(T(L"Fehler: Der Inhalt der Sicherung ist ungueltig.\n"));
+    if (!BackupParse(plain, plainLen, entries, kBackupMaxEntries, n)) Err(T(L"Fehler: Der Inhalt der Sicherung ist ungültig.\n"));
     else rc = RestoreEntries(entries, n);
     SecureZeroMemory(entries, sizeof entries);
     BackupFreeBytes(plain, plainLen);
     return rc;
+}
+
+// Protokolliert eine Admin-Aktion im Ereignisprotokoll: Befehl, Argumente (Tunnel bzw. Datei), Ergebnis und
+// das ausfuehrende Konto. Laeuft auch ausserhalb des Dienstes: die Ereignisquelle legt "wgas install" an.
+void AuditAdmin(const wchar_t* cmd, int argc, const wchar_t* const* args, bool ok) {
+    wchar_t detail[768] = L"";
+    for (int i = 0; i < argc; ++i) Appendf(detail, _countof(detail), L" \"%ls\"", args[i]);
+    wchar_t user[257];   // UNLEN + 1
+    DWORD cch = static_cast<DWORD>(_countof(user));
+    if (!GetUserNameW(user, &cch)) StrCopy(user, _countof(user), L"?");
+    if (ok) Log(EVENTLOG_INFORMATION_TYPE, T(L"Admin-Aktion «%ls%ls» von %ls ausgeführt."), cmd, detail, user);
+    else Log(EVENTLOG_WARNING_TYPE, T(L"Admin-Aktion «%ls%ls» von %ls fehlgeschlagen."), cmd, detail, user);
 }
 
 // backup|restore: Passwort VOR der Admin-Sperre abfragen (Tippen haelt keine andere Admin-Aktion auf).
@@ -3352,6 +3633,7 @@ int DispatchBackup(bool backup, const wchar_t* file, const wchar_t* pwfile) {
         rc = backup ? CmdBackup(file, pw) : CmdRestore(file, pw);
         ReleaseMutex(lock);
         CloseHandle(lock);
+        AuditAdmin(backup ? L"backup" : L"restore", 1, &file, rc == 0);
     }
     SecureZeroMemory(&pw, sizeof pw);
     return rc;
@@ -3425,7 +3707,7 @@ bool RestartServiceAfterUpdate(SC_HANDLE svc, UpdateLog& log, bool stopAccepted)
         for (DWORD waited = 0;; waited += 100) {
             if (!QueryServiceStatus(svc, &ss)) { err = GetLastError(); break; }
             if (ss.dwCurrentState != SERVICE_START_PENDING) break;
-            if (waited >= 15000) { err = ERROR_TIMEOUT; break; }
+            if (waited >= kSvcWaitMs) { err = ERROR_TIMEOUT; break; }
             Sleep(100);
         }
         if (err == NO_ERROR) {
@@ -3490,11 +3772,9 @@ int CmdUpdate(const wchar_t* srcDir) {
     wchar_t sid[128] = L"";
     const bool haveSid = GetServiceSidString(sid, _countof(sid));
     wchar_t dataSddl[256];
-    const bool sddlOk = haveSid
-        ? FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", sid)
-        : FormatExact(dataSddl, _countof(dataSddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    const bool sddlOk = AdminSddl(true, haveSid ? sid : nullptr, dataSddl, _countof(dataSddl));
     if (!sddlOk || !CreateSecureDir(g_paths.dataDir, dataSddl) ||
-        !CreateSecureDir(staging, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
+        !CreateSecureDir(staging, kSddlAdminDir)) {
         PrintError(T(L"Dateirechte setzen"), GetLastError());
         return 1;
     }
@@ -3532,7 +3812,7 @@ int CmdUpdate(const wchar_t* srcDir) {
     BYTE* sums = nullptr;
     BYTE* sig = nullptr;
     DWORD sumsLen = 0, sigLen = 0;
-    bool verified = ReadSmallFile(staged[0], 64 * 1024, true, sums, sumsLen) &&
+    bool verified = ReadSmallFile(staged[0], kMaxSumsBytes, true, sums, sumsLen) &&
                     ReadSmallFile(staged[1], 1024, true, sig, sigLen) &&
                     VerifyReleaseSignature(sums, sumsLen, sig, sigLen);
     wchar_t want[80] = L"", actual[80] = L"";
@@ -3567,11 +3847,11 @@ int CmdUpdate(const wchar_t* srcDir) {
         if (svc) CloseServiceHandle(svc);
         if (scm) CloseServiceHandle(scm);
     };
-    // M25/M29: Steht der Dienst nicht sicher, keine Dateien anfassen.
+    // Steht der Dienst nicht sicher, keine Dateien anfassen.
     ulog.Line(L"Dienststeuerung: SCM %ls, Dienst %ls (Fehler %lu)", scm ? L"ok" : L"FEHLT", svc ? L"ok" : L"FEHLT",
               svc ? NO_ERROR : GetLastError());
     bool stopAccepted = false;
-    if (svc && !StopAndWait(svc, 15000, &stopAccepted)) {
+    if (svc && !StopAndWait(svc, kSvcWaitMs, &stopAccepted)) {
         const DWORD e = GetLastError();
         ulog.Line(L"Dienst anhalten fehlgeschlagen (Fehler %lu, Stopp angenommen: %ls)", e, stopAccepted ? L"ja" : L"nein");
         // Ein Stopp, der nur laenger dauert, endet trotzdem: Dienst danach wieder starten statt ihn aus zu lassen.
@@ -3615,7 +3895,7 @@ int CmdUpdate(const wchar_t* srcDir) {
             moved[i] = true;
         }
     }
-    // M25: Jeden Schritt der Rueckabwicklung pruefen; "wiederhergestellt" nur, wenn alles zurueck ist und der Dienst laeuft.
+    // Jeden Schritt der Rueckabwicklung pruefen; "wiederhergestellt" nur, wenn alles zurueck ist und der Dienst laeuft.
     auto rollback = [&]() -> bool {
         bool rbOk = true;
         ulog.Line(L"Rueckabwicklung");
@@ -3642,14 +3922,14 @@ int CmdUpdate(const wchar_t* srcDir) {
         if (restored)
             Err(T(L"Fehler: Dateien konnten nicht ersetzt werden (Fehler %lu); alte Version wiederhergestellt.\n"), replaceErr);
         else
-            Err(T(L"Fehler: Dateien konnten nicht ersetzt werden (Fehler %lu), und die alte Version liess sich nicht vollstaendig wiederherstellen. Bitte \"wgas install\" aus %ls als Administrator ausfuehren.\n"),
+            Err(T(L"Fehler: Dateien konnten nicht ersetzt werden (Fehler %lu), und die alte Version liess sich nicht vollständig wiederherstellen. Bitte «wgas install» aus %ls als Administrator ausführen.\n"),
                 replaceErr, g_paths.progDir);
         return 1;
     }
 
     // msiexec installiert das Paket still. WGAS_INAPP_UPDATE=1: Das Paket beendet die laufende
     // Oberflaeche nicht und richtet den Dienst mit "install /nolock" ein (diese Admin-Aktion haelt die
-    // Sperre M26 bereits). Das Protokoll bleibt im Datenordner (nur Admins/SYSTEM).
+    // systemweite Sperre bereits). Das Protokoll bleibt im Datenordner (nur Admins/SYSTEM).
     wchar_t sysDir[MAX_PATH], msiexec[MAX_PATH], log[MAX_PATH], cmd[MAX_PATH * 3 + 128];
     const UINT sn = GetSystemDirectoryW(sysDir, MAX_PATH);
     DWORD code = ERROR_FILENAME_EXCED_RANGE;
@@ -3678,7 +3958,7 @@ int CmdUpdate(const wchar_t* srcDir) {
         const bool restored = rollback();
         closeScm();
         if (restored) Err(T(L"Alte Version wiederhergestellt.\n"));
-        else Err(T(L"Fehler: Die alte Version liess sich nicht vollstaendig wiederherstellen. Bitte \"wgas install\" aus %ls als Administrator ausfuehren.\n"),
+        else Err(T(L"Fehler: Die alte Version liess sich nicht vollständig wiederherstellen. Bitte «wgas install» aus %ls als Administrator ausführen.\n"),
                  g_paths.progDir);
         return 1;
     }
@@ -3692,14 +3972,14 @@ int CmdUpdate(const wchar_t* srcDir) {
 
 int CmdStatus() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
-    if (!scm) { PrintError(T(L"Dienststeuerung oeffnen"), GetLastError()); return 1; }
+    if (!scm) { PrintError(T(L"Dienststeuerung öffnen"), GetLastError()); return 1; }
     SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_QUERY_STATUS);
     if (!svc) Out(T(L"Dienst          : nicht installiert\n"));
     else {
         SERVICE_STATUS ss;
         ZeroMemory(&ss, sizeof ss);
         QueryServiceStatus(svc, &ss);
-        Out(T(L"Dienst          : %ls\n"), ss.dwCurrentState == SERVICE_RUNNING ? T(L"laeuft")
+        Out(T(L"Dienst          : %ls\n"), ss.dwCurrentState == SERVICE_RUNNING ? T(L"läuft")
                                     : ss.dwCurrentState == SERVICE_STOPPED ? T(L"gestoppt") : T(L"wechselt Zustand"));
         CloseServiceHandle(svc);
     }
@@ -3710,20 +3990,20 @@ int CmdStatus() {
         CloseServiceHandle(scm);
         ZeroBytes(&sm, sizeof sm);
         ParseStatus(rsp, sm);
-        if (StrEq(sm.mode, L"paused")) {
+        if (StrEq(sm.mode, kModePaused)) {
             wchar_t t[32];
             FormatLocalTime(sm.pausedUntil, t, _countof(t));
             Out(T(L"Automatik       : pausiert bis %ls\n"), t);
-        } else if (StrEq(sm.mode, L"manual")) {
+        } else if (StrEq(sm.mode, kModeManual)) {
             if (sm.manualTunnel[0])
-                Out(T(L"Automatik       : manuell verbunden mit \"%ls\" bis zum naechsten Netzwechsel\n"), sm.manualTunnel);
+                Out(T(L"Automatik       : manuell verbunden mit «%ls» bis zum nächsten Netzwechsel\n"), sm.manualTunnel);
             else
-                Out(T(L"Automatik       : manuell getrennt bis zum naechsten Netzwechsel\n"));
+                Out(T(L"Automatik       : manuell getrennt bis zum nächsten Netzwechsel\n"));
         } else {
             Out(T(L"Automatik       : aktiv\n"));
         }
         if (sm.portalLoginLeft > 0)
-            Out(T(L"Portal-Anmeldung: aktiv, noch %d:%02d Min. - Tunnel aus, nur der Browser im Netz (beenden: wgas portal stop)\n"),
+            Out(T(L"Portal-Anmeldung: aktiv, noch %d:%02d Min. – Tunnel aus, nur der Browser im Netz (beenden: wgas portal stop)\n"),
                 sm.portalLoginLeft / 60, sm.portalLoginLeft % 60);
         if (!sm.cfgValid && sm.cfgErr[0]) Out(T(L"Konfiguration   : %ls\n"), sm.cfgErr);
         for (int i = 0; i < sm.nTun; ++i) {
@@ -3735,10 +4015,10 @@ int CmdStatus() {
                 : s == TState::Missing ? T(L"nicht installiert") : s == TState::Error ? L"?" : T(L"aus"),
                 isDef ? T(L"  (Standard)") : L"");
         }
-        if (!sm.tunListOk) Out(T(L"Hinweis: Die Liste der Tunnel-Dienste ist unvollstaendig.\n"));
+        if (!sm.tunListOk) Out(T(L"Hinweis: Die Liste der Tunnel-Dienste ist unvollständig.\n"));
         Out(T(L"\nAktuelle Netze:\n"));
         Snapshot snap;
-        snap.ok = sm.snapOk;   // L37: vom Dienst gemeldet statt aus dem Fail-safe-Kennzeichen geraten
+        snap.ok = sm.snapOk;   // vom Dienst gemeldet statt aus dem Fail-safe-Kennzeichen geraten
         snap.n = sm.nIf;
         for (int i = 0; i < sm.nIf; ++i) snap.ifs[i] = sm.ifs[i];
         PrintSnapshot(sm.cfgValid ? &sm.cfg : nullptr, snap, static_cast<Connectivity>(sm.conn));
@@ -3747,21 +4027,23 @@ int CmdStatus() {
             : sm.conflict ? T(L" (Regelkonflikt -> Standard)")
             : sm.captiveExpired ? T(L" (Captive-Portal-Wartezeit abgelaufen)") : L"");
         if (sm.fallbackActive)
-            Out(T(L"Ersatztunnel    : aktiv, weil \"%ls\" nicht antwortet (bis zum naechsten Netzwechsel)\n"), sm.fallbackFrom);
+            Out(T(L"Ersatztunnel    : aktiv, weil «%ls» nicht antwortet (bis zum nächsten Netzwechsel)\n"), sm.fallbackFrom);
         if (!sm.cfg.healthCheck)
-            Out(T(L"Ueberwachung    : aus\n"));
+            Out(T(L"Überwachung     : aus\n"));
         else if (sm.cfg.fallbackTunnel >= 0 && sm.cfg.fallbackTunnel < sm.cfg.tunnelCount)
-            Out(T(L"Ueberwachung    : an, Ersatztunnel \"%ls\"\n"), sm.cfg.tunnels[sm.cfg.fallbackTunnel]);
+            Out(T(L"Überwachung     : an, Ersatztunnel «%ls»\n"), sm.cfg.tunnels[sm.cfg.fallbackTunnel]);
         else
-            Out(T(L"Ueberwachung    : an\n"));
+            Out(T(L"Überwachung     : an\n"));
         if (sm.guardKnown) {
             const wchar_t* mode = sm.cfg.leakMode == LeakMode::Off ? T(L"aus")
                                 : sm.cfg.leakMode == LeakMode::Strict ? T(L"streng") : T(L"beim Umschalten");
             Out(T(L"Leak-Schutz     : %ls%ls\n"), mode,
-                sm.guardActive ? T(L" - Sperre aktiv: nur Tunnel, wireguard.exe, DHCP und DNS duerfen ins Netz") : L"");
+                sm.guardActive ? T(L" – Sperre aktiv: nur Tunnel, wireguard.exe, DHCP und DNS dürfen ins Netz") : L"");
+            if (sm.guardFailed)
+                Out(T(L"WARNUNG: Die Sperre liess sich nicht setzen – Datenverkehr ausserhalb des Tunnels wird nicht blockiert (Details im Ereignisprotokoll).\n"));
         }
         if (sm.portal && !sm.captive && !sm.captiveExpired && sm.portalLoginLeft == 0)
-            Out(T(L"Hinweis: Captive Portal erkannt. Zum Anmelden: wgas portal (oeffnet den Standardbrowser oder Edge, der Tunnel ist dabei kurz aus).\n"));
+            Out(T(L"Hinweis: Captive Portal erkannt. Zum Anmelden: wgas portal (öffnet den Standardbrowser oder Edge, der Tunnel ist dabei kurz aus).\n"));
         return 0;
     }
 
@@ -3769,7 +4051,7 @@ int CmdStatus() {
     const bool cfgOk = LoadConfig(g_paths.cfg, g_cfg, err, _countof(err));
     if (!cfgOk) Out(T(L"Konfiguration   : %ls\n"), err);
     if (!EnumTunnels(scm, cfgOk ? &g_cfg : nullptr, g_known))
-        Out(T(L"Hinweis: Die Liste der Tunnel-Dienste ist unvollstaendig.\n"));
+        Out(T(L"Hinweis: Die Liste der Tunnel-Dienste ist unvollständig.\n"));
     for (int i = 0; i < g_known.n; ++i) {
         const TState s = QueryTunnel(scm, g_known.names[i]);
         Out(L"Tunnel %-9ls: %ls%ls\n", g_known.names[i],
@@ -3799,7 +4081,7 @@ int CmdCheck() {
     const bool secure = ConfigIsSecure(g_paths, err, _countof(err));
     if (!secure) Warn(T(L"WARNUNG: %ls\n"), err);
     CheckEncoding(g_paths.cfg);
-    // M27/M30: "check" prueft nur - kein Fail-safe-Schreiben, keine Uebernahme.
+    // "check" prueft nur - kein Fail-safe-Schreiben, keine Uebernahme.
     const bool valid = ValidateConfig(g_paths.cfg, g_cfg) > 0;
 
     Out(T(L"\nAktuelle Netze:\n"));
@@ -3818,8 +4100,8 @@ int CmdCheck() {
 int PipeCommand(const wchar_t* req) {
     wchar_t rsp[1024];
     const DWORD e = PipeTransact(req, rsp, _countof(rsp));
-    if (e == ERROR_TIMEOUT) {   // M40/L55: Zeitlimit ist nicht "nicht erreichbar" - der Dienst schaltet evtl. noch
-        Err(T(L"Fehler: Der Dienst hat nicht rechtzeitig geantwortet; die Umschaltung laeuft eventuell noch. Ergebnis mit \"wgas status\" pruefen.\n"));
+    if (e == ERROR_TIMEOUT) {   // Zeitlimit ist nicht "nicht erreichbar" - der Dienst schaltet evtl. noch
+        Err(T(L"Fehler: Der Dienst hat nicht rechtzeitig geantwortet; die Umschaltung läuft eventuell noch. Ergebnis mit «wgas status» prüfen.\n"));
         return 1;
     }
     if (e != NO_ERROR) { PrintError(T(L"Dienst nicht erreichbar"), e); return 1; }
@@ -3838,7 +4120,7 @@ int CmdPortal(bool stop) {
     wchar_t rsp[1024];
     const DWORD e = PipeTransact(req, rsp, _countof(rsp));
     if (e == ERROR_TIMEOUT) {
-        Err(T(L"Fehler: Der Dienst hat nicht rechtzeitig geantwortet; die Umschaltung laeuft eventuell noch. Ergebnis mit \"wgas status\" pruefen.\n"));
+        Err(T(L"Fehler: Der Dienst hat nicht rechtzeitig geantwortet; die Umschaltung läuft eventuell noch. Ergebnis mit «wgas status» prüfen.\n"));
         return 1;
     }
     if (e != NO_ERROR) { PrintError(T(L"Dienst nicht erreichbar"), e); return 1; }
@@ -3853,18 +4135,18 @@ int CmdPortal(bool stop) {
         PipeTransact(L"portal\tstop", r2, _countof(r2));
         return 1;
     }
-    Out(T(L"Portal-Anmeldung laeuft: Der Tunnel ist aus, nur %ls erhaelt hoechstens 5 Minuten Netzzugang.\nNach erfolgreicher Anmeldung schaltet WG-AutoSwitch automatisch zurueck. Vorzeitig beenden: wgas portal stop\n"),
+    Out(T(L"Portal-Anmeldung läuft: Der Tunnel ist aus, nur %ls erhält höchstens 5 Minuten Netzzugang.\nNach erfolgreicher Anmeldung schaltet WG-AutoSwitch automatisch zurück. Vorzeitig beenden: wgas portal stop\n"),
         path);
     return 0;
 }
 
 int CmdReload() {
     if (!RequireAdmin()) return 1;
-    // M30: Eine als unsicher erkannte Datei wird weder "geheilt" noch uebernommen.
+    // Eine als unsicher erkannte Datei wird weder "geheilt" noch uebernommen.
     wchar_t err[512];
     if (!ConfigIsSecure(g_paths, err, _countof(err))) {
         Err(T(L"Fehler: %ls\n"), err);
-        Out(T(L"Nicht uebernommen - der Dienst arbeitet mit der bisherigen Konfiguration weiter.\n"));
+        Out(T(L"Nicht übernommen – der Dienst arbeitet mit der bisherigen Konfiguration weiter.\n"));
         return 1;
     }
     wchar_t sid[128];
@@ -3873,7 +4155,7 @@ int CmdReload() {
     PrepareAllTunnels(sid);   // meldet Probleme selbst als Warnung
     CheckEncoding(g_paths.cfg);
     if (ValidateConfig(g_paths.cfg, g_cfg) == 0) {
-        Out(T(L"Nicht uebernommen - der Dienst arbeitet mit der bisherigen Konfiguration weiter.\n"));
+        Out(T(L"Nicht übernommen – der Dienst arbeitet mit der bisherigen Konfiguration weiter.\n"));
         return 1;
     }
     const bool failsafeOk = CommitFailsafe(g_cfg);
@@ -3883,7 +4165,7 @@ int CmdReload() {
 
 void Usage() {
     Out(L"WG-AutoSwitch %ls\n\n", WGAS_VERSION_WSTR);
-    Out(T(L"Oberflaeche: wgas-gui.exe (Tray). Kommandozeile:\n  wgas install                 Dienst installieren und starten (Admin)\n  wgas uninstall [/purge]      Dienst entfernen; /purge auch Tunnel und Konfiguration (Admin)\n  wgas import <a.conf> [...]   Tunnel importieren (.conf, oder gesicherte .conf.dpapi) (Admin)\n  wgas remove <tunnel>         Tunnel entfernen (Admin)\n  wgas status                  Zustand, Netze und Soll-Zustand anzeigen\n  wgas check                   config.ini pruefen, Merkmale des Netzes zeigen (Admin)\n  wgas reload                  config.ini neu laden (Admin)\n  wgas connect <tunnel>        manuell verbinden (bis zum naechsten Netzwechsel)\n  wgas disconnect              manuell trennen (bis zum naechsten Netzwechsel)\n  wgas auto                    manuelle Wahl aufheben\n  wgas pause <minuten>         Automatik anhalten (0 = fortsetzen)\n  wgas portal [stop]           Portal-Anmeldung: Tunnel aus, nur der Browser kurz im Netz (max. 5 Min.)\n  wgas backup <datei>          Regeln, Einstellungen und Tunnel verschluesselt sichern (Admin)\n  wgas restore <datei>         Sicherung einspielen: Regeln/Einstellungen ersetzen, Tunnel ergaenzen (Admin)\n                               Passwort: Abfrage, oder /pwfile:<datei> (UTF-8, wird danach geloescht)\n  wgas version                 Version anzeigen\n\nKonfiguration: %ls\n"), g_paths.cfg);
+    Out(T(L"Oberfläche: wgas-gui.exe (Tray). Kommandozeile:\n  wgas install                 Dienst installieren und starten (Admin)\n  wgas uninstall [/purge] [/nofiles]  Dienst entfernen; /purge auch Tunnel und Konfiguration,\n                               /nofiles Programmdateien behalten (Admin)\n  wgas import <a.conf> [...]   Tunnel importieren (.conf, oder gesicherte .conf.dpapi) (Admin)\n  wgas remove <tunnel> [/force]  Tunnel entfernen; /force auch bei ungültiger config.ini (Admin)\n  wgas status                  Zustand, Netze und Soll-Zustand anzeigen\n  wgas check                   config.ini prüfen, Merkmale des Netzes zeigen (Admin)\n  wgas reload                  config.ini neu laden (Admin)\n  wgas connect <tunnel>        manuell verbinden (bis zum nächsten Netzwechsel)\n  wgas disconnect              manuell trennen (bis zum nächsten Netzwechsel)\n  wgas auto                    manuelle Wahl aufheben\n  wgas pause <minuten>         Automatik anhalten (0 = fortsetzen)\n  wgas resume                  Automatik fortsetzen\n  wgas portal [stop]           Portal-Anmeldung: Tunnel aus, nur der Browser kurz im Netz (max. 5 Min.)\n  wgas backup <datei>          Regeln, Einstellungen und Tunnel verschlüsselt sichern (Admin)\n  wgas restore <datei>         Sicherung einspielen: Regeln/Einstellungen ersetzen, Tunnel ergänzen (Admin)\n                               Passwort: Abfrage, oder /pwfile:<datei> (UTF-8, wird danach gelöscht)\n  wgas version                 Version anzeigen\n\nKonfiguration: %ls\n"), g_paths.cfg);
 }
 
 // Per Doppelklick gestartet? Dann gehoert die Konsole nur diesem Prozess.
@@ -3892,11 +4174,43 @@ bool OwnsConsole() {
     return GetConsoleProcessList(ids, 2) == 1;
 }
 
-// Aendernde Admin-Befehle; laufen unter der systemweiten Sperre (M26).
-int DispatchAdmin(int argc, wchar_t** argv) {
-    const wchar_t* cmd = argv[0];
-    if (StrIEq(cmd, L"install"))   return CmdInstall();
-    if (StrIEq(cmd, L"uninstall")) {
+// Aendernde Admin-Befehle; laufen unter der systemweiten Sperre. Eine Tabelle fuer Erkennung und
+// Ausfuehrung, damit ein Befehl nicht an einer Stelle fehlen und still etwas anderes ausfuehren kann.
+enum class AdminCmd { Install, Uninstall, Import, Remove, SetConfig, Update, Reload };
+struct AdminCmdInfo {
+    const wchar_t* name;
+    AdminCmd       id;
+    int            minArgs, maxArgs;   // Argumente nach dem Befehl; maxArgs -1 = beliebig viele
+    bool           audit;              // Ergebnis ins Ereignisprotokoll (wer hat was geaendert)
+};
+constexpr AdminCmdInfo kAdminCmds[] = {
+    { L"install",   AdminCmd::Install,   0, -1, true  },   // [/nolock]
+    { L"uninstall", AdminCmd::Uninstall, 0, -1, false },   // [/purge] [/nofiles]; entfernt die Ereignisquelle
+    { L"import",    AdminCmd::Import,    1, -1, true  },
+    { L"remove",    AdminCmd::Remove,    1,  2, true  },   // <tunnel> [/force]
+    { L"setconfig", AdminCmd::SetConfig, 1,  2, true  },   // <datei> [/force]
+    { L"update",    AdminCmd::Update,    1,  1, false },   // eigenes Protokoll update.log
+    { L"reload",    AdminCmd::Reload,    0, -1, false },
+};
+
+bool IsForceArg(const wchar_t* a) { return StrIEq(a, L"/force") || StrIEq(a, L"--force"); }
+
+// nullptr = kein Admin-Befehl bzw. falsche Argumente.
+const AdminCmdInfo* FindAdminCmd(int argc, wchar_t** argv) {
+    for (const AdminCmdInfo& c : kAdminCmds) {
+        if (!StrIEq(argv[0], c.name)) continue;
+        const int n = argc - 1;
+        if (n < c.minArgs || (c.maxArgs >= 0 && n > c.maxArgs)) return nullptr;
+        if ((c.id == AdminCmd::Remove || c.id == AdminCmd::SetConfig) && n == 2 && !IsForceArg(argv[2])) return nullptr;
+        return &c;
+    }
+    return nullptr;
+}
+
+int DispatchAdmin(const AdminCmdInfo& c, int argc, wchar_t** argv) {
+    switch (c.id) {
+    case AdminCmd::Install:   return CmdInstall();
+    case AdminCmd::Uninstall: {
         bool purge = false, keepFiles = false;
         for (int i = 1; i < argc; ++i) {
             if (StrIEq(argv[i], L"/purge") || StrIEq(argv[i], L"--purge")) purge = true;
@@ -3904,18 +4218,22 @@ int DispatchAdmin(int argc, wchar_t** argv) {
         }
         return CmdUninstall(purge, keepFiles);
     }
-    if (StrIEq(cmd, L"import"))    return CmdImport(argc - 1, argv + 1);
-    if (StrIEq(cmd, L"remove"))    return CmdRemove(argv[1]);
-    if (StrIEq(cmd, L"setconfig")) return CmdSetConfig(argv[1], argc == 3);
-    if (StrIEq(cmd, L"update"))    return CmdUpdate(argv[1]);
-    return CmdReload();
+    case AdminCmd::Import:    return CmdImport(argc - 1, argv + 1);
+    case AdminCmd::Remove:    return CmdRemove(argv[1], argc == 3);
+    case AdminCmd::SetConfig: return CmdSetConfig(argv[1], argc == 3);
+    case AdminCmd::Update:    return CmdUpdate(argv[1]);
+    case AdminCmd::Reload:    return CmdReload();
+    }
+    Err(T(L"Ungültiges Argument.\n"));
+    return 2;
 }
+
 
 int Dispatch(int argc, wchar_t** argv) {
     if (argc < 1) {
         Usage();
         if (!g_guiMode)
-            Out(T(L"\nTipp: Die Oberflaeche wgas-gui.exe erledigt alles per Mausklick.\nKommandozeile: Start > \"cmd\" > Rechtsklick \"Als Administrator ausfuehren\".\n"));
+            Out(T(L"\nTipp: Die Oberfläche wgas-gui.exe erledigt alles per Mausklick.\nKommandozeile: Start > «cmd» > Rechtsklick «Als Administrator ausführen».\n"));
         return 2;
     }
     const wchar_t* cmd = argv[0];
@@ -3927,22 +4245,18 @@ int Dispatch(int argc, wchar_t** argv) {
         }
         return DispatchBackup(StrIEq(cmd, L"backup"), argv[1], pwfile);
     }
-    const bool isAdminCmd =
-        StrIEq(cmd, L"install") || StrIEq(cmd, L"uninstall") || StrIEq(cmd, L"reload") ||
-        (StrIEq(cmd, L"import") && argc >= 2) || (StrIEq(cmd, L"remove") && argc == 2) ||
-        (StrIEq(cmd, L"setconfig") && (argc == 2 || (argc == 3 && (StrIEq(argv[2], L"/force") || StrIEq(argv[2], L"--force"))))) ||
-        (StrIEq(cmd, L"update") && argc == 2);
-    if (isAdminCmd) {
+    if (const AdminCmdInfo* admin = FindAdminCmd(argc, argv)) {
         if (!RequireAdmin()) return 1;
         // "install /nolock" nur aus CmdUpdate, das die Sperre bereits haelt.
-        const bool noLock = StrIEq(cmd, L"install") && argc >= 2 && StrIEq(argv[1], L"/nolock");
+        const bool noLock = admin->id == AdminCmd::Install && argc >= 2 && StrIEq(argv[1], L"/nolock");
         HANDLE lock = noLock ? nullptr : AcquireAdminLock();
         if (!noLock && !lock) return 1;
-        const int rc = DispatchAdmin(argc, argv);
+        const int rc = DispatchAdmin(*admin, argc, argv);
         if (lock) {
             ReleaseMutex(lock);
             CloseHandle(lock);
         }
+        if (admin->audit) AuditAdmin(admin->name, argc - 1, argv + 1, rc == 0);
         return rc;
     }
     if (StrIEq(cmd, L"version") || StrIEq(cmd, L"--version")) { Out(L"WG-AutoSwitch %ls\n", WGAS_VERSION_WSTR); return 0; }
@@ -3955,7 +4269,7 @@ int Dispatch(int argc, wchar_t** argv) {
     if ((StrIEq(cmd, L"connect") || StrIEq(cmd, L"pause")) && argc == 2) {
         wchar_t req[64];
         if (!FormatExact(req, _countof(req), L"%ls\t%ls", StrIEq(cmd, L"connect") ? L"connect" : L"pause", argv[1])) {
-            Err(T(L"Ungueltiges Argument.\n"));
+            Err(T(L"Ungültiges Argument.\n"));
             return 2;
         }
         return PipeCommand(req);
@@ -3977,14 +4291,14 @@ int wmain(int argc, wchar_t** argv) {
         _setmode(_fileno(stdout), _O_U16TEXT);
         _setmode(_fileno(stderr), _O_U16TEXT);
     }
-    if (!InitPaths(g_paths)) {
+    if (!InitPaths()) {
         Err(T(L"Umgebungsvariablen ProgramFiles/ProgramData fehlen.\n"));
         return 1;
     }
     const int rc = Dispatch(argc - first, argv + first);
 
     if (g_guiMode) {
-        // Aufruf aus der Oberflaeche: Meldungsfenster bei Fehlern oder Warnungen (Flags statt Textsuche, L6/M1).
+        // Aufruf aus der Oberflaeche: Meldungsfenster bei Fehlern oder Warnungen (Flags statt Textsuche).
         const bool failed = rc != 0 || g_hadError;
         if (failed || g_hadWarning)
             MessageBoxW(nullptr, g_guiOut[0] ? g_guiOut : T(L"Unbekannter Fehler."), L"WG-AutoSwitch",
@@ -4000,7 +4314,7 @@ int wmain(int argc, wchar_t** argv) {
             if (n > 0) WriteFile(so, utf8, static_cast<DWORD>(n), &written, nullptr);
         }
     } else if (OwnsConsole()) {
-        Out(T(L"\nTaste druecken zum Schliessen ..."));
+        Out(T(L"\nTaste drücken zum Schliessen …"));
         _getwch();
     }
     return rc;

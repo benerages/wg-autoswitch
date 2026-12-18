@@ -21,6 +21,7 @@
 #include <wlanapi.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <sal.h>      // _Printf_format_string_: /analyze prueft Formatzeichen gegen die Argumente
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -44,17 +45,40 @@ inline constexpr wchar_t kStateEvent1[]  = L"Global\\WgAutoSwitchState1";  // Pi
 inline constexpr wchar_t kAdminMutex[]   = L"Global\\WgAutoSwitchAdmin";   // serialisiert Admin-Aenderungen
 inline constexpr wchar_t kDpapiSuffix[]  = L".conf.dpapi";   // verschluesselte Tunneldatei (WireGuard-kompatibel)
 inline constexpr wchar_t kPlainSuffix[]  = L".conf";         // Klartext (nur Altbestand <= 1.5.2)
+inline constexpr wchar_t kUserKey[]      = L"Software\\WgAutoSwitch";                        // HKCU: Benutzereinstellungen (Sprache, Oberflaeche)
+inline constexpr wchar_t kRunKey[]       = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+inline constexpr wchar_t kRunValue[]     = L"WgAutoSwitchGui";                               // Autostart der Oberflaeche
 
 constexpr int      kMaxKnown         = 32;            // Tunnel-Dienste insgesamt (Konfiguration + installiert)
 constexpr DWORD    kPipeReqChars     = 512;           // Anfrage an den Dienst (Zeichen)
 constexpr DWORD    kPipeRspChars     = 32768;         // Antwort des Dienstes (Zeichen)
 constexpr LONGLONG kCaptiveTimeoutMs = 5LL * 60 * 1000; // max. Wartezeit auf Captive-Portal-Anmeldung (5 Min.)
-// M40: Zeitbudgets aufeinander abgestimmt. Ein Schaltvorgang des Dienstes: alle Stopps parallel mit
+// Zeitbudgets aufeinander abgestimmt. Ein Schaltvorgang des Dienstes: alle Stopps parallel mit
 // gemeinsamer Frist (kTunnelWaitMs) + Start (Rest-Stopp kTunnelWaitMs + Start kTunnelWaitMs) + Netzabfrage.
 // Eine Pipe-Anfrage kann hinter einem laufenden Schaltvorgang warten -> Client-Zeitlimit > 2 Budgets.
 constexpr DWORD    kTunnelWaitMs     = 10000;         // Warten auf STOPPED bzw. RUNNING je Phase
 constexpr DWORD    kSwitchBudgetMs   = 3 * kTunnelWaitMs + 10000;      // ein Schaltvorgang, schlimmster Fall
 constexpr DWORD    kPipeClientTimeoutMs = 2 * kSwitchBudgetMs + 10000; // 90 s: Warten auf Antwort bzw. freie Pipe
+// Warten auf STOPPED bzw. RUNNING des eigenen Dienstes (install, uninstall, update): Ein Stopp kann hinter einem
+// laufenden Schaltvorgang warten (bis kSwitchBudgetMs) plus Firewall- und Netzabfragen.
+constexpr DWORD    kSvcWaitMs        = kSwitchBudgetMs + 20000;        // 60 s
+
+// Groessengrenzen: je eine Stelle fuer Dienst, Kommandozeile und Oberflaeche.
+constexpr DWORD    kMaxConfigBytes     = 512 * 1024;  // config.ini (UTF-16): setconfig, Sicherung
+constexpr DWORD    kMaxTunnelBytes     = 64 * 1024;   // Tunnelkonfiguration (UTF-8): import, Editor, Sicherung
+constexpr DWORD    kMaxTunnelFileBytes = 256 * 1024;  // verschluesselte .conf.dpapi: Inhalt + DPAPI-Kopf und -Polsterung
+constexpr unsigned kDebounceMinMs      = 500;         // debounce_ms: erlaubter Bereich
+constexpr unsigned kDebounceMaxMs      = 10000;
+
+// ------------------------------------------------------------------ Dateirechte (SDDL)
+// Ordner (vererbend) bzw. einzelne Datei: nur SYSTEM und Administratoren; die Varianten mit %ls geben
+// zusaetzlich der Dienst-SID Lesezugriff (Datenordner, config.ini). Tunnel (private Schluessel) nie.
+inline constexpr wchar_t kSddlAdminDir[]         = L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+inline constexpr wchar_t kSddlAdminDirSvcRead[]  = L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)";
+inline constexpr wchar_t kSddlAdminFile[]        = L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
+inline constexpr wchar_t kSddlAdminFileSvcRead[] = L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;%ls)";
+// Admins, plus Lesen fuer den Dienst, wenn svcSid bekannt ist (nicht leer). dir: vererbend (Ordner).
+bool AdminSddl(bool dir, const wchar_t* svcSid, wchar_t* out, size_t cap);
 
 // ------------------------------------------------------------------ Pfade
 struct Paths {
@@ -66,13 +90,14 @@ struct Paths {
     wchar_t tunDir[MAX_PATH];
     wchar_t wgExe[MAX_PATH];      // offizielle WireGuard-Installation
 };
-extern Paths g_paths;
-bool InitPaths(Paths& p);
+// Nur lesbar; InitPaths fuellt die Pfade einmal beim Start.
+extern const Paths& g_paths;
+bool InitPaths();
 
 // ------------------------------------------------------------------ Text
-void FormatBuf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...);    // kuerzt bei Ueberlauf, nie Absturz
-bool FormatExact(wchar_t* buf, size_t cap, const wchar_t* fmt, ...);  // false bei Ueberlauf (fuer Pfade/Befehle)
-void Appendf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...);
+void FormatBuf(wchar_t* buf, size_t cap, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...);    // kuerzt bei Ueberlauf, nie Absturz
+bool FormatExact(wchar_t* buf, size_t cap, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...);  // false bei Ueberlauf (fuer Pfade/Befehle)
+void Appendf(wchar_t* buf, size_t cap, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...);
 void MacToStr(const unsigned char* m, wchar_t* out, size_t cap);
 void SanitizeField(const wchar_t* in, wchar_t* out, size_t cap);   // Tab/Zeilenumbruch -> '?'
 wchar_t* NextField(wchar_t*& p);                                    // Tab-getrennt, zerlegt in place
@@ -84,7 +109,6 @@ const wchar_t* TunnelLabel(const Config& c, int idx);
 bool FileExists(const wchar_t* path);
 ULONGLONG NowFileTime();
 void FormatLocalTime(ULONGLONG t, wchar_t* out, size_t cap);
-void FormatBytes(ULONG64 v, wchar_t* out, size_t cap);
 
 // ------------------------------------------------------------------ Registry
 bool RegWrite(const wchar_t* name, DWORD type, const void* data, DWORD bytes);
@@ -136,8 +160,6 @@ inline constexpr DWORD kBackupHeaderBytes     = 8 + 4 + kBackupSaltBytes + kBack
 inline constexpr DWORD kBackupMaxFileBytes    = 8u * 1024 * 1024;
 inline constexpr int   kBackupMaxEntries      = 1 + 2 * kMaxKnown;   // config.ini + Tunnel
 inline constexpr int   kBackupNameMax         = 64;                  // UTF-16-Zeichen
-inline constexpr DWORD kBackupMaxConfigBytes  = 512 * 1024;          // wie setconfig
-inline constexpr DWORD kBackupMaxTunnelBytes  = 64 * 1024;           // wie import
 inline constexpr int   kMinBackupPasswordChars = 8;
 enum BackupEntryType : BYTE { kBackupConfig = 1, kBackupTunnel = 2 };
 
@@ -186,7 +208,8 @@ struct Snapshot {
     int    n;
     IfInfo ifs[kMaxIfs];
 };
-bool CollectInterfaces(const Config* cfg, Snapshot& s);
+// resolveMac = false: Gateway-MAC nur aus dem Nachbar-Cache, keine (blockierende) ARP/ND-Aufloesung.
+bool CollectInterfaces(const Config* cfg, Snapshot& s, bool resolveMac = true);
 Connectivity QueryConnectivity();
 
 // ------------------------------------------------------------------ Tunnel-Dienste
@@ -224,6 +247,7 @@ bool ParseSha256Sums(const char* text, const wchar_t* fileName, wchar_t* hexOut,
 // Dateinamen im Release (Pruefsummen und deren Signatur).
 inline constexpr wchar_t kSumsName[] = L"SHA256SUMS.txt";
 inline constexpr wchar_t kSigName[]  = L"SHA256SUMS.txt.sig";
+inline constexpr DWORD   kMaxSumsBytes = 64 * 1024;   // Groessengrenze fuer SHA256SUMS.txt
 // SHA-256 einer Datei als 64 Kleinbuchstaben-Hexziffern.
 bool Sha256File(const wchar_t* path, wchar_t* hex, size_t cap);
 // Native Architektur des Geraets ("arm64" oder "x64"), auch wenn ein x64-Build emuliert laeuft.
@@ -252,6 +276,21 @@ wchar_t* HideTunnelKeys(const wchar_t* text, HiddenKeys& k);
 wchar_t* RestoreTunnelKeys(const wchar_t* text, const HiddenKeys& k, bool& unknown);
 
 // ------------------------------------------------------------------ Named Pipe (Client + Statusmodell)
+// Statusprotokoll (Zeile "V <major>"): Neue Zeilen und neue Felder am Zeilenende sind abwaertskompatibel (fehlende
+// Werte haben Voreinstellungen); erst eine inkompatible Aenderung erhoeht die Hauptversion. Meldet der Dienst eine
+// hoehere als diese, sperrt die Oberflaeche das Bearbeiten (sie koennte Werte falsch zurueckschreiben).
+constexpr unsigned kStatusProtoMajor = 2;
+// Modus des Dienstes (Statuszeile SVC)
+inline constexpr wchar_t kModeAuto[]   = L"auto";
+inline constexpr wchar_t kModePaused[] = L"paused";
+inline constexpr wchar_t kModeManual[] = L"manual";
+// Grund fuer das Ende der Portal-Anmeldung (Statuszeile PLEND)
+enum PortalEndReason : int {
+    kPortalEndInternet = 1,   // Internet erreicht
+    kPortalEndTimeout  = 2,   // Zeitlimit (5 Minuten)
+    kPortalEndCancel   = 3,   // abgebrochen
+    kPortalEndNetwork  = 4,   // Netzwechsel oder kein Netz
+};
 // Ereignisse der Tunnel-Ueberwachung (Statuszeile HEALTH <seq> <ereignis> <tunnel>).
 enum HealthEvent : int {
     kHealthRestarted = 1,   // Tunnel antwortete nicht und wurde neu gestartet
@@ -263,6 +302,7 @@ enum HealthEvent : int {
 // Ereignisse des Schutzes vor Datenlecks (Statuszeile GUARD <aktiv> <modus> <seq> <ereignis>).
 enum GuardEvent : int {
     kGuardUnprotected = 1,  // Tunnel lief nach 30 s Umschaltung noch nicht: Sperre aufgehoben
+    kGuardFailed      = 2,  // Sperre liess sich nicht setzen (WFP-Fehler, Tunnel-Adapter nicht gefunden): ohne Sperre
 };
 
 struct TunInfo {
@@ -274,6 +314,8 @@ struct TunInfo {
 struct StatusModel {
     bool      connected;    // Pipe erreichbar
     DWORD     err;
+    unsigned  protoMajor;   // Hauptversion des Statusprotokolls (V); 0 = nicht gesendet
+    bool      protoNewer;   // Dienst spricht ein neueres Protokoll als diese Oberflaeche: Bearbeiten gesperrt
     bool      installed;    // Dienst vorhanden
     wchar_t   mode[16];     // auto | paused | manual
     ULONGLONG pausedUntil;
@@ -288,7 +330,7 @@ struct StatusModel {
     bool      tunListOk;    // Liste der Tunnel-Dienste vollstaendig (TUNOK)
     int       portalLoginLeft;  // Portal-Anmeldung: Restsekunden, 0 = nicht aktiv (PLOGIN)
     unsigned  portalEndSeq;     // zaehlt jedes Ende der Portal-Anmeldung (PLEND)
-    int       portalEndReason;  // 1 Internet erreicht, 2 Zeitlimit, 3 abgebrochen, 4 Netzwechsel; 0 solange seq == 0
+    int       portalEndReason;  // PortalEndReason; 0 solange seq == 0
     unsigned  healthSeq;        // zaehlt Ereignisse der Tunnel-Ueberwachung (HEALTH)
     int       healthEvent;      // HealthEvent; 0 solange healthSeq == 0
     wchar_t   healthTunnel[kNameLen];   // betroffener Tunnel (bei 2: der Ersatztunnel)
@@ -296,6 +338,7 @@ struct StatusModel {
     wchar_t   fallbackFrom[kNameLen];   // ausgefallener Tunnel
     bool      guardKnown;       // Dienst sendet GUARD (sonst: aelterer Dienst ohne Schutz vor Datenlecks)
     bool      guardActive;      // Sperre (WFP-Filter) gerade aktiv
+    bool      guardFailed;      // Sperre waere noetig, liess sich aber nicht setzen (GUARD, 5. Feld)
     unsigned  guardSeq;         // zaehlt Ereignisse des Schutzes (GUARD)
     int       guardEvent;       // GuardEvent; 0 solange guardSeq == 0
     int       conn;
@@ -327,7 +370,7 @@ bool LaunchPortalBrowser(const wchar_t* path, DWORD& err);
 void ParseStatus(wchar_t* rsp, StatusModel& m);
 
 // Sendet eine Anfrage an den Dienst. Prueft, dass der Pipe-Server wirklich der
-// Dienst WgAutoSwitch ist (Schutz vor vorgetaeuschten Pipes). Zeitlimit 5 s.
+// Dienst WgAutoSwitch ist (Schutz vor vorgetaeuschten Pipes). Zeitlimit kPipeClientTimeoutMs.
 DWORD PipeTransact(const wchar_t* req, wchar_t* resp, DWORD respChars);
 
 } // namespace wgas

@@ -48,6 +48,8 @@ Configuration, rules and tunnels in `%ProgramData%\WgAutoSwitch` are kept.
 
 Installed from the ZIP without the installer: `& "$env:ProgramFiles\WgAutoSwitch\wgas.exe" uninstall` (add `/purge` to delete tunnels and rules). WireGuard for Windows itself stays installed either way.
 
+The uninstaller also removes the *Start with Windows* entry of the tray app, but only for the user who runs the uninstall (each user's entry is stored in their own profile). Other users who had turned it on keep an entry that points to the deleted program; Windows then shows it as an unknown app in *Settings › Apps › Startup* and starts nothing. They can turn it off there (or in Task Manager › Startup apps).
+
 ## Reinstalling WireGuard
 
 Uninstalling WireGuard removes its tunnel services. Your keys and rules are kept in `%ProgramData%\WgAutoSwitch` (tunnels as DPAPI-encrypted `<name>.conf.dpapi`). After reinstalling WireGuard, restore all tunnels from an elevated PowerShell, in one `wgas import` call:

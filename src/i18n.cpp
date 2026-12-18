@@ -7,7 +7,6 @@ namespace wgas {
 
 namespace {
 Lang g_lang = Lang::En;
-constexpr wchar_t kUserKey[] = L"Software\\WgAutoSwitch";
 wchar_t g_override[4];
 }
 
@@ -44,7 +43,7 @@ bool SetLanguageOverride(const wchar_t* code) {
     return ok;
 }
 
-// Lineare Suche: ~260 Eintraege, aufgerufen nur bei Ereignissen und Anzeige - kein Hotpath.
+// Lineare Suche ueber die ganze Tabelle, aufgerufen nur bei Ereignissen und Anzeige - kein Hotpath.
 const wchar_t* T(const wchar_t* key) {
     for (const TrEntry& e : kTrTable) {
         if (StrEq(e.key, key)) {

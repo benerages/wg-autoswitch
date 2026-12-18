@@ -14,18 +14,20 @@
 
 namespace wgas {
 
-Paths g_paths;
-
 namespace {
+Paths g_pathsStore;   // nur InitPaths schreibt; alle anderen lesen ueber g_paths
 constexpr wchar_t kTrustedInstallerSid[] =
     L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 }
+
+const Paths& g_paths = g_pathsStore;
 
 // =====================================================================================
 // Pfade und Text
 // =====================================================================================
 
-bool InitPaths(Paths& p) {
+bool InitPaths() {
+    Paths& p = g_pathsStore;
     wchar_t pf[MAX_PATH], pd[MAX_PATH];
     const DWORD a = ExpandEnvironmentStringsW(L"%ProgramFiles%", pf, MAX_PATH);
     const DWORD b = ExpandEnvironmentStringsW(L"%ProgramData%", pd, MAX_PATH);
@@ -41,7 +43,7 @@ bool InitPaths(Paths& p) {
            FormatExact(p.wgExe,   MAX_PATH, L"%ls\\WireGuard\\wireguard.exe", pf);
 }
 
-void FormatBuf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
+void FormatBuf(wchar_t* buf, size_t cap, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...) {
     if (!cap) return;
     buf[0] = 0;
     va_list ap;
@@ -50,7 +52,7 @@ void FormatBuf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
     va_end(ap);
 }
 
-bool FormatExact(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
+bool FormatExact(wchar_t* buf, size_t cap, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...) {
     if (!cap) return false;
     buf[0] = 0;
     va_list ap;
@@ -60,7 +62,7 @@ bool FormatExact(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
     return n >= 0;
 }
 
-void Appendf(wchar_t* buf, size_t cap, const wchar_t* fmt, ...) {
+void Appendf(wchar_t* buf, size_t cap, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...) {
     const size_t used = wcslen(buf);
     if (used + 1 >= cap) return;
     va_list ap;
@@ -110,7 +112,7 @@ const wchar_t* ConnName(Connectivity c) {
     switch (c) {
     case Connectivity::None:        return T(L"keine");
     case Connectivity::Local:       return T(L"nur lokal");
-    case Connectivity::Constrained: return T(L"eingeschraenkt (Captive Portal)");
+    case Connectivity::Constrained: return T(L"eingeschränkt (Captive Portal)");
     case Connectivity::Internet:    return L"Internet";
     default:                        return T(L"unbekannt");
     }
@@ -148,18 +150,11 @@ void FormatLocalTime(ULONGLONG t, wchar_t* out, size_t cap) {
         FormatBuf(out, cap, L"?");
         return;
     }
-    // L14: Uhrzeit nach dem Gebietsschema (12/24 h); Ersatz HH:MM.
+    // Uhrzeit nach dem Gebietsschema (12/24 h); Ersatz HH:MM.
     if (cap > 0 && cap <= 0x7FFFFFFF &&
         GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &loc, nullptr, out, static_cast<int>(cap)) > 0)
         return;
     FormatBuf(out, cap, L"%02d:%02d", static_cast<int>(loc.wHour), static_cast<int>(loc.wMinute));
-}
-
-void FormatBytes(ULONG64 v, wchar_t* out, size_t cap) {
-    if (v < 1024ull)                    FormatBuf(out, cap, L"%llu B", v);
-    else if (v < 1024ull * 1024)        FormatBuf(out, cap, L"%.1f KB", static_cast<double>(v) / 1024.0);
-    else if (v < 1024ull * 1024 * 1024) FormatBuf(out, cap, L"%.1f MB", static_cast<double>(v) / (1024.0 * 1024.0));
-    else                                FormatBuf(out, cap, L"%.2f GB", static_cast<double>(v) / (1024.0 * 1024.0 * 1024.0));
 }
 
 // =====================================================================================
@@ -250,17 +245,17 @@ bool CheckKeys(const wchar_t* sec, const wchar_t* secBuf, const wchar_t* const* 
         const int sp = SplitLine(p, key, 64, value);
         if (sp == 0) continue;
         if (sp < 0) {
-            FormatBuf(err, errCap, T(L"Ungueltige Zeile in [%ls] (erwartet: schluessel = wert)."), sec);
+            FormatBuf(err, errCap, T(L"Ungültige Zeile in [%ls] (erwartet: schluessel = wert)."), sec);
             return false;
         }
         int idx = -1;
         for (int i = 0; i < nAllowed; ++i) if (StrIEq(key, allowed[i])) { idx = i; break; }
         if (idx < 0) {
-            FormatBuf(err, errCap, T(L"Unbekannter Schluessel \"%ls\" in [%ls]."), key, sec);
+            FormatBuf(err, errCap, T(L"Unbekannter Schlüssel «%ls» in [%ls]."), key, sec);
             return false;
         }
         if (idx < static_cast<int>(_countof(seen)) && seen[idx]) {
-            FormatBuf(err, errCap, T(L"Doppelter Schluessel \"%ls\" in [%ls]."), key, sec);
+            FormatBuf(err, errCap, T(L"Doppelter Schlüssel «%ls» in [%ls]."), key, sec);
             return false;
         }
         if (idx < static_cast<int>(_countof(seen))) seen[idx] = true;
@@ -313,7 +308,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
         const DWORD e = GetLastError();
-        if (e == ERROR_ACCESS_DENIED) FormatBuf(err, errCap, T(L"Kein Lesezugriff auf %ls (als Administrator ausfuehren)."), fullPath);
+        if (e == ERROR_ACCESS_DENIED) FormatBuf(err, errCap, T(L"Kein Lesezugriff auf %ls (als Administrator ausführen)."), fullPath);
         else FormatBuf(err, errCap, T(L"%ls nicht gefunden (Fehler %lu)."), fullPath, e);
         return false;
     }
@@ -351,13 +346,13 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
     wchar_t v[kDnsLen];
     int r = ReadKey(secBuf, L"default_tunnel", v, kNameLen);
     if (r != 1 || !IsValidTunnelName(v)) {
-        FormatBuf(err, errCap, T(L"[general] default_tunnel fehlt oder ist ungueltig (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen, nicht \"none\")."));
+        FormatBuf(err, errCap, T(L"[general] default_tunnel fehlt oder ist ungültig (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen, nicht «none»)."));
         return done(false);
     }
     c.defaultTunnel = AddTunnel(c, v);
     if ((r = ReadKey(secBuf, L"debounce_ms", v, 16)) != 0) {
         unsigned ms = 0;
-        if (r < 0 || !ParseUInt(v, ms) || ms < 500 || ms > 10000) {
+        if (r < 0 || !ParseUInt(v, ms) || ms < kDebounceMinMs || ms > kDebounceMaxMs) {
             FormatBuf(err, errCap, T(L"[general] debounce_ms muss zwischen 500 und 10000 liegen."));
             return done(false);
         }
@@ -377,16 +372,16 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
         else if (r > 0 && StrIEq(v, L"off")) c.healthCheck = false;
         else { FormatBuf(err, errCap, T(L"[general] health_check: on oder off.")); return done(false); }
     }
-    // Ersatztunnel (B1): leer oder "none" = keiner. Ob er installiert ist, prueft wgas check (wie bei Regeln).
+    // Ersatztunnel: leer oder "none" = keiner. Ob er installiert ist, prueft wgas check (wie bei Regeln).
     if ((r = ReadKey(secBuf, L"fallback_tunnel", v, kNameLen)) != 0 && !(r > 0 && (!v[0] || StrIEq(v, L"none")))) {
         if (r < 0 || !IsValidTunnelName(v)) {
-            FormatBuf(err, errCap, T(L"[general] fallback_tunnel: ungueltiger Tunnelname (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen) oder none."));
+            FormatBuf(err, errCap, T(L"[general] fallback_tunnel: ungültiger Tunnelname (A-Z a-z 0-9 _ = + . -, max. 32 Zeichen) oder none."));
             return done(false);
         }
         c.fallbackTunnel = AddTunnel(c, v);
         if (c.fallbackTunnel < 0) { FormatBuf(err, errCap, T(L"Mehr als %d Tunnel."), kMaxTunnels); return done(false); }
     }
-    // Schutz vor Datenlecks (B2)
+    // Schutz vor Datenlecks
     if ((r = ReadKey(secBuf, L"leak_protection", v, 16)) != 0) {
         if (r > 0 && StrIEq(v, L"switching")) c.leakMode = LeakMode::Switching;
         else if (r > 0 && StrIEq(v, L"strict")) c.leakMode = LeakMode::Strict;
@@ -410,7 +405,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
             return done(false);
         }
         const wchar_t* rname = sec + 8;
-        if (!IsValidRuleName(rname)) { FormatBuf(err, errCap, T(L"Ungueltiger Regelname [%ls]."), sec); return done(false); }
+        if (!IsValidRuleName(rname)) { FormatBuf(err, errCap, T(L"Ungültiger Regelname [%ls]."), sec); return done(false); }
         for (int i = 0; i < c.ruleCount; ++i) {
             if (StrIEq(c.rules[i].name, rname)) {
                 FormatBuf(err, errCap, T(L"Doppelte Sektion [%ls]."), sec);
@@ -447,7 +442,7 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
         }
         r = ReadKey(secBuf, L"dns_suffix", v, kDnsLen);
         if (r < 0 || (r > 0 && v[0])) {
-            if (r < 0 || !IsValidDnsSuffix(v)) { FormatBuf(err, errCap, T(L"[%ls] dns_suffix ungueltig (A-Z a-z 0-9 . -)."), sec); return done(false); }
+            if (r < 0 || !IsValidDnsSuffix(v)) { FormatBuf(err, errCap, T(L"[%ls] dns_suffix ungültig (A-Z a-z 0-9 . -)."), sec); return done(false); }
             StrCopy(rule.dnsSuffix, kDnsLen, v);
             rule.hasDns = true;
         }
@@ -463,14 +458,14 @@ bool LoadConfig(const wchar_t* path, Config& c, wchar_t* err, size_t errCap) {
             return done(false);
         }
         if (!StrIEq(v, L"none")) {
-            if (!IsValidTunnelName(v)) { FormatBuf(err, errCap, T(L"[%ls] tunnel: ungueltiger Name."), sec); return done(false); }
+            if (!IsValidTunnelName(v)) { FormatBuf(err, errCap, T(L"[%ls] tunnel: ungültiger Name."), sec); return done(false); }
             rule.tunnel = AddTunnel(c, v);
             if (rule.tunnel < 0) { FormatBuf(err, errCap, T(L"Mehr als %d Tunnel."), kMaxTunnels); return done(false); }
         }
         if (!RuleStrongEnough(rule)) {
             FormatBuf(err, errCap,
                       rule.tunnel == kNoTunnel
-                          ? T(L"[%ls] tunnel = none braucht gateway_mac UND dns_suffix, ssid oder bssid (eine SSID allein ist faelschbar).")
+                          ? T(L"[%ls] tunnel = none braucht gateway_mac UND dns_suffix, ssid oder bssid (eine SSID allein ist fälschbar).")
                           : T(L"[%ls] braucht mindestens ein Merkmal (type, ssid, bssid, gateway_mac, dns_suffix)."),
                       sec);
             return done(false);
@@ -608,7 +603,7 @@ bool IsSecureObject(const wchar_t* path) {
 
 bool ConfigIsSecure(const Paths& p, wchar_t* err, size_t errCap) {
     if (!IsSecureObject(p.dataDir) || !IsSecureObject(p.cfg)) {
-        FormatBuf(err, errCap, T(L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren duerfen schreiben). Bitte Datei pruefen und ueber die Oberflaeche oder \"wgas setconfig\" neu uebernehmen."), p.cfg);
+        FormatBuf(err, errCap, T(L"Unsichere Dateirechte auf %ls (andere als SYSTEM/Administratoren dürfen schreiben). Bitte Datei prüfen und als Administrator mit «wgas setconfig <Datei>» neu übernehmen; das setzt auch die Rechte neu."), p.cfg);
         return false;
     }
     return true;
@@ -846,12 +841,11 @@ bool TunnelFilePath(const Paths& p, const wchar_t* name, bool dpapi, wchar_t* ou
 bool ReadTunnelConfig(const Paths& p, const wchar_t* name, BYTE*& out, DWORD& outLen) {
     out = nullptr;
     outLen = 0;
-    constexpr DWORD kMaxTunnelFile = 256 * 1024;
     wchar_t path[MAX_PATH];
     if (!TunnelFilePath(p, name, true, path, MAX_PATH)) return false;
     BYTE* enc = nullptr;
     DWORD encLen = 0;
-    if (ReadSmallFile(path, kMaxTunnelFile, true, enc, encLen)) {
+    if (ReadSmallFile(path, kMaxTunnelFileBytes, true, enc, encLen)) {
         const bool ok = UnprotectTunnelData(enc, encLen, name, out, outLen);
         const DWORD e = ok ? NO_ERROR : GetLastError();
         SecureZeroMemory(enc, encLen);
@@ -863,7 +857,7 @@ bool ReadTunnelConfig(const Paths& p, const wchar_t* name, BYTE*& out, DWORD& ou
     if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) { SetLastError(e); return false; }
     // Altbestand (<= 1.5.2): Klartext
     if (!TunnelFilePath(p, name, false, path, MAX_PATH)) return false;
-    if (ReadSmallFile(path, kMaxTunnelFile, true, out, outLen)) return true;
+    if (ReadSmallFile(path, kMaxTunnelBytes, true, out, outLen)) return true;
     e = GetLastError();
     SetLastError(e == ERROR_PATH_NOT_FOUND ? ERROR_FILE_NOT_FOUND : e);
     return false;
@@ -893,14 +887,18 @@ bool GetServiceSidString(wchar_t* out, size_t cap) {
 // Tunnelordner (private Schluessel): nur SYSTEM + Admins.
 bool SecureDataDir(const Paths& p, const wchar_t* svcSid) {
     wchar_t sddl[256];
-    if (!FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;%ls)", svcSid)) return false;
+    if (!svcSid || !svcSid[0] || !AdminSddl(true, svcSid, sddl, _countof(sddl))) return false;
     bool ok = ApplySddl(p.dataDir, sddl);
-    if (FileExists(p.cfg)) {
-        ok = FormatExact(sddl, _countof(sddl), L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;%ls)", svcSid) &&
-             ApplySddl(p.cfg, sddl) && ok;
-    }
-    ok = ApplySddl(p.tunDir, L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") && ok;
+    if (FileExists(p.cfg))
+        ok = AdminSddl(false, svcSid, sddl, _countof(sddl)) && ApplySddl(p.cfg, sddl) && ok;
+    ok = ApplySddl(p.tunDir, kSddlAdminDir) && ok;
     return ok;
+}
+
+bool AdminSddl(bool dir, const wchar_t* svcSid, wchar_t* out, size_t cap) {
+    if (svcSid && svcSid[0])
+        return FormatExact(out, cap, dir ? kSddlAdminDirSvcRead : kSddlAdminFileSvcRead, svcSid);
+    return FormatExact(out, cap, L"%ls", dir ? kSddlAdminDir : kSddlAdminFile);
 }
 
 // =====================================================================================
@@ -915,10 +913,10 @@ bool IsManagedAlias(const Config& c, const wchar_t* alias) {
     return false;
 }
 
-bool GatewayMac(const NET_LUID& luid, const SOCKADDR* sa, unsigned char mac[6]) {
+bool GatewayMac(const NET_LUID& luid, const SOCKADDR* sa, unsigned char mac[6], bool resolve) {
     if (!sa || (sa->sa_family != AF_INET && sa->sa_family != AF_INET6)) return false;
     MIB_IPNET_ROW2 row;
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    for (int attempt = 0; attempt < (resolve ? 2 : 1); ++attempt) {
         ZeroMemory(&row, sizeof row);
         row.InterfaceLuid = luid;
         if (sa->sa_family == AF_INET) row.Address.Ipv4 = *reinterpret_cast<const SOCKADDR_IN*>(sa);
@@ -952,8 +950,18 @@ void QueryWlan(HANDLE& wlan, const NET_LUID& luid, IfInfo& f) {
     if (ca->isState == wlan_interface_state_connected) {
         const DOT11_SSID& s = ca->wlanAssociationAttributes.dot11Ssid;
         const int len = static_cast<int>(s.uSSIDLength > 32 ? 32 : s.uSSIDLength);
-        const int n = len ? MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<LPCCH>(s.ucSSID), len, f.ssid, kSsidLen - 1) : 0;
-        if (n > 0) { f.ssid[n] = 0; f.hasSsid = true; }
+        const LPCCH raw = reinterpret_cast<LPCCH>(s.ucSSID);
+        // Nur gueltiges UTF-8 taugt zum Vergleich: ungueltige Bytes wuerden zu U+FFFD, sodass z. B. "Caf\xE9"
+        // und "Caf\xE8" gleich aussaehen. Dann nur eine Anzeige behalten (ssidLossy), hasSsid bleibt false.
+        int n = len ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw, len, f.ssid, kSsidLen - 1) : 0;
+        if (n > 0) {
+            f.ssid[n] = 0;
+            f.hasSsid = true;
+        } else if (len) {
+            n = MultiByteToWideChar(CP_UTF8, 0, raw, len, f.ssid, kSsidLen - 1);
+            f.ssid[n > 0 ? n : 0] = 0;
+            f.ssidLossy = n > 0;
+        }
         const unsigned char* b = ca->wlanAssociationAttributes.dot11Bssid;
         if (!MacIsZero(b)) { memcpy(f.bssid, b, 6); f.hasBssid = true; }
     }
@@ -962,7 +970,7 @@ void QueryWlan(HANDLE& wlan, const NET_LUID& luid, IfInfo& f) {
 
 } // namespace
 
-bool CollectInterfaces(const Config* cfg, Snapshot& s) {
+bool CollectInterfaces(const Config* cfg, Snapshot& s, bool resolveMac) {
     s.ok = false;
     s.n = 0;
     // Kein GAA_FLAG_SKIP_DNS_SERVER: damit bleibt DnsSuffix leer, wenn das Netz den Suffix nur per
@@ -986,7 +994,7 @@ bool CollectInterfaces(const Config* cfg, Snapshot& s) {
         if (a->OperStatus != IfOperStatusUp) continue;
         if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL) continue;
         if (!a->FirstGatewayAddress) continue;
-        if (a->Description && ContainsI(a->Description, L"WireGuard")) continue;  // F7
+        if (a->Description && ContainsI(a->Description, L"WireGuard")) continue;  // eigene Tunnel-Adapter sind kein Netz
         if (cfg && a->FriendlyName && IsManagedAlias(*cfg, a->FriendlyName)) continue;
 
         IfInfo& f = s.ifs[s.n];
@@ -1007,7 +1015,7 @@ bool CollectInterfaces(const Config* cfg, Snapshot& s) {
                 for (const IP_ADAPTER_GATEWAY_ADDRESS_LH* g = a->FirstGatewayAddress; g && !f.hasMac; g = g->Next) {
                     if (!g->Address.lpSockaddr) continue;
                     const bool isV4 = g->Address.lpSockaddr->sa_family == AF_INET;
-                    if ((pass == 0) == isV4) f.hasMac = GatewayMac(a->Luid, g->Address.lpSockaddr, f.gwMac);
+                    if ((pass == 0) == isV4) f.hasMac = GatewayMac(a->Luid, g->Address.lpSockaddr, f.gwMac, resolveMac);
                 }
             }
         }
@@ -1215,7 +1223,17 @@ DWORD ServiceProcessId() {
 // Named Pipe (Client + Statusmodell)
 // =====================================================================================
 
+namespace {
+// Aufzaehlungswerte aus der Statusantwort: unbekannte (neuerer Dienst, defekte Antwort) auf einen sicheren Wert.
+int StatusEnum(const wchar_t* s, int maxValid, int fallback) {
+    const int v = _wtoi(s);
+    return v >= 0 && v <= maxValid ? v : fallback;
+}
+} // namespace
+
 void ParseStatus(wchar_t* rsp, StatusModel& m) {
+    m.protoMajor = 0;   // sehr alte Dienste senden V nicht
+    m.protoNewer = false;
     m.nIf = m.nTun = 0;
     m.mode[0] = m.manualTunnel[0] = m.cfgErr[0] = m.target[0] = m.why[0] = m.svcVersion[0] = 0;
     m.pausedUntil = 0;
@@ -1228,7 +1246,7 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
     m.healthTunnel[0] = 0;
     m.fallbackActive = false;
     m.fallbackFrom[0] = 0;
-    m.guardKnown = m.guardActive = false;   // aeltere Dienste senden GUARD nicht
+    m.guardKnown = m.guardActive = m.guardFailed = false;   // aeltere Dienste senden GUARD nicht
     m.guardSeq = 0;
     m.guardEvent = 0;
     m.snapOk = m.tunListOk = true;   // aeltere Dienste senden SNAP/TUNOK nicht
@@ -1243,7 +1261,10 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
         *end = 0;
         wchar_t* p = line;
         const wchar_t* tag = NextField(p);
-        if (StrEq(tag, L"SEQ")) {
+        if (StrEq(tag, L"V")) {
+            m.protoMajor = static_cast<unsigned>(wcstoul(NextField(p), nullptr, 10));   // "2" oder "2.1": Hauptversion
+            m.protoNewer = m.protoMajor > kStatusProtoMajor;
+        } else if (StrEq(tag, L"SEQ")) {
             m.stateSeq = _wcstoui64(NextField(p), nullptr, 10);
         } else if (StrEq(tag, L"SVC")) {
             StrCopy(m.mode, _countof(m.mode), NextField(p));
@@ -1275,6 +1296,7 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
             if (mode >= 0 && mode <= 2) m.cfg.leakMode = static_cast<LeakMode>(mode);
             m.guardSeq = static_cast<unsigned>(wcstoul(NextField(p), nullptr, 10));
             m.guardEvent = _wtoi(NextField(p));
+            m.guardFailed = _wtoi(NextField(p)) == 1;   // fehlt bei aelteren Diensten: 0
         } else if (StrEq(tag, L"FALLBACK")) {
             m.fallbackActive = _wtoi(NextField(p)) == 1;
             StrCopy(m.fallbackFrom, _countof(m.fallbackFrom), NextField(p));
@@ -1290,7 +1312,7 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
             m.portalEndSeq = static_cast<unsigned>(wcstoul(NextField(p), nullptr, 10));
             m.portalEndReason = _wtoi(NextField(p));
         } else if (StrEq(tag, L"CONN")) {
-            m.conn = _wtoi(NextField(p));
+            m.conn = StatusEnum(NextField(p), static_cast<int>(Connectivity::Internet), static_cast<int>(Connectivity::Unknown));
         } else if (StrEq(tag, L"SNAP")) {
             m.snapOk = _wtoi(NextField(p)) == 1;
         } else if (StrEq(tag, L"PORTAL")) {
@@ -1304,7 +1326,7 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
         } else if (StrEq(tag, L"IF") && m.nIf < kMaxIfs) {
             IfInfo& f = m.ifs[m.nIf];
             ZeroBytes(&f, sizeof f);
-            f.kind = static_cast<IfKind>(_wtoi(NextField(p)));
+            f.kind = static_cast<IfKind>(StatusEnum(NextField(p), static_cast<int>(IfKind::Mobile), static_cast<int>(IfKind::Other)));
             StrCopy(f.alias, kAliasLen, NextField(p));
             f.hasMac = ParseMac(NextField(p), f.gwMac);
             StrCopy(f.dnsSuffix, kDnsLen, NextField(p));
@@ -1312,19 +1334,25 @@ void ParseStatus(wchar_t* rsp, StatusModel& m) {
             if (ssid[0]) { f.hasSsid = true; StrCopy(f.ssid, kSsidLen, ssid); }
             f.hasBssid = ParseMac(NextField(p), f.bssid);
             StrCopy(m.ifRule[m.nIf], kRuleLen, NextField(p));
+            // Optionales Feld (ab 1.9.0): WLAN-Name ohne gueltiges UTF-8, nur zur Anzeige.
+            const wchar_t* lossy = NextField(p);
+            if (!f.hasSsid && lossy[0]) { f.ssidLossy = true; StrCopy(f.ssid, kSsidLen, lossy); }
             ++m.nIf;
         } else if (StrEq(tag, L"TUN") && m.nTun < kMaxKnown) {
             TunInfo& t = m.tun[m.nTun++];
             StrCopy(t.name, kNameLen, NextField(p));
-            t.state = _wtoi(NextField(p));
+            t.state = StatusEnum(NextField(p), static_cast<int>(TState::Error), static_cast<int>(TState::Error));
             t.rx = _wcstoui64(NextField(p), nullptr, 10);
             t.tx = _wcstoui64(NextField(p), nullptr, 10);
         } else if (StrEq(tag, L"RULE") && m.cfg.ruleCount < kMaxRules) {
             Rule& r = m.cfg.rules[m.cfg.ruleCount];
             ZeroBytes(&r, sizeof r);
             StrCopy(r.name, kRuleLen, NextField(p));
-            const int kind = _wtoi(NextField(p));
-            if (kind >= 0) { r.hasKind = true; r.kind = static_cast<IfKind>(kind); }
+            const int kind = _wtoi(NextField(p));   // -1 = beliebig
+            if (kind >= 0) {
+                r.hasKind = true;
+                r.kind = kind <= static_cast<int>(IfKind::Mobile) ? static_cast<IfKind>(kind) : IfKind::Other;
+            }
             const wchar_t* ssid = NextField(p);
             if (ssid[0]) { r.hasSsid = true; StrCopy(r.ssid, kSsidLen, ssid); }
             r.hasBssid = ParseMac(NextField(p), r.bssid);
@@ -1347,7 +1375,7 @@ DWORD PipeTransact(const wchar_t* req, wchar_t* resp, DWORD respChars) {
     if (!pid) return ERROR_SERVICE_NOT_ACTIVE;
 
     HANDLE h = INVALID_HANDLE_VALUE;
-    const ULONGLONG busyDeadline = GetTickCount64() + kPipeClientTimeoutMs;   // M40: eine Frist fuer alle Versuche
+    const ULONGLONG busyDeadline = GetTickCount64() + kPipeClientTimeoutMs;   // eine Frist fuer alle Versuche
     for (int attempt = 0; attempt < 2; ++attempt) {
         // SECURITY_IDENTIFICATION: ein fremder Server koennte uns hoechstens identifizieren, nicht imitieren.
         h = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
@@ -1380,7 +1408,7 @@ DWORD PipeTransact(const wchar_t* req, wchar_t* resp, DWORD respChars) {
     if (!TransactNamedPipe(h, const_cast<wchar_t*>(req), reqBytes, resp, static_cast<DWORD>((respChars - 1) * sizeof(wchar_t)), &n, &ov)) {
         e = GetLastError();
         if (e == ERROR_IO_PENDING) {
-            if (WaitForSingleObject(ov.hEvent, kPipeClientTimeoutMs) == WAIT_OBJECT_0) {   // M40
+            if (WaitForSingleObject(ov.hEvent, kPipeClientTimeoutMs) == WAIT_OBJECT_0) {   // Client-Zeitlimit, siehe Zeitbudgets in common.h
                 e = GetOverlappedResult(h, &ov, &n, FALSE) ? NO_ERROR : GetLastError();
             } else {
                 CancelIo(h);
@@ -1616,7 +1644,7 @@ NTSTATUS AesGcm(bool encrypt, const BYTE* key, const BYTE* nonce, const BYTE* aa
 
 bool BackupAddEntry(BackupBuf& b, BYTE type, const wchar_t* name, const BYTE* data, DWORD dataLen) {
     const int nameLen = name ? StrLen(name) : 0;
-    const DWORD maxData = type == kBackupConfig ? kBackupMaxConfigBytes : kBackupMaxTunnelBytes;
+    const DWORD maxData = type == kBackupConfig ? kMaxConfigBytes : kMaxTunnelBytes;
     if ((type != kBackupConfig && type != kBackupTunnel) || nameLen <= 0 || nameLen > kBackupNameMax || !data ||
         dataLen == 0 || dataLen > maxData || (type == kBackupTunnel && !IsValidTunnelName(name)) ||
         (b.len && GetU32(b.p) >= static_cast<DWORD>(kBackupMaxEntries))) {
@@ -1684,9 +1712,9 @@ bool BackupParse(const BYTE* plain, DWORD len, BackupEntry* out, int cap, int& c
         pos += e.len;
         if (static_cast<unsigned>(StrLen(e.name)) != nameLen || e.len == 0) { ok = false; break; }   // kein NUL im Namen
         if (e.type == kBackupConfig) {
-            ok = ++configs == 1 && e.len <= kBackupMaxConfigBytes;
+            ok = ++configs == 1 && e.len <= kMaxConfigBytes;
         } else if (e.type == kBackupTunnel) {
-            ok = IsValidTunnelName(e.name) && e.len <= kBackupMaxTunnelBytes;
+            ok = IsValidTunnelName(e.name) && e.len <= kMaxTunnelBytes;
             for (DWORD j = 0; j < i && ok; ++j)
                 if (out[j].type == kBackupTunnel && StrIEq(out[j].name, e.name)) ok = false;
         } else {
@@ -1866,6 +1894,14 @@ void AppendN(wchar_t* out, size_t cap, size_t& o, const wchar_t* src, size_t n) 
 
 } // namespace
 
+// Anzahl Zeilen (fuer die Puffergroesse beim Ein-/Ausblenden der Schluessel).
+static size_t ConfLineCount(const wchar_t* text) {
+    size_t n = 1;
+    for (const wchar_t* q = text; *q; ++q)
+        if (*q == L'\n') ++n;
+    return n;
+}
+
 // Ersetzt PrivateKey und die PresharedKeys (nur bei Peers mit PublicKey) durch "(hidden)" und merkt sich die
 // Werte. Rueckgabe: neuer Text (HeapAlloc) oder nullptr.
 wchar_t* HideTunnelKeys(const wchar_t* text, HiddenKeys& k) {
@@ -1880,7 +1916,9 @@ wchar_t* HideTunnelKeys(const wchar_t* text, HiddenKeys& k) {
             if (section + 1 > k.nPeers) k.nPeers = section + 1;
         }
     });
-    const size_t cap = wcslen(text) + 64 * 8 + 1;
+    // Jede Zeile kann hoechstens einen Schluessel enthalten: Platz fuer "(hidden)" je Zeile reicht immer
+    // (frueher fest 512 Zeichen Reserve: viele kurze Schluessel wurden still abgeschnitten).
+    const size_t cap = wcslen(text) + ConfLineCount(text) * _countof(kHiddenKey) + 1;
     wchar_t* out = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, cap * sizeof(wchar_t)));
     if (!out) return nullptr;
     size_t o = 0;
@@ -1915,7 +1953,7 @@ wchar_t* RestoreTunnelKeys(const wchar_t* text, const HiddenKeys& k, bool& unkno
             l.valLen > 0 && l.valLen < kHiddenKeyChars)
             StrCopy(pubs[section], static_cast<size_t>(l.valLen) + 1, l.val);
     });
-    const size_t cap = wcslen(text) + static_cast<size_t>(kHiddenMaxPeers + 1) * kHiddenKeyChars + 1;
+    const size_t cap = wcslen(text) + ConfLineCount(text) * kHiddenKeyChars + 1;   // je Zeile hoechstens ein Schluessel
     wchar_t* out = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, cap * sizeof(wchar_t)));
     if (!out) return nullptr;
     size_t o = 0;

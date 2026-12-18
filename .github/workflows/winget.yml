@@ -3,7 +3,10 @@
 # Voraussetzungen (einmalig):
 #   * Das Paket benerages.WgAutoSwitch ist bereits in winget-pkgs aufgenommen (erste Einreichung von Hand).
 #   * Fork von microsoft/winget-pkgs unter dem Konto des Repository-Besitzers.
-#   * Secret WINGET_TOKEN: GitHub-Token (classic) mit dem Recht "public_repo".
+#   * Secret WINGET_TOKEN: GitHub-Token (classic) mit dem Recht "public_repo" (winget-releaser verlangt ein
+#     klassisches Token). Ein solches Token gilt fuer ALLE oeffentlichen Repositories seines Kontos: deshalb
+#     von einem eigenen Bot-Konto ohne Rechte an diesem Repository (Fork von winget-pkgs unter dem Bot-Konto),
+#     nicht vom Konto des Besitzers. Siehe docs/building.md, Abschnitt zu Secrets.
 # Ohne WINGET_TOKEN wird der Schritt uebersprungen.
 
 name: winget

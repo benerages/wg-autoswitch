@@ -26,7 +26,7 @@ constexpr int kNoTunnel   = -1;   // "kein Tunnel"
 
 enum class IfKind : unsigned char { Other, Ethernet, Wifi, Mobile };
 enum class Connectivity : unsigned char { Unknown, None, Local, Constrained, Internet };
-// Schutz vor Datenlecks (B2), Werte wie in der Statuszeile GUARD: 0 aus, 1 beim Umschalten, 2 streng
+// Schutz vor Datenlecks, Werte wie in der Statuszeile GUARD: 0 aus, 1 beim Umschalten, 2 streng
 enum class LeakMode : unsigned char { Off = 0, Switching = 1, Strict = 2 };
 
 // Bewusst ohne Default-Member-Initialisierer: globale Instanzen landen so in .bss
@@ -37,6 +37,9 @@ struct IfInfo {
     unsigned char gwMac[6];
     bool          hasSsid;
     wchar_t       ssid[kSsidLen];
+    // SSID ist kein gueltiges UTF-8: ssid enthaelt dann nur eine Anzeige mit Ersatzzeichen, hasSsid bleibt
+    // false. Verschiedene Netze koennten sonst dieselbe Anzeige ergeben - nie fuer Vergleiche oder Regeln.
+    bool          ssidLossy;
     bool          hasBssid;              // MAC des WLAN-Access-Points
     unsigned char bssid[6];
     wchar_t       dnsSuffix[kDnsLen];
@@ -345,10 +348,10 @@ inline unsigned long long NetFingerprint(const IfInfo* ifs, int n) {
     return acc;
 }
 
-// Kernentscheid (F2-F5, Captive Portal).
-//   stateKnown = false  -> Netzwerk- oder Konfigurationszustand unklar -> Fail-safe (F4)
-//   n == 0              -> kein Netz -> Tunnel aus (F3), ausser no_network = on
-//   mehrere Schnittstellen (F5): Tunnel nur aus, wenn ALLE ein "none" ergeben.
+// Kernentscheid (Regeln, Fail-safe, mehrere Schnittstellen, Captive Portal).
+//   stateKnown = false  -> Netzwerk- oder Konfigurationszustand unklar -> Fail-safe
+//   n == 0              -> kein Netz -> Tunnel aus, ausser no_network = on
+//   mehrere Schnittstellen: Tunnel nur aus, wenn ALLE ein "none" ergeben.
 //     Verlangen Schnittstellen verschiedene Tunnel -> Standardtunnel (Konflikt = Fail-safe).
 //   captiveExpired = true -> die begrenzte Wartezeit auf die Portal-Anmeldung ist in dieser
 //     Episode abgelaufen (siehe CaptiveEpisode): Tunnel wird nicht mehr zurueckgehalten.
@@ -422,7 +425,7 @@ inline unsigned long long CaptiveRemaining(CaptiveEpisode& e, bool hold, unsigne
     return elapsed >= timeoutMs ? 1 : timeoutMs - elapsed;
 }
 
-// ------------------------------------------------------------ Toter Tunnel (B1)
+// ------------------------------------------------------------ Toter Tunnel
 //
 // Der Dienst liest alle kHealthTickMs die Zaehler des Tunnel-Adapters (Bytes empfangen/gesendet).
 // "Tot" heisst: seit mindestens kHealthDeadMs kommt nichts mehr an (rx unveraendert), obwohl in dieser
@@ -537,7 +540,7 @@ inline unsigned long long HealthBackoffMs(int fails) {
     return stage <= 1 ? 60000ull : stage == 2 ? 300000ull : 900000ull;
 }
 
-// ------------------------------------------------------------ Schutz vor Datenlecks (B2)
+// ------------------------------------------------------------ Schutz vor Datenlecks
 //
 // Ein WFP-Filtersatz ("Guard") sperrt in nicht vertrauten Netzen allen Verkehr ausser Infrastruktur
 // (Loopback, DHCP, DNS zum Netz, IPv6-Nachbarerkennung), wireguard.exe und dem laufenden Tunnel-Adapter.
@@ -588,7 +591,7 @@ inline bool GuardBeginSwitch(LeakMode mode, bool wantTunnel, bool untrusted, boo
     return mode == LeakMode::Switching && wantTunnel && untrusted && !tunnelUp && !paused && !portal && !cappedHere;
 }
 
-// ------------------------------------------------------------ Hinweis bei Tunnelwechsel (B4, nur Oberflaeche)
+// ------------------------------------------------------------ Hinweis bei Tunnelwechsel (nur Oberflaeche)
 //
 // Die Oberflaeche meldet per Sprechblase, wenn die Automatik den Soll-Tunnel (Statuszeile TARGET) wechselt.
 // Kein Hinweis fuer den ersten Stand nach dem Start bzw. nach dem (Wieder-)Verbinden mit dem Dienst, fuer
@@ -688,7 +691,7 @@ inline SwitchReason SwitchNoteReason(const Config& c, const wchar_t (*ifRule)[kR
     return ifIdx >= 0 ? SwitchReason::OffTrusted : SwitchReason::OffUnknown;
 }
 
-// ------------------------------------------------------------ Standorthinweis (B5, nur Oberflaeche)
+// ------------------------------------------------------------ Standorthinweis (nur Oberflaeche)
 //
 // Ohne Standortzugriff liefert Windows 11 24H2+ fuer WLAN weder SSID noch BSSID. Die Statusliste enthaelt nur
 // Schnittstellen, die verbunden sind (Betriebszustand "up" mit Standard-Gateway). Eine WLAN-Schnittstelle dort
