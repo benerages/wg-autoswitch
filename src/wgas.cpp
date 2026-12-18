@@ -1353,8 +1353,9 @@ bool PipeCreate() {
     g_pipe.h = CreateNamedPipeW(kPipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
                                 kPipeRspChars * sizeof(wchar_t), kPipeReqChars * sizeof(wchar_t), 0, &sa);
+    const DWORD err = g_pipe.h == INVALID_HANDLE_VALUE ? GetLastError() : NO_ERROR;
     LocalFree(sa.lpSecurityDescriptor);
-    if (g_pipe.h == INVALID_HANDLE_VALUE) return false;
+    if (g_pipe.h == INVALID_HANDLE_VALUE) { SetLastError(err); return false; }
     PipeListen();
     return true;
 }
@@ -4038,6 +4039,8 @@ int CmdStatus() {
                                 : sm.cfg.leakMode == LeakMode::Strict ? T(L"streng") : T(L"beim Umschalten");
             Out(T(L"Leak-Schutz     : %ls%ls\n"), mode,
                 sm.guardActive ? T(L" – Sperre aktiv: nur Tunnel, wireguard.exe, DHCP und DNS dürfen ins Netz") : L"");
+            if (sm.guardFailed)
+                Out(T(L"WARNUNG: Die Sperre liess sich nicht setzen – Datenverkehr ausserhalb des Tunnels wird nicht blockiert (Details im Ereignisprotokoll).\n"));
         }
         if (sm.portal && !sm.captive && !sm.captiveExpired && sm.portalLoginLeft == 0)
             Out(T(L"Hinweis: Captive Portal erkannt. Zum Anmelden: wgas portal (öffnet den Standardbrowser oder Edge, der Tunnel ist dabei kurz aus).\n"));

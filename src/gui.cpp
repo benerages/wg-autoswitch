@@ -3631,7 +3631,9 @@ int TrustCandidate(const wchar_t** why) {
     if (!g_m.connected || g_m.nIf <= 0) return -1;
     // Wie im Hauptfenster: nicht anbieten, was AddRule ohnehin ablehnt (auch im Flyout).
     if (EditLocked()) {
-        if (why) *why = g_applyPending ? T(L"Änderungen werden gerade übernommen") : T(L"Bearbeiten ist gesperrt (config.ini ungültig)");
+        if (why) *why = g_applyPending ? T(L"Änderungen werden gerade übernommen")
+                      : g_m.protoNewer ? T(L"der Dienst ist neuer als diese Oberfläche – bitte die Oberfläche neu starten")
+                                       : T(L"Bearbeiten ist gesperrt (config.ini ungültig)");
         return -1;
     }
     if (g_edit.ruleCount >= kMaxRules) {
@@ -3747,6 +3749,7 @@ void ShowMain() {
     HideFlyout();
     UpdateUi();   // war das Fenster verborgen, wurde die Anzeige nicht nachgefuehrt
     ShowWindow(g_main, SW_SHOWNORMAL);
+    GrowToMinHeight();   // Textgroesse kann sich geaendert haben, waehrend das Fenster verborgen war
     SetForegroundWindow(g_main);
     g_iconic = false;
     Refresh();

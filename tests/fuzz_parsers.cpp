@@ -65,7 +65,7 @@ void FuzzBackup(const uint8_t* d, size_t n) {
             FUZZ_ASSERT(Terminated(e[i].name) && e[i].name[0] != 0);
             FUZZ_ASSERT(e[i].len > 0 && e[i].data >= b && e[i].data + e[i].len <= b + n);
             if (e[i].type == kBackupConfig) ++configs;
-            else FUZZ_ASSERT(IsValidTunnelName(e[i].name) && e[i].len <= kBackupMaxTunnelBytes);
+            else FUZZ_ASSERT(IsValidTunnelName(e[i].name) && e[i].len <= kMaxTunnelBytes);
         }
         FUZZ_ASSERT(configs == 1);
     }
@@ -135,8 +135,10 @@ void FuzzFields(const uint8_t* d, size_t n) {
     if (!w) return;
     const wchar_t* end = w + wcslen(w);
     wchar_t* p = w;
-    for (int i = 0; i < 100000 && *p; ++i) {
+    while (*p) {
+        wchar_t* const before = p;
         wchar_t* f = NextField(p);
+        FUZZ_ASSERT(p > before);   // jedes Feld kommt voran (sonst Endlosschleife)
         FUZZ_ASSERT(f >= w && p <= end);
         wchar_t clean[32];
         SanitizeField(f, clean, _countof(clean));

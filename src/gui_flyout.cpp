@@ -607,7 +607,7 @@ void BuildFlyState(FlyState& s) {
             StrCopy(s.netTitle, _countof(s.netTitle), T(L"Kein Netz verbunden"));
         } else {
             const IfInfo& f = g_m.ifs[0];
-            StrCopy(s.netTitle, _countof(s.netTitle), f.hasSsid ? f.ssid : f.alias);
+            StrCopy(s.netTitle, _countof(s.netTitle), f.hasSsid || f.ssidLossy ? f.ssid : f.alias);
             if (!rule[0] && !s.trustOk && why[0]) {
                 FormatBuf(s.netSub, _countof(s.netSub), T(L"Nicht als vertraut speicherbar: %ls"), why);
             } else {

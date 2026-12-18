@@ -44,7 +44,9 @@ constexpr UINT8  kProtoTcp = 6, kProtoUdp = 17, kProtoIcmpV6 = 58;
 // Benutzer fuer die Freigabe von wireguard.exe: nur der Tunneldienst (LocalSystem), wie der Kill-Switch von
 // wireguard-windows (permitWireGuardService). wireguard.exe ist auch die Oberflaeche, die jeder Benutzer starten
 // kann - eine Freigabe nur nach Programmdatei liesse jedes Programm des Benutzers ueber sie ins Netz.
-constexpr wchar_t kSystemOnlySddl[] = L"O:SYD:(A;;GA;;;SY)";
+// WFP prueft die Bedingung mit dem Recht FWP_ACTRL_MATCH_FILTER (0x1, in SDDL "CC"); wireguard-windows gewaehrt
+// genau dieses Recht. GENERIC_ALL im ACE wuerde nicht abgebildet und passte dann nie.
+constexpr wchar_t kSystemOnlySddl[] = L"O:SYD:(A;;CC;;;SY)";
 // FWPM_ACTRL_*: ADD 0x1, ADD_LINK 0x2, BEGIN_READ_TXN 0x4, BEGIN_WRITE_TXN 0x8, OPEN 0x40
 constexpr DWORD kServiceWfpRights = 0x00000001 | 0x00000002 | 0x00000004 | 0x00000008 | 0x00000040;
 constexpr DWORD kLayerRights      = 0x00000002 | 0x00000040;   // ADD_LINK | OPEN
@@ -149,7 +151,7 @@ DWORD MakeSelfUserSd(UserSd& u) {
     LPWSTR sid = nullptr;
     if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf)->User.Sid, &sid)) return GetLastError();
     wchar_t sddl[256];
-    e = FormatExact(sddl, _countof(sddl), L"O:SYD:(A;;GA;;;%ls)", sid) ? MakeUserSd(sddl, u) : ERROR_INSUFFICIENT_BUFFER;
+    e = FormatExact(sddl, _countof(sddl), L"O:SYD:(A;;CC;;;%ls)", sid) ? MakeUserSd(sddl, u) : ERROR_INSUFFICIENT_BUFFER;
     LocalFree(sid);
     return e;
 }

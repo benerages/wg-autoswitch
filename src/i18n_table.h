@@ -1870,6 +1870,13 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Status-Pipe nicht verfügbar (Fehler %lu); Oberfläche ohne Verbindung. Neuer Versuch alle 10 s.",
       nullptr,
       L"Status pipe not available (error %lu); the app cannot connect. Retrying every 10 s." },
+    // --- 1.9.0 Nachtrag: Befunde aus dem Review des Branches ---
+    { L"der Dienst ist neuer als diese Oberfläche – bitte die Oberfläche neu starten",
+      nullptr,
+      L"the service is newer than this app – please restart the app" },
+    { L"WARNUNG: Die Sperre liess sich nicht setzen – Datenverkehr ausserhalb des Tunnels wird nicht blockiert (Details im Ereignisprotokoll).\n",
+      nullptr,
+      L"WARNING: The block could not be set – traffic outside the tunnel is not blocked (details in the event log).\n" },
     // --- 1.9.0 Nachtrag: WLAN-Name ohne gueltiges UTF-8 ---
     { L"      SSID        : %ls (kein gültiges UTF-8 – für Regeln nicht verwendbar)\n",
       nullptr,
