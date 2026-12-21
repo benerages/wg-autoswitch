@@ -112,6 +112,8 @@ constexpr int kMaxMissing = 512;
 
 static bool g_used[kTableSize];
 static int g_literals = 0, g_errors = 0, g_missing = 0;
+// Rust-Quelle (.rs): Schluessel stehen in t("..."), Escapes nach Rust-Regeln (\u{...}, Zeilenfortsetzung).
+static bool g_rust = false;
 static wchar_t* g_missingKeys[kMaxMissing];
 
 // Haengt einen Codepunkt an (auf Windows ist wchar_t UTF-16: Surrogatpaar fuer > U+FFFF).
@@ -238,7 +240,14 @@ static bool ReadLiteral(Src& f, bool raw, wchar_t* out, int& o) {
         case 'f': cp = '\f'; break;
         case 'v': cp = '\v'; break;
         case '\\': case '\'': case '"': case '?': cp = static_cast<unsigned char>(e); break;
-        case '\n': ++f.line; continue;                        // Zeilenfortsetzung
+        case '\r': case '\n':                                 // Zeilenfortsetzung
+            if (e == '\n') ++f.line;
+            if (g_rust)                                       // Rust: auch den Leerraum der naechsten Zeile weglassen
+                while (f.i < f.len && (f.s[f.i] == ' ' || f.s[f.i] == '\t' || f.s[f.i] == '\r' || f.s[f.i] == '\n')) {
+                    if (f.s[f.i] == '\n') ++f.line;
+                    ++f.i;
+                }
+            continue;
         case 'x': {
             int h = 0, digits = 0;
             while (f.i < f.len && (h = HexVal(f.s[f.i])) >= 0) { cp = cp * 16 + static_cast<unsigned long>(h); ++f.i; ++digits; }
@@ -247,6 +256,14 @@ static bool ReadLiteral(Src& f, bool raw, wchar_t* out, int& o) {
             continue;
         }
         case 'u': case 'U': {
+            if (g_rust && e == 'u' && f.i < f.len && f.s[f.i] == '{') {   // Rust: \u{1F680}
+                ++f.i;
+                int digits = 0;
+                for (int h; f.i < f.len && (h = HexVal(f.s[f.i])) >= 0; ++f.i, ++digits) cp = cp * 16 + static_cast<unsigned long>(h);
+                if (!digits || f.i >= f.len || f.s[f.i] != '}') return false;
+                ++f.i;
+                break;
+            }
             const int n = e == 'u' ? 4 : 8;
             for (int k = 0; k < n; ++k) {
                 const int h = f.i < f.len ? HexVal(f.s[f.i]) : -1;
@@ -257,7 +274,9 @@ static bool ReadLiteral(Src& f, bool raw, wchar_t* out, int& o) {
             break;
         }
         default:
-            if (e >= '0' && e <= '7') {
+            if (g_rust && e == '0') {          // Rust kennt nur \0, keine Oktal-Escapes
+                cp = 0;
+            } else if (!g_rust && e >= '0' && e <= '7') {
                 cp = static_cast<unsigned long>(e - '0');
                 for (int k = 0; k < 2 && f.i < f.len && f.s[f.i] >= '0' && f.s[f.i] <= '7'; ++k)
                     cp = cp * 8 + static_cast<unsigned long>(f.s[f.i++] - '0');
@@ -309,6 +328,17 @@ static void TryCall(Src& f) {
     SkipWsComments(f);
     static wchar_t key[kKeyCap];
     int o = 0, parts = 0;
+    if (g_rust) {   // Rust: genau ein "..."-Literal
+        if (f.i >= f.len || f.s[f.i] != '"') return;   // t(variable): nicht statisch pruefbar
+        if (!ReadLiteral(f, false, key, o)) {
+            std::printf("FEHLER %s:%d: Literal in t() nicht lesbar (zu lang oder ungueltig)\n", f.name, line);
+            ++g_errors;
+            return;
+        }
+        key[o] = 0;
+        RecordKey(f, line, key);
+        return;
+    }
     for (;;) {
         bool raw = false, wide = false;
         const size_t pre = LiteralPrefix(f, raw, wide);
@@ -354,6 +384,8 @@ static bool ScanFile(const char* path) {
     buf[got] = 0;
 
     Src f{ path, buf, got, 0, 1 };
+    const size_t plen = std::strlen(path);
+    g_rust = plen > 3 && std::strcmp(path + plen - 3, ".rs") == 0;
     if (got >= 3 && static_cast<unsigned char>(buf[0]) == 0xEF && static_cast<unsigned char>(buf[1]) == 0xBB &&
         static_cast<unsigned char>(buf[2]) == 0xBF)
         f.i = 3;
@@ -393,7 +425,7 @@ static bool ScanFile(const char* path) {
             }
             const size_t start = f.i;
             while (f.i < f.len && IsIdent(f.s[f.i])) ++f.i;
-            if (f.i - start == 1 && f.s[start] == 'T') TryCall(f);
+            if (f.i - start == 1 && f.s[start] == (g_rust ? 't' : 'T')) TryCall(f);
             continue;
         }
         Advance(f);

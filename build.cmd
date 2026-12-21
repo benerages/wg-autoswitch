@@ -221,7 +221,7 @@ set "ASAN_OPTIONS=windows_hook_rtl_allocators=true"
 if not exist "%TOUT%" mkdir "%TOUT%"
 rem Alle Quelldateien fuer die Pruefung, ob jeder T(L"...")-Schluessel in src\i18n_table.h steht
 set "I18N_SRCS="
-for %%F in (src\*.cpp src\*.h) do call :addsrc "%%F"
+for %%F in (src\*.cpp src\*.h rust\wgas\src\*.rs) do call :addsrc "%%F"
 cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_decide.exe tests\test_decide.cpp /link %TLINK% %TRUST% || goto :fail
 cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_i18n.exe tests\test_i18n.cpp /link %TLINK% || goto :fail
 cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_parsers.exe tests\test_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link %TLINK% %SYSLIBS% winhttp.lib shell32.lib ole32.lib %TRUST% || goto :fail

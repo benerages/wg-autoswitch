@@ -22,4 +22,6 @@ wgas-core = { path = "../wgas-core" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_Registry",
 ] }
