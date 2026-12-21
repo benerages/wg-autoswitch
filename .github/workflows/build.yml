@@ -390,20 +390,23 @@ jobs:
         working-directory: rust/fuzz
         run: |
           set -euo pipefail
+          # Startkorpus: die Dateien in tests/fuzz_corpus gehoeren zum C++-Fuzzer, ihr erstes Byte waehlt dort den
+          # Parser - fuer die Rust-Ziele ohne dieses Byte.
           seeds() {
             case "$1" in
-              status)       echo ../../tests/fuzz_corpus/status ../../tests/fuzz_corpus/pipe-fields ;;
-              release_json) echo ../../tests/fuzz_corpus/release-json-x64 ../../tests/fuzz_corpus/release-json-arm64 ;;
-              sha256sums)   echo ../../tests/fuzz_corpus/sha256sums ;;
-              backup)       echo ../../tests/fuzz_corpus/backup-container ;;
-              tunnel_keys)  echo ../../tests/fuzz_corpus/tunnel-conf ;;
+              status)       echo status pipe-fields ;;
+              release_json) echo release-json-x64 release-json-arm64 ;;
+              sha256sums)   echo sha256sums ;;
+              backup)       echo backup-container ;;
+              tunnel_keys)  echo tunnel-conf ;;
               *)            echo ;;
             esac
           }
           for t in config status release_json sha256sums backup tunnel_keys; do
-            mkdir -p "corpus/$t"
-            # erster Ordner: neue Eingaben (verworfen), weitere: Startkorpus aus dem Repository (nur lesen)
-            cargo +nightly fuzz run "$t" "corpus/$t" $(seeds "$t") -- -max_total_time=60
+            mkdir -p "corpus/$t" "seeds/$t"
+            for s in $(seeds "$t"); do tail -c +2 "../../tests/fuzz_corpus/$s" > "seeds/$t/$s"; done
+            # erster Ordner: neue Eingaben (verworfen), zweiter: Startkorpus (nur lesen)
+            cargo +nightly fuzz run "$t" "corpus/$t" "seeds/$t" -- -max_total_time=60
           done
 
       - name: Upload fuzz findings
