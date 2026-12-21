@@ -5,6 +5,7 @@
 
 use crate::WChar;
 use crate::decide;
+use crate::health;
 use crate::types::*;
 use crate::validate;
 use core::mem::{offset_of, size_of};
@@ -302,4 +303,34 @@ pub unsafe extern "C" fn wgas_core_layout(out: *mut Layout) {
     }
     // SAFETY: laut Vertrag gueltig und beschreibbar.
     unsafe { out.write(layout()) };
+}
+
+/// # Safety
+/// `h` gueltig und beschreibbar.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_health_reset(h: *mut TunnelHealth, now_ms: u64) {
+    unsafe { health::health_reset(&mut *h, now_ms) }
+}
+
+/// # Safety
+/// `h` gueltig und beschreibbar.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_health_update(
+    h: *mut TunnelHealth,
+    now_ms: u64,
+    rx: u64,
+    tx: u64,
+    disc: u64,
+) -> HealthVerdict {
+    unsafe { health::health_update(&mut *h, now_ms, rx, tx, disc) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wgas_health_on_dead(fails: i32, can_fallback: bool) -> HealthAction {
+    health::health_on_dead(fails, can_fallback)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wgas_health_backoff_ms(fails: i32) -> u64 {
+    health::health_backoff_ms(fails)
 }
