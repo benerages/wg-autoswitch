@@ -1,0 +1,12 @@
+[package]
+name = "wgas-core"
+version = "1.10.0"
+description = "Windows-unabhaengige Entscheidungslogik und Parser von WG-AutoSwitch"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "wgas_core"
+crate-type = ["staticlib", "rlib"]

@@ -1,7 +1,11 @@
 // test_decide.cpp - Unit-Tests der reinen Entscheidungslogik (ohne Windows-APIs).
 // Windows:  build.cmd test
-// Linux:    g++ -std=c++20 -Wall -Wextra -Werror tests/test_decide.cpp -o test && ./test
+// Linux:    (cd rust && cargo build --release -p wgas-core) &&
+//           g++ -std=c++20 -Wall -Wextra -Werror tests/test_decide.cpp rust/target/release/libwgas_core.a
+//               -lpthread -ldl -lm -o test && ./test   (eine Zeile; kein "\" am Kommentarende: -Wcomment)
 #include "../src/decide.h"
+#include "../src/wgas_core.h"
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 
@@ -68,7 +72,56 @@ static IfInfo MakeIf(IfKind k, const unsigned char* mac, const wchar_t* dns, con
     return f;
 }
 
+// Speicherlayout: wgas-core (Rust) muss die Typen aus decide.h exakt gleich sehen - Groessen und jedes Feld.
+static void TestLayout() {
+    WgasLayout l;
+    std::memset(&l, 0xFF, sizeof l);
+    wgas_core_layout(&l);
+    const unsigned sizes[] = { sizeof(IfInfo), sizeof(Rule), sizeof(Config), sizeof(Decision), sizeof(CaptiveEpisode),
+                               sizeof(TunnelHealth), sizeof(GuardInput), sizeof(GuardWant), sizeof(SwitchView),
+                               sizeof(SwitchNotifier), sizeof(LocationHint) };
+#define O(T, f) static_cast<unsigned>(offsetof(T, f))
+    const unsigned offsets[] = {
+        O(IfInfo, kind), O(IfInfo, hasMac), O(IfInfo, gwMac), O(IfInfo, hasSsid), O(IfInfo, ssid), O(IfInfo, ssidLossy),
+        O(IfInfo, hasBssid), O(IfInfo, bssid), O(IfInfo, dnsSuffix), O(IfInfo, alias),
+        O(Rule, name), O(Rule, hasKind), O(Rule, kind), O(Rule, hasMac), O(Rule, gwMac), O(Rule, hasDns),
+        O(Rule, dnsSuffix), O(Rule, hasSsid), O(Rule, ssid), O(Rule, hasBssid), O(Rule, bssid), O(Rule, tunnel),
+        O(Config, debounceMs), O(Config, defaultTunnel), O(Config, noNetworkOn), O(Config, captiveWait),
+        O(Config, healthCheck), O(Config, fallbackTunnel), O(Config, leakMode), O(Config, tunnelCount),
+        O(Config, tunnels), O(Config, ruleCount), O(Config, rules),
+        O(Decision, tunnel), O(Decision, captiveHold), O(Decision, failSafe), O(Decision, conflict),
+        O(CaptiveEpisode, fp), O(CaptiveEpisode, sinceMs), O(CaptiveEpisode, expired),
+        O(TunnelHealth, startMs), O(TunnelHealth, rxSinceMs), O(TunnelHealth, lastMs), O(TunnelHealth, lastRx),
+        O(TunnelHealth, lastTx), O(TunnelHealth, lastDisc), O(TunnelHealth, txAtRx), O(TunnelHealth, discAtRx),
+        O(TunnelHealth, discSinceMs), O(TunnelHealth, discLastMs), O(TunnelHealth, discSeen), O(TunnelHealth, have),
+        O(TunnelHealth, unreachable),
+        O(GuardInput, mode), O(GuardInput, wantTunnel), O(GuardInput, untrusted), O(GuardInput, tunnelUp),
+        O(GuardInput, paused), O(GuardInput, manualOff), O(GuardInput, portal), O(GuardInput, switching),
+        O(GuardInput, capExpired),
+        O(GuardWant, on), O(GuardWant, tunnelPermit),
+        O(SwitchView, connected), O(SwitchView, automatic), O(SwitchView, fallback), O(SwitchView, seq),
+        O(SwitchView, target),
+        O(SwitchNotifier, have), O(SwitchNotifier, prevAutomatic), O(SwitchNotifier, prevFallback),
+        O(SwitchNotifier, pending), O(SwitchNotifier, shownAny), O(SwitchNotifier, seq), O(SwitchNotifier, dueMs),
+        O(SwitchNotifier, lastShownMs), O(SwitchNotifier, base),
+        O(LocationHint, seen), O(LocationHint, sinceMs),
+    };
+#undef O
+    static_assert(sizeof sizes / sizeof sizes[0] == sizeof l.size / sizeof l.size[0], "size[] passt nicht");
+    static_assert(sizeof offsets / sizeof offsets[0] == sizeof l.offset / sizeof l.offset[0], "offset[] passt nicht");
+    for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
+        CHECK(l.size[i] == sizes[i]);
+        if (l.size[i] != sizes[i]) std::printf("  Typ %u: Rust %u, C++ %u\n", i, l.size[i], sizes[i]);
+    }
+    for (unsigned i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) {
+        CHECK(l.offset[i] == offsets[i]);
+        if (l.offset[i] != offsets[i]) std::printf("  Feld %u: Rust %u, C++ %u\n", i, l.offset[i], offsets[i]);
+    }
+}
+
 int main() {
+    CHECK(wgas_core_abi_version() == 1u);   // Rust-Bibliothek wgas-core ist gelinkt
+    TestLayout();
     MakeBaseConfig(g_baseStore);
     const Config& base = BaseConfig();
     const auto Inet = Connectivity::Internet;

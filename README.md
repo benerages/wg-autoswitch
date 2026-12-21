@@ -184,7 +184,7 @@ The programs and installers are **not** Authenticode-signed, which is why SmartS
 
 ## Build from source
 
-C++20 and Win32 only, no frameworks and no other dependencies. With the Visual Studio Build Tools installed:
+C++20 and Rust (decision logic and parsers, `rust/wgas-core`), Win32 only, no frameworks and no other dependencies. With the Visual Studio Build Tools and [Rust](https://rustup.rs) installed:
 
 ```bat
 build.cmd test      & rem unit tests

@@ -1,0 +1,61 @@
+# Fuzz-Ziele fuer wgas-core (cargo-fuzz, libFuzzer). Nur CI (Job fuzz-core, Linux, nightly):
+#   cd rust/fuzz && cargo +nightly fuzz run <ziel> ../../tests/fuzz_corpus/<ordner> -- -max_total_time=60
+# Jedes Ziel ruft die oeffentlichen Rust-Funktionen mit beliebigen Eingaben; ein Panic ist ein Fund.
+[package]
+name = "wgas-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wgas-core = { path = "../wgas-core" }
+
+# Eigener Workspace: nicht Teil von rust/Cargo.toml (dort ausgeschlossen).
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "status"
+path = "fuzz_targets/status.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "release_json"
+path = "fuzz_targets/release_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sha256sums"
+path = "fuzz_targets/sha256sums.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "backup"
+path = "fuzz_targets/backup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tunnel_keys"
+path = "fuzz_targets/tunnel_keys.rs"
+test = false
+doc = false
+bench = false

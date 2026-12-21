@@ -2,6 +2,7 @@
 // Windows:  build.cmd test
 #include "../src/common.h"
 #include "../src/update.h"
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 
@@ -52,6 +53,18 @@ static void TestConfigRoundTrip() {
 
     wchar_t text[16384];
     CHECK(WriteConfigText(c, text, _countof(text)));
+    // Genauer Text (seit 1.9.1 unveraendert; derselbe Text steht in rust/wgas-core/tests/config.rs)
+    CHECK(StrEq(text,
+                L"; WG-AutoSwitch configuration (written by WG-AutoSwitch)\r\n"
+                L"; Features of the current network: wgas check   Apply: wgas reload\r\n\r\n"
+                L"[general]\r\ndefault_tunnel = wg-home\r\ndebounce_ms = 3250\r\nno_network = on\r\ncaptive_portal = wait\r\n"
+                L"\r\n[network.home-wifi]\r\ntype = wifi\r\nssid = \" Café #1; Gast \"\r\nbssid = aa:bb:cc:dd:ee:ff\r\n"
+                L"gateway_mac = 00:11:22:33:44:55\r\ndns_suffix = home.lan\r\ntunnel = none\r\n"
+                L"\r\n[network.office]\r\ntype = ethernet\r\ndns_suffix = corp.example\r\ntunnel = wg-office\r\n"));
+    // Genau passender Puffer: Text + 2 Zeichen Reserve muessen hineinpassen, sonst false
+    const int need = StrLen(text);
+    CHECK(!WriteConfigText(c, text, static_cast<size_t>(need) + 2));
+    CHECK(WriteConfigText(c, text, static_cast<size_t>(need) + 3));
 
     wchar_t path[MAX_PATH];
     MakeTempIni(path, _countof(path), L"roundtrip");
@@ -101,6 +114,30 @@ static void TestConfigErrors() {
     MakeTempIni(path, _countof(path), L"dupkey");
     CHECK(WriteUtf16File(path, L"[general]\r\ndefault_tunnel = wg-home\r\ndefault_tunnel = wg-other\r\n", false));
     CHECK(!LoadConfig(path, c, err, _countof(err)));
+    CHECK(ContainsI(err, L"default_tunnel") && ContainsI(err, L"[general]"));
+    DeleteFileW(path);
+
+    // 4. Meldungen nennen Sektion und Schluessel wie in der Datei
+    MakeTempIni(path, _countof(path), L"unkkey");
+    CHECK(WriteUtf16File(path, L"[general]\r\ndefault_tunnel = wg-home\r\n\r\n[network.Office]\r\ntypo = 1\r\ntunnel = wg-home\r\n", false));
+    CHECK(!LoadConfig(path, c, err, _countof(err)));
+    CHECK(ContainsI(err, L"typo") && ContainsI(err, L"[network.Office]"));
+    DeleteFileW(path);
+    MakeTempIni(path, _countof(path), L"unksec");
+    CHECK(WriteUtf16File(path, L"[general]\r\ndefault_tunnel = wg-home\r\n\r\n[wifi.home]\r\ntype = wifi\r\n", false));
+    CHECK(!LoadConfig(path, c, err, _countof(err)));
+    CHECK(ContainsI(err, L"[wifi.home]"));
+    DeleteFileW(path);
+
+    // 5. Zu grosse Sektion: gemeldet mit ihrem Namen (erst nach der Pruefung des Namens)
+    static wchar_t big[40000];
+    StrCopy(big, _countof(big), L"[general]\r\ndefault_tunnel = wg-home\r\n\r\n[network.big]\r\n");
+    for (int i = 0; i < 1200; ++i) Appendf(big, _countof(big), L"k%04d = 0123456789\r\n", i);   // Kommentare laesst die Profile-API weg
+    Appendf(big, _countof(big), L"type = wifi\r\ntunnel = wg-home\r\n");
+    MakeTempIni(path, _countof(path), L"bigsec");
+    CHECK(WriteUtf16File(path, big, false));
+    CHECK(!LoadConfig(path, c, err, _countof(err)));
+    CHECK(ContainsI(err, L"[network.big]"));
     DeleteFileW(path);
 }
 
@@ -230,6 +267,37 @@ static void TestConfigLeak() {
     }
     w.leakMode = static_cast<LeakMode>(7);   // ungueltig
     CHECK(!WriteConfigText(w, text, _countof(text)));
+}
+
+// wgas-core (Rust) muss TunInfo und StatusModel exakt gleich sehen: Groessen und jedes Feld.
+static void TestStatusLayout() {
+#define OFF(t, f) static_cast<unsigned>(offsetof(t, f))
+    const unsigned want[] = {
+        OFF(TunInfo, name), OFF(TunInfo, state), OFF(TunInfo, rx), OFF(TunInfo, tx),
+        OFF(StatusModel, connected), OFF(StatusModel, err), OFF(StatusModel, protoMajor), OFF(StatusModel, protoNewer),
+        OFF(StatusModel, installed), OFF(StatusModel, mode), OFF(StatusModel, pausedUntil), OFF(StatusModel, manualTunnel),
+        OFF(StatusModel, cfgValid), OFF(StatusModel, cfgErr), OFF(StatusModel, target), OFF(StatusModel, captive),
+        OFF(StatusModel, failsafe), OFF(StatusModel, conflict), OFF(StatusModel, snapOk), OFF(StatusModel, portal),
+        OFF(StatusModel, captiveExpired), OFF(StatusModel, tunListOk), OFF(StatusModel, portalLoginLeft),
+        OFF(StatusModel, portalEndSeq), OFF(StatusModel, portalEndReason), OFF(StatusModel, healthSeq),
+        OFF(StatusModel, healthEvent), OFF(StatusModel, healthTunnel), OFF(StatusModel, fallbackActive),
+        OFF(StatusModel, fallbackFrom), OFF(StatusModel, guardKnown), OFF(StatusModel, guardActive),
+        OFF(StatusModel, guardFailed), OFF(StatusModel, guardSeq), OFF(StatusModel, guardEvent), OFF(StatusModel, conn),
+        OFF(StatusModel, why), OFF(StatusModel, nIf), OFF(StatusModel, ifs), OFF(StatusModel, ifRule),
+        OFF(StatusModel, nTun), OFF(StatusModel, tun), OFF(StatusModel, cfg), OFF(StatusModel, svcVersion),
+        OFF(StatusModel, stateSeq),
+    };
+#undef OFF
+    WgasStatusLayout l;
+    ZeroBytes(&l, sizeof l);
+    wgas_status_layout(&l);
+    static_assert(_countof(want) == _countof(l.offset), "alle Felder");
+    CHECK(l.size[0] == sizeof(TunInfo) && l.size[1] == sizeof(StatusModel));
+    for (size_t i = 0; i < _countof(want); ++i)
+        if (l.offset[i] != want[i]) {
+            std::printf("  Feld %zu: Rust %u, C++ %u\n", i, l.offset[i], want[i]);
+            CHECK(l.offset[i] == want[i]);
+        }
 }
 
 static void TestParseStatus() {
@@ -698,6 +766,39 @@ static void TestReleaseJsonPathTricks() {
         CHECK(u.pkgName[0] == 0);
         CHECK(u.sumsUrl[0] == 0);
     }
+}
+
+// wgas-core (Rust) muss UpdateInfo exakt gleich sehen.
+static void TestUpdateLayout() {
+    unsigned l[10] = {};
+    wgas_update_layout(l);
+    const unsigned want[10] = {
+        static_cast<unsigned>(sizeof(UpdateInfo)),         static_cast<unsigned>(offsetof(UpdateInfo, available)),
+        static_cast<unsigned>(offsetof(UpdateInfo, version)), static_cast<unsigned>(offsetof(UpdateInfo, tag)),
+        static_cast<unsigned>(offsetof(UpdateInfo, pageUrl)), static_cast<unsigned>(offsetof(UpdateInfo, pkgUrl)),
+        static_cast<unsigned>(offsetof(UpdateInfo, pkgName)), static_cast<unsigned>(offsetof(UpdateInfo, sumsUrl)),
+        static_cast<unsigned>(offsetof(UpdateInfo, sigUrl)),  static_cast<unsigned>(offsetof(UpdateInfo, notes)),
+    };
+    for (int i = 0; i < 10; ++i) CHECK(l[i] == want[i]);
+}
+
+// Abgeschnittenes JSON und Escapes am Eingabeende: nichts uebernehmen, kein Absturz.
+static void TestReleaseJsonTruncated() {
+    const char full[] = "{\"tag_name\": \"v1.6.0\", \"body\": \"x\\uD83D\\uDE80\", \"assets\": [{\"browser_download_url\": \""
+                        REL_BASE "SHA256SUMS.txt\"}]}";
+    for (size_t n = 0; n < sizeof full - 1; ++n) {
+        UpdateInfo u;
+        ZeroBytes(&u, sizeof u);
+        ParseReleaseJson(full, n, L"x64", u);
+        CHECK(u.sumsUrl[0] == 0 || StrEq(u.sumsUrl, kRealSums));
+    }
+    UpdateInfo u;
+    ParseJson("{\"body\": \"a\\u12", L"x64", u);
+    CHECK(u.notes[0] == 0);
+    ParseJson("{\"body\": \"a\\uD83D\"}", L"x64", u);
+    CHECK(StrEq(u.notes, L"a?"));
+    ParseJson("{\"body\": \"a\\uD83D\\u0041\"}", L"x64", u);
+    CHECK(StrEq(u.notes, L"a?A"));
 }
 
 static void TestIsProjectUrl() {
@@ -1524,6 +1625,7 @@ int main() {
     TestConfigCaptiveDefault();
     TestConfigHealth();
     TestConfigLeak();
+    TestStatusLayout();
     TestParseStatus();
     TestParseStatusCaptiveTags();
     TestParseStatusPortalLogin();
@@ -1538,6 +1640,8 @@ int main() {
     TestReleaseJsonForeignSums();
     TestReleaseJsonNestedIgnored();
     TestReleaseJsonPathTricks();
+    TestUpdateLayout();
+    TestReleaseJsonTruncated();
     TestIsProjectUrl();
     TestSha256Sums();
     TestPortalBrowser();

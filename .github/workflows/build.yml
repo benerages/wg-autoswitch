@@ -59,6 +59,31 @@ jobs:
           }
           "version=$v" >> $env:GITHUB_OUTPUT
 
+      # Rust (wgas-core): Version und Zielplattformen stehen in rust/rust-toolchain.toml.
+      - name: Set up Rust
+        shell: pwsh
+        working-directory: rust
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install fehlgeschlagen ($LASTEXITCODE)" }
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { throw 'rustc fehlt' }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { throw 'cargo fehlt' }
+
+      - name: Rust tests and lint
+        shell: pwsh
+        working-directory: rust
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { throw 'cargo fmt --check' }
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'cargo clippy' }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test' }
+
       # Enthaelt die Pruefung, dass jeder T(L"...")-Schluessel aus src/ in src/i18n_table.h steht,
       # und das Entpacken des ZIP-Exports mit 7-Zip (auf windows-latest vorinstalliert, hier Pflicht).
       - name: Unit tests
@@ -262,6 +287,32 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # Rust (wgas-core); falls das Runner-Image kein rustup hat: offizieller Installer, Pruefsumme verglichen.
+      - name: Set up Rust
+        shell: pwsh
+        working-directory: rust
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $url = 'https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe'
+            $exe = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest $url -OutFile $exe
+            Invoke-WebRequest "$url.sha256" -OutFile "$exe.sha256"
+            $want = ((Get-Content -Raw "$exe.sha256").Trim() -split '\s+')[0].ToLower()
+            $have = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+            if ($want -ne $have) { throw "rustup-init: Pruefsumme passt nicht ($have, erwartet $want)" }
+            & $exe -y --default-toolchain none --no-modify-path
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init fehlgeschlagen ($LASTEXITCODE)" }
+            "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          }
+          rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install fehlgeschlagen ($LASTEXITCODE)" }
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { throw 'rustc fehlt' }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test' }
+
       # Unit-Tests auch nativ auf ARM64 (Release-Programme fuer ARM64 laufen sonst nirgends ungeprueft).
       - name: Unit tests (ARM64)
         shell: cmd
@@ -298,20 +349,84 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # wgas-core fuer Linux (wchar_t = 32 Bit; die Rust-Seite rechnet dann ebenfalls mit 32-Bit-Zeichen).
+      - name: Rust (wgas-core) tests and library
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked --release -p wgas-core
+
       - name: Unit tests (GCC, ASan + UBSan)
         run: |
           set -euo pipefail
           flags="-std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror"
           out="$RUNNER_TEMP/tests"
           mkdir -p "$out"
-          g++ $flags -o "$out/test_decide" tests/test_decide.cpp
+          g++ $flags -o "$out/test_decide" tests/test_decide.cpp rust/target/release/libwgas_core.a -lpthread -ldl -lm
           g++ $flags -o "$out/test_i18n" tests/test_i18n.cpp
           "$out/test_decide"
           "$out/test_i18n" src/*.cpp src/*.h
 
+  # Fuzzing der Rust-Parser (cargo-fuzz mit libFuzzer + AddressSanitizer; braucht nightly, daher nur hier).
+  # Je Ziel 60 s; ein Fund (Panic, Speicherfehler, verletzte Zusicherung) laesst den Job scheitern, die Eingabe
+  # liegt dann im Artefakt fuzz-core-artifacts. Nachstellen: cd rust/fuzz && cargo +nightly fuzz run <ziel> <datei>
+  fuzz-core:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install nightly and cargo-fuzz
+        run: |
+          set -euo pipefail
+          # Datierte Nightly: ein Fehler in einer neueren Nightly blockiert kein Release.
+          rustup toolchain install nightly-2026-12-20 --profile minimal
+          cargo +nightly-2026-12-20 install cargo-fuzz --locked --version 0.13.2
+
+      - name: Fuzz wgas-core (60 s per target)
+        working-directory: rust/fuzz
+        run: |
+          set -euo pipefail
+          # Abhaengigkeiten nur laut rust/fuzz/Cargo.lock: vorab laden, danach ohne Netz bauen.
+          cargo +nightly-2026-12-20 fetch --locked
+          export CARGO_NET_OFFLINE=true
+          # Startkorpus: Die Dateien in tests/fuzz_corpus gehoeren zum C++-Fuzzer, ihr erstes Byte waehlt dort den
+          # Parser - fuer die Rust-Ziele ohne dieses Byte. status, pipe-fields und tunnel-conf sind UTF-16 LE: dafuer
+          # erwarten die Rust-Ziele 0xFF als erstes Byte (siehe fuzz_targets/common.rs). config: config.example.ini.
+          seed() {   # seed <ziel> <datei> <utf16: 0|1>
+            mkdir -p "seeds/$1"
+            { if [ "$3" = 1 ]; then printf '\377'; fi; tail -c +2 "../../tests/fuzz_corpus/$2"; } > "seeds/$1/$2"
+          }
+          mkdir -p seeds/config
+          cp ../../config.example.ini seeds/config/
+          seed status status 1
+          seed status pipe-fields 1
+          seed release_json release-json-x64 0
+          seed release_json release-json-arm64 0
+          seed sha256sums sha256sums 0
+          seed backup backup-container 0
+          seed tunnel_keys tunnel-conf 1
+          for t in config status release_json sha256sums backup tunnel_keys; do
+            mkdir -p "corpus/$t"
+            # erster Ordner: neue Eingaben (verworfen), zweiter: Startkorpus (nur lesen)
+            cargo +nightly-2026-12-20 fuzz run "$t" "corpus/$t" "seeds/$t" -- -max_total_time=60
+          done
+
+      - name: Upload fuzz findings
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-core-artifacts
+          path: rust/fuzz/artifacts/
+          if-no-files-found: ignore
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, test-arm64, test-linux]
+    needs: [build, test-arm64, test-linux, fuzz-core]
     runs-on: ubuntu-latest
     # Umgebung "release": nur Tags v* und Freigabe durch den Besitzer; dort liegt WGAS_RELEASE_SIGNING_KEY
     # (siehe docs/building.md). Ohne angelegte Umgebung legt GitHub sie ohne Schutz an.
