@@ -1,5 +1,5 @@
 // WGAS_RES-Pruefung von build.rs.
-#[path = "../build/res.rs"]
+#[path = "../build_rs/res.rs"]
 mod res;
 use res::res_to_link;
 

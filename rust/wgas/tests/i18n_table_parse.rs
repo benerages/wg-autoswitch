@@ -1,5 +1,5 @@
 // Strenger Parser von src/i18n_table.h (build.rs erzeugt daraus die Rust-Tabelle).
-#[path = "../build/i18n_parse.rs"]
+#[path = "../build_rs/i18n_parse.rs"]
 mod i18n_parse;
 use i18n_parse::{parse_table, unescape};
 

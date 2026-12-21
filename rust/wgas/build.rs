@@ -4,17 +4,17 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[path = "build/i18n_parse.rs"]
+#[path = "build_rs/i18n_parse.rs"]
 mod i18n_parse;
-#[path = "build/res.rs"]
+#[path = "build_rs/res.rs"]
 mod res;
 
 /// Liest src/i18n_table.h (einzige Quelle der Texte, auch fuer die C++-Oberflaeche) und schreibt die Rust-Tabelle
-/// `OUT_DIR/i18n_gen.rs`: nach Schluessel sortiert (binaere Suche). Format und Pruefungen: build/i18n_parse.rs.
+/// `OUT_DIR/i18n_gen.rs`: nach Schluessel sortiert (binaere Suche). Format und Pruefungen: build_rs/i18n_parse.rs.
 fn generate_translations() {
     let path = Path::new("../../src/i18n_table.h");
     println!("cargo:rerun-if-changed={}", path.display());
-    println!("cargo:rerun-if-changed=build/i18n_parse.rs");
+    println!("cargo:rerun-if-changed=build_rs/i18n_parse.rs");
     let text = fs::read_to_string(path).expect("src/i18n_table.h lesen");
     let entries = i18n_parse::parse_table(&text).unwrap_or_else(|e| panic!("src/i18n_table.h: {e}"));
     let mut out = String::from("// erzeugt von build.rs aus src/i18n_table.h - nicht von Hand aendern\n");
@@ -43,7 +43,7 @@ fn main() {
     // Ressourcen: build.cmd setzt WGAS_RES (Pfad der .res) und WGAS_REQUIRE_RES=1; cargo test/clippy laufen ohne.
     println!("cargo:rerun-if-env-changed=WGAS_RES");
     println!("cargo:rerun-if-env-changed=WGAS_REQUIRE_RES");
-    println!("cargo:rerun-if-changed=build/res.rs");
+    println!("cargo:rerun-if-changed=build_rs/res.rs");
     let windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let res_env = env::var("WGAS_RES").ok();
     let require = env::var("WGAS_REQUIRE_RES").as_deref() == Ok("1");
