@@ -8,7 +8,13 @@ pub const VERSION: &str = env!("WGAS_VERSION");
 
 pub mod cfmt;
 pub mod cli;
+#[cfg(windows)]
+pub mod config;
 pub mod i18n;
+#[cfg(windows)]
+pub mod net;
+#[cfg(windows)]
+pub mod scm;
 pub mod store;
 #[cfg(windows)]
 pub mod win;
