@@ -17,7 +17,10 @@ fn known_keys() {
     assert_eq!(t("LAN"), "Ethernet");
     assert_eq!(t("WLAN"), "Wi-Fi");
     // Escapes \n und \" aus der C++-Quelle
-    assert_eq!(t("Tunnel exportiert: %ls\nInhalt: %d Tunnel als .conf-Dateien, verschlüsselt mit AES-256 (ZIP). Öffnen mit 7-Zip, WinRAR oder Keka – der Windows-Explorer kann solche ZIP-Archive nicht entpacken.\n").starts_with("Tunnels exported: %ls\n"), true);
+    let exported = t(
+        "Tunnel exportiert: %ls\nInhalt: %d Tunnel als .conf-Dateien, verschlüsselt mit AES-256 (ZIP). Öffnen mit 7-Zip, WinRAR oder Keka – der Windows-Explorer kann solche ZIP-Archive nicht entpacken.\n",
+    );
+    assert!(exported.starts_with("Tunnels exported: %ls\n"), "{exported}");
     // unbekannter Schluessel: der Schluessel selbst
     assert_eq!(t("gibt es nicht"), "gibt es nicht");
     set_lang(Lang::De);
