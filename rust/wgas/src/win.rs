@@ -65,12 +65,54 @@ impl Drop for Local {
     }
 }
 
-/// Geheimnisse ueberschreiben (wie `SecureZeroMemory`): fluechtige Schreibzugriffe, die der Optimierer vor dem
-/// Freigeben des Speichers nicht weglassen darf.
-pub fn secure_zero(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: b ist eine gueltige, ausgerichtete Referenz.
-        unsafe { std::ptr::write_volatile(b, 0) };
+/// Werte, die `Secret` nach Gebrauch ueberschreibt.
+pub trait Wipe {
+    fn wipe(&mut self);
+}
+
+impl<T: Copy + Default> Wipe for [T] {
+    /// Fluechtige Schreibzugriffe, die der Optimierer vor dem Freigeben des Speichers nicht weglassen darf.
+    fn wipe(&mut self) {
+        for x in self.iter_mut() {
+            // SAFETY: x ist eine gueltige, ausgerichtete Referenz.
+            unsafe { std::ptr::write_volatile(x, T::default()) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl<T: Copy + Default, const N: usize> Wipe for [T; N] {
+    fn wipe(&mut self) {
+        self.as_mut_slice().wipe();
+    }
+}
+
+impl<T: Copy + Default> Wipe for Vec<T> {
+    fn wipe(&mut self) {
+        // auch den Teil hinter der Laenge (nach truncate/pop)
+        self.resize(self.capacity(), T::default());
+        self.as_mut_slice().wipe();
+    }
+}
+
+/// Geheimnis (Schluessel, Passwort, entschluesselte Tunnel), das beim Verlassen ueberschrieben wird. Ein `Vec` darin
+/// nicht ueber seine Kapazitaet wachsen lassen: der alte Speicher bliebe sonst lesbar liegen.
+pub struct Secret<T: Wipe = Vec<u8>>(pub T);
+
+impl<T: Wipe> Drop for Secret<T> {
+    fn drop(&mut self) {
+        self.0.wipe();
+    }
+}
+
+impl<T: Copy + Default> std::ops::Deref for Secret<Vec<T>> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+/// Geheimnisse ueberschreiben (wie `SecureZeroMemory`).
+pub fn secure_zero(buf: &mut [u8]) {
+    buf.wipe();
 }

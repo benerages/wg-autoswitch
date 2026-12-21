@@ -9,6 +9,8 @@
 )]
 
 #[cfg(windows)]
+pub mod backup;
+#[cfg(windows)]
 mod check;
 #[cfg(windows)]
 pub mod common;
@@ -18,7 +20,11 @@ mod import;
 pub mod install;
 pub mod out;
 #[cfg(windows)]
+pub mod password;
+#[cfg(windows)]
 mod pipecmd;
+#[cfg(windows)]
+mod restore;
 #[cfg(windows)]
 pub mod setconfig;
 #[cfg(windows)]
@@ -84,6 +90,10 @@ fn dispatch(ctx: &Ctx, args: &[String]) -> i32 {
         return 2;
     };
     #[cfg(windows)]
+    if let Some(purpose) = password_cmd(args) {
+        return run_with_password(ctx, purpose, args);
+    }
+    #[cfg(windows)]
     if let Some(admin) = find_admin_cmd(args) {
         return run_admin(ctx, admin, args);
     }
@@ -97,6 +107,47 @@ fn dispatch(ctx: &Ctx, args: &[String]) -> i32 {
     }
     usage(ctx);
     2
+}
+
+/// backup, restore, export mit Datei und hoechstens einem weiteren Argument.
+#[cfg(windows)]
+fn password_cmd(args: &[String]) -> Option<password::Purpose> {
+    use password::Purpose;
+    let cmd = args.first().filter(|_| matches!(args.len(), 2 | 3))?;
+    [("backup", Purpose::Backup), ("restore", Purpose::Restore), ("export", Purpose::Export)]
+        .into_iter()
+        .find_map(|(name, p)| is(cmd, name).then_some(p))
+}
+
+/// `DispatchBackup`, `DispatchExport`: Passwort VOR der Admin-Sperre abfragen (Tippen haelt keine andere Admin-Aktion
+/// auf).
+#[cfg(windows)]
+fn run_with_password(ctx: &Ctx, purpose: password::Purpose, args: &[String]) -> i32 {
+    use password::Purpose;
+    let pwfile = match args.get(2) {
+        None => None,
+        Some(a) => match a.split_at_checked("/pwfile:".len()) {
+            Some((opt, path)) if is(opt, "/pwfile:") && !path.is_empty() => Some(path),
+            _ => {
+                usage(ctx);
+                return 2;
+            }
+        },
+    };
+    let file = args.get(1).cloned().unwrap_or_default();
+    if !common::require_admin() {
+        return 1;
+    }
+    let Some(pw) = password::get(pwfile, purpose) else { return 1 };
+    let Some(lock) = common::acquire_admin_lock() else { return 1 };
+    let (name, rc) = match purpose {
+        Purpose::Backup => ("backup", backup::backup(ctx, &file, &pw)),
+        Purpose::Restore => ("restore", restore::run(ctx, &file, &pw)),
+        Purpose::Export => ("export", backup::export(ctx, &file, &pw)),
+    };
+    drop(lock);
+    common::audit_admin(name, &[file], rc == 0);
+    rc
 }
 
 /// Befehle ohne Adminrechte (status, check, Pipe-Befehle); `None` = keiner davon.

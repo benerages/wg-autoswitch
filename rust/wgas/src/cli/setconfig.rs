@@ -29,11 +29,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 /// Passt `s` in einen Puffer von MAX_PATH Zeichen (wie `FormatExact(.., MAX_PATH, ..)`)?
-fn fits_path(s: &str) -> bool {
+pub(super) fn fits_path(s: &str) -> bool {
     s.encode_utf16().count() < MAX_PATH as usize
 }
 
-fn delete(path: &str) -> bool {
+pub(super) fn delete(path: &str) -> bool {
     let w = wide(path);
     // SAFETY: w nullterminiert.
     unsafe { DeleteFileW(w.as_ptr()) != 0 }

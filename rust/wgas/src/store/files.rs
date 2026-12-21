@@ -10,8 +10,9 @@
 use crate::win::{Handle, last_error, wide};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT,
-    GENERIC_READ, GENERIC_WRITE,
+    ERROR_WRITE_FAULT, GENERIC_READ, GENERIC_WRITE,
 };
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FileBasicInfo, FlushFileBuffers,
@@ -142,16 +143,41 @@ pub fn is_reparse_point(path: &str) -> bool {
     a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
+/// Datei neu anlegen (CREATE_NEW, exklusiv); ohne `sa` gelten die Rechte des Ordners.
+pub fn create_new(path: &str, sa: Option<&SECURITY_ATTRIBUTES>) -> Result<Handle, u32> {
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, FILE_ATTRIBUTE_NORMAL};
+    let w = wide(path);
+    let sa = sa.map_or(std::ptr::null(), std::ptr::from_ref);
+    // SAFETY: w nullterminiert, sa null oder gueltig.
+    let h = unsafe {
+        CreateFileW(w.as_ptr(), GENERIC_WRITE, 0, sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut())
+    };
+    Handle::new(h).ok_or_else(last_error)
+}
+
+/// Alles schreiben und auf die Platte bringen.
+pub fn write_flush(h: &Handle, data: &[u8]) -> Result<(), u32> {
+    let len = u32::try_from(data.len()).map_err(|_| ERROR_WRITE_FAULT)?;
+    let mut written = 0u32;
+    // SAFETY: data gueltig fuer len Bytes.
+    if unsafe { WriteFile(h.raw(), data.as_ptr(), len, &mut written, std::ptr::null_mut()) } == 0 {
+        return Err(last_error());
+    }
+    if written != len {
+        return Err(ERROR_WRITE_FAULT);
+    }
+    // SAFETY: gueltiges Handle.
+    if unsafe { FlushFileBuffers(h.raw()) } == 0 { Err(last_error()) } else { Ok(()) }
+}
+
 /// `WriteNewSecureFile`: Datei neu anlegen (CREATE_NEW, Rechte aus `sddl` ab dem ersten Byte), vollstaendig
 /// schreiben und auf die Platte bringen; bei einem Fehler wird sie wieder geloescht.
 pub fn write_new_secure_file(path: &str, data: &[u8], sddl: &str) -> Result<(), u32> {
     use crate::win::Local;
-    use windows_sys::Win32::Foundation::ERROR_WRITE_FAULT;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
-    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, FILE_ATTRIBUTE_NORMAL};
+    use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
     let sddl_w = wide(sddl);
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: sddl_w nullterminiert; sd wird freigegeben.
@@ -172,27 +198,11 @@ pub fn write_new_secure_file(path: &str, data: &[u8], sddl: &str) -> Result<(), 
         lpSecurityDescriptor: sd,
         bInheritHandle: 0,
     };
-    let w = wide(path);
-    // SAFETY: w nullterminiert, sa gueltig.
-    let h = unsafe {
-        CreateFileW(w.as_ptr(), GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut())
-    };
-    let Some(h) = Handle::new(h) else { return Err(last_error()) };
-    let len = u32::try_from(data.len()).map_err(|_| ERROR_WRITE_FAULT)?;
-    let mut written = 0u32;
-    // SAFETY: data gueltig fuer len Bytes.
-    let r = if unsafe { WriteFile(h.raw(), data.as_ptr(), len, &mut written, std::ptr::null_mut()) } == 0 {
-        Err(last_error())
-    } else if written != len {
-        Err(ERROR_WRITE_FAULT)
-    // SAFETY: gueltiges Handle.
-    } else if unsafe { FlushFileBuffers(h.raw()) } == 0 {
-        Err(last_error())
-    } else {
-        Ok(())
-    };
+    let h = create_new(path, Some(&sa))?;
+    let r = write_flush(&h, data);
     drop(h);
     if r.is_err() {
+        let w = wide(path);
         // SAFETY: w nullterminiert.
         unsafe { DeleteFileW(w.as_ptr()) };
     }

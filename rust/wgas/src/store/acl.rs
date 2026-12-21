@@ -314,6 +314,27 @@ fn sid_to_string(sid: PSID) -> Option<String> {
     Some(unsafe { from_wide_ptr(s) })
 }
 
+/// `OwnedByCaller`: gehoert die geoeffnete Datei dem aufrufenden Benutzer (nicht nur einer seiner Gruppen)?
+pub fn owned_by_caller(h: &Handle) -> bool {
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: Ausgaben beschreibbar; sd wird freigegeben.
+    let se = unsafe {
+        GetSecurityInfo(
+            h.raw(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    let _free = Local(sd);
+    se == 0 && !owner.is_null() && sid_to_string(owner).is_some_and(|o| Some(o) == current_user_sid())
+}
+
 /// SID des eigenen Kontos als Text (S-1-5-21-...).
 pub fn current_user_sid() -> Option<String> {
     let mut tok = std::ptr::null_mut();

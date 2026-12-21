@@ -13,6 +13,8 @@ pub mod cli;
 #[cfg(windows)]
 pub mod config;
 #[cfg(windows)]
+pub mod crypto;
+#[cfg(windows)]
 pub mod engine;
 pub mod i18n;
 #[cfg(windows)]

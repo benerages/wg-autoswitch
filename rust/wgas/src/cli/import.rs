@@ -46,7 +46,7 @@ fn w16(s: &str) -> Vec<u16> {
 }
 
 /// Meldung zu `check` ausgeben; true = in Ordnung.
-fn check_conf(path: &str, buf: &[u8]) -> bool {
+pub(super) fn check_conf(path: &str, buf: &[u8]) -> bool {
     match check(buf) {
         Ok(()) => true,
         Err(Issue::Utf16) => {
@@ -138,7 +138,7 @@ fn read_tunnel_dpapi(path: &str, stem: &str) -> Option<Vec<u8>> {
 }
 
 /// `SameFile`: gleiches Volume, gleiche Datei-ID - unabhaengig von der Schreibweise des Pfads.
-fn same_file(a: &str, b: &str) -> bool {
+pub(super) fn same_file(a: &str, b: &str) -> bool {
     let info = |p: &str| -> Option<BY_HANDLE_FILE_INFORMATION> {
         let w = wide(p);
         // SAFETY: w nullterminiert.

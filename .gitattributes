@@ -9,3 +9,5 @@
 tests/fuzz_corpus/** binary
 # Fixtures der CLI-Vergleiche: Bytes unveraendert (UTF-16 LE, CRLF)
 tests/compat/fixtures/** binary
+# Referenzdateien der C++-Version fuer die Rust-Tests
+rust/wgas/tests/fixtures/** binary

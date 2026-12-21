@@ -82,6 +82,7 @@ function Events {
 
 . (Join-Path $PSScriptRoot 'Compare-Wfp.ps1')
 . (Join-Path $PSScriptRoot 'Compare-Install.ps1')
+. (Join-Path $PSScriptRoot 'Compare-Backup.ps1')
 
 try {
     # --- Einrichten mit der C++-Referenz
@@ -239,6 +240,9 @@ try {
     $cppRun = Invoke-InstallRun 'C++' $Cpp "$dir\ci.ini"
     $rustRun = Invoke-InstallRun 'Rust' $Rust "$dir\ci.ini"
     Compare-InstallRuns $cppRun $rustRun
+
+    # --- backup, export, restore: ueber Kreuz mit beiden Versionen
+    Compare-BackupRuns
 } catch {
     $script:failed++
     Write-Host "FEHLER  Abbruch: $_ $($_.ScriptStackTrace)"

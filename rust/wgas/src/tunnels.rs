@@ -16,7 +16,7 @@ use crate::config::load_config;
 use crate::i18n::t;
 use crate::scm::{Scm, TState, enum_tunnels, query_tunnel, svc_name};
 use crate::store::paths::Paths;
-use crate::win::{Local, last_error, wide};
+use crate::win::{Local, Secret, last_error, wide};
 use windows_sys::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, ERROR_SUCCESS};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
@@ -161,8 +161,8 @@ use crate::cli::out::{err, out};
 use crate::scm::{TUNNEL_WAIT_MS, stop_tunnel};
 use crate::store::files::{file_exists, read_small_file, wipe_file, write_new_secure_file};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_DATA,
-    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_TIMEOUT, ERROR_WRITE_FAULT, MAX_PATH,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_DATA, ERROR_INVALID_NAME,
+    ERROR_PATH_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_TIMEOUT, ERROR_WRITE_FAULT, MAX_PATH,
 };
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use windows_sys::Win32::System::Services::{QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SERVICE_QUERY_CONFIG};
@@ -335,6 +335,25 @@ pub fn tunnel_stem_from_file(file: &str) -> Option<String> {
     wgas_core::validate::is_valid_tunnel_name(&w).then(|| stem.to_string())
 }
 
+/// `TunnelConfigExists`: gespeicherte Datei des Tunnels vorhanden (verschluesselt oder Altbestand)?
+pub fn tunnel_config_exists(paths: &Paths, name: &str) -> bool {
+    [true, false].iter().any(|&dpapi| tunnel_file_path(paths, name, dpapi).is_some_and(|f| file_exists(&f)))
+}
+
+/// `ReadTunnelConfig`: gespeicherten Tunnel lesen und entschluesseln, sonst den Klartext-Altbestand (<= 1.5.2).
+pub fn read_tunnel_config(paths: &Paths, name: &str) -> Result<Secret, u32> {
+    let path = |dpapi| tunnel_file_path(paths, name, dpapi).ok_or(ERROR_INVALID_NAME);
+    match read_small_file(&path(true)?, MAX_TUNNEL_FILE_BYTES, true) {
+        Ok(enc) => return crate::store::dpapi::unprotect_tunnel(name, &enc).map(Secret),
+        Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => {}
+        Err(e) => return Err(e),
+    }
+    let max = usize::try_from(wgas_core::backup::K_MAX_TUNNEL_BYTES).unwrap_or(0);
+    read_small_file(&path(false)?, max, true)
+        .map(Secret)
+        .map_err(|e| if e == ERROR_PATH_NOT_FOUND { ERROR_FILE_NOT_FOUND } else { e })
+}
+
 pub fn tunnel_files(paths: &Paths, stem: &str) -> Option<TunnelFiles> {
     let final_path = tunnel_file_path(paths, stem, true)?;
     let legacy = tunnel_file_path(paths, stem, false)?;
@@ -361,7 +380,7 @@ pub struct TunnelUndo {
 }
 
 /// `LeftoverTunnelBak`: eine liegengebliebene .bak nie ueberschreiben. true = vorhanden (Meldung ausgegeben).
-fn leftover_tunnel_bak(stem: &str, bak: &str) -> bool {
+pub fn leftover_tunnel_bak(stem: &str, bak: &str) -> bool {
     if !file_exists(bak) {
         return false;
     }

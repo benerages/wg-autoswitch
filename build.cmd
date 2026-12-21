@@ -231,7 +231,7 @@ if not exist "%TOUT%" mkdir "%TOUT%"
 rem Alle Quelldateien fuer die Pruefung, ob jeder T(L"...")-Schluessel in src\i18n_table.h steht
 set "I18N_SRCS="
 for %%F in (src\*.cpp src\*.h) do call :addsrc "%%F"
-rem Rust-Quellen rekursiv (Unterordner wie cli\, store\); for /r liefert volle Pfade, daher in Anfuehrungszeichen
+rem Rust-Quellen rekursiv (Unterordner wie cli\, store\); for /r liefert volle Pfade, :addsrc kuerzt sie
 for /r rust\wgas\src %%F in (*.rs) do call :addsrc "%%F"
 cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_decide.exe tests\test_decide.cpp /link %TLINK% %TRUST% || goto :fail
 cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_i18n.exe tests\test_i18n.cpp /link %TLINK% || goto :fail
@@ -271,7 +271,10 @@ echo OK: ZIP-Export mit 7-Zip entpackt, Inhalte identisch, falsches Passwort abg
 exit /b 0
 
 :addsrc
-set "I18N_SRCS=%I18N_SRCS% "%~1""
+set "SRCFILE=%~1"
+rem Pfad relativ zum Projektordner: mit vollen Pfaden wird die Befehlszeile zu lang (hoechstens 8191 Zeichen)
+call set "SRCFILE=%%SRCFILE:%CD%\=%%"
+set "I18N_SRCS=%I18N_SRCS% "%SRCFILE%""
 exit /b 0
 
 rem --- Statische Analyse (MSVC /analyze) aller Quellen beider Programme, nur uebersetzen (/c).
