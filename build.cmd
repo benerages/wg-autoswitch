@@ -102,7 +102,7 @@ rem muss feindliche Eingaben ohne Panic verarbeiten (get statt [i], split_at_che
 :nopanic
 findstr /m /c:"panicked at" "%~1" >nul && (
   echo %~nx1 enthaelt die Rust-Panic-Laufzeit: Ein Code-Pfad in rust\wgas-core kann einen Panic ausloesen.
-  echo Suche: dumpbin -relocations rust\target\^<Ziel^>\release\wgas_core.lib ^| findstr panic
+  echo Suche: dumpbin -relocations rust\target\static\^<Ziel^>\release\wgas_core.lib ^| findstr panic
   exit /b 1
 )
 exit /b 0

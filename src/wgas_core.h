@@ -188,7 +188,3 @@ bool wgas_config_write(const wgas::Config* c, wchar_t* out, SizeT_wgas cap);
 // Layout wie in rust/wgas-core/src/ffi.rs (dort dieselben Pruefungen)
 static_assert(sizeof(WgasSection) == 5 * sizeof(void*), "WgasSection");
 static_assert(sizeof(WgasConfigError) == 12 + 64 * sizeof(wchar_t), "WgasConfigError");
-
-extern "C" {
-
-}  // extern "C"

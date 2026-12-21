@@ -383,30 +383,37 @@ jobs:
       - name: Install nightly and cargo-fuzz
         run: |
           set -euo pipefail
-          rustup toolchain install nightly --profile minimal
-          cargo +nightly install cargo-fuzz --locked --version 0.13.2
+          # Datierte Nightly: ein Fehler in einer neueren Nightly blockiert kein Release.
+          rustup toolchain install nightly-2026-12-20 --profile minimal
+          cargo +nightly-2026-12-20 install cargo-fuzz --locked --version 0.13.2
 
       - name: Fuzz wgas-core (60 s per target)
         working-directory: rust/fuzz
         run: |
           set -euo pipefail
-          # Startkorpus: die Dateien in tests/fuzz_corpus gehoeren zum C++-Fuzzer, ihr erstes Byte waehlt dort den
-          # Parser - fuer die Rust-Ziele ohne dieses Byte.
-          seeds() {
-            case "$1" in
-              status)       echo status pipe-fields ;;
-              release_json) echo release-json-x64 release-json-arm64 ;;
-              sha256sums)   echo sha256sums ;;
-              backup)       echo backup-container ;;
-              tunnel_keys)  echo tunnel-conf ;;
-              *)            echo ;;
-            esac
+          # Abhaengigkeiten nur laut rust/fuzz/Cargo.lock: vorab laden, danach ohne Netz bauen.
+          cargo +nightly-2026-12-20 fetch --locked
+          export CARGO_NET_OFFLINE=true
+          # Startkorpus: Die Dateien in tests/fuzz_corpus gehoeren zum C++-Fuzzer, ihr erstes Byte waehlt dort den
+          # Parser - fuer die Rust-Ziele ohne dieses Byte. status, pipe-fields und tunnel-conf sind UTF-16 LE: dafuer
+          # erwarten die Rust-Ziele 0xFF als erstes Byte (siehe fuzz_targets/common.rs). config: config.example.ini.
+          seed() {   # seed <ziel> <datei> <utf16: 0|1>
+            mkdir -p "seeds/$1"
+            { if [ "$3" = 1 ]; then printf '\377'; fi; tail -c +2 "../../tests/fuzz_corpus/$2"; } > "seeds/$1/$2"
           }
+          mkdir -p seeds/config
+          cp ../../config.example.ini seeds/config/
+          seed status status 1
+          seed status pipe-fields 1
+          seed release_json release-json-x64 0
+          seed release_json release-json-arm64 0
+          seed sha256sums sha256sums 0
+          seed backup backup-container 0
+          seed tunnel_keys tunnel-conf 1
           for t in config status release_json sha256sums backup tunnel_keys; do
-            mkdir -p "corpus/$t" "seeds/$t"
-            for s in $(seeds "$t"); do tail -c +2 "../../tests/fuzz_corpus/$s" > "seeds/$t/$s"; done
+            mkdir -p "corpus/$t"
             # erster Ordner: neue Eingaben (verworfen), zweiter: Startkorpus (nur lesen)
-            cargo +nightly fuzz run "$t" "corpus/$t" "seeds/$t" -- -max_total_time=60
+            cargo +nightly-2026-12-20 fuzz run "$t" "corpus/$t" "seeds/$t" -- -max_total_time=60
           done
 
       - name: Upload fuzz findings

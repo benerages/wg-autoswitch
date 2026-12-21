@@ -30,7 +30,7 @@ build.cmd x64       & rem x64 build
 
 Release builds use `/GS /guard:cf /sdl`, `/DYNAMICBASE /NXCOMPAT` and on x64 `/CETCOMPAT`; warnings are errors. Tests, analysis and fuzzing use the same language, warning and hardening options and defines as the release (`BASEFLAGS` in `build.cmd`: among others no C++ exceptions, no RTTI, `/sdl`), so they check the code as it ships; the unit tests are also optimized (`/O1`), the AddressSanitizer tests run with `ASAN_OPTIONS=windows_hook_rtl_allocators=true` so that `HeapAlloc`/`LocalAlloc` memory is checked too. `set WGAS_SPECTRE=1` adds `/Qspectre` (opt-in until it has been verified in CI for both architectures). `build.cmd test` also checks that every `T(L"…")` text in `src\` has an entry in `src\i18n_table.h`. CI also installs, upgrades and uninstalls the MSI packages on x64 and ARM64 runners and runs a real `wgas update` with a test package ([`packaging/msi/Test-Msi.ps1`](../packaging/msi/Test-Msi.ps1)).
 
-Each binary is about 320–370 KB. If `wgas-gui.exe` is still running, the linker cannot overwrite it, so choose **Exit** in the tray menu first. Optionally `set WGAS_SIGN_THUMB=<certificate thumbprint>` signs both binaries.
+Each binary is about 360–410 KB. If `wgas-gui.exe` is still running, the linker cannot overwrite it, so choose **Exit** in the tray menu first. Optionally `set WGAS_SIGN_THUMB=<certificate thumbprint>` signs both binaries.
 
 ### Static analysis
 
@@ -65,7 +65,10 @@ The WiX version for the tool and both extensions is set once (`WIX_VERSION` in `
 ## Layout
 
 ```
-src/decide.h     decision logic (no Windows headers; unit tests in tests/)
+src/decide.h     types and constants of the decision logic; the functions forward to rust/wgas-core
+src/wgas_core.h  C interface of rust/wgas-core (declarations, shared structs, error codes)
+rust/wgas-core/  Rust crate: decision logic and all parsers (config, status, update, backup, tunnel keys)
+rust/fuzz/       cargo-fuzz targets for the Rust parsers (CI job fuzz-core)
 src/i18n.*       language selection; src/i18n_table.h holds the German/English texts
 src/common.*     paths, config read/write, network features, tunnel services, pipe client
 src/wgas.cpp     service (event loop, pipe server) and command line
