@@ -42,7 +42,7 @@ inline constexpr int  kFlyMaxTun           = 6;
 
 enum : int {
     IDC_STATUS = 100, IDC_INSTALL, IDC_TUNLIST, IDC_CONNECT, IDC_AUTO,
-    IDC_IMPORT, IDC_CLIP, IDC_EDIT, IDC_REMOVE,
+    IDC_IMPORT, IDC_CLIP, IDC_EXPORT, IDC_EDIT, IDC_REMOVE,
     IDC_TRUST, IDC_RULES, IDC_RNEW, IDC_RDEL, IDC_RUP, IDC_RDOWN,
     IDC_DEFLBL, IDC_DEFAULT, IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_APPLY, IDC_HEALTH, IDC_FALLBACK, IDC_LEAK,
     IDC_BACKUP, IDC_RESTORE,
@@ -174,7 +174,9 @@ LRESULT CALLBACK FormProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 int RunTunnelEditor(const wchar_t* mode, const wchar_t* arg);
 // Passwort fuer Sicherung (backup = true: zwei Felder, mindestens kMinBackupPasswordChars Zeichen) bzw.
 // Wiederherstellung (ein Feld). out: UTF-16, nach Gebrauch mit SecureZeroMemory loeschen. false = abgebrochen.
-bool AskBackupPassword(HWND owner, bool backup, wchar_t* out, int cap);
+// Passwortdialog: Sicherung (zweimal), Wiederherstellung (einmal), ZIP-Export (zweimal, nur ASCII).
+enum class PwMode { Backup, Restore, ZipExport };
+bool AskBackupPassword(HWND owner, PwMode mode, wchar_t* out, int cap);
 
 // =====================================================================================
 // gui_eventlog.cpp - Ereignisprotokoll des Dienstes

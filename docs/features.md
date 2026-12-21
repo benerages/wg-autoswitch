@@ -34,6 +34,12 @@ Everything WG-AutoSwitch does, with the exact limits and timings. For a short ov
 - Use it to move to a new PC or after reinstalling Windows: the DPAPI-encrypted tunnel files only work on the PC that wrote them, the backup works anywhere.
 - The password must have at least 8 characters and is asked twice when backing up. Before restoring, the window asks for confirmation; restore checks the configuration and every tunnel in the backup before it changes anything, and a tunnel whose content is unchanged is not reinstalled (a running tunnel is not interrupted). If a tunnel or the configuration cannot be restored, the tunnels already restored are reset to their previous state, so nothing is half done. After restoring, a warning names tunnels the rules use that exist neither on this PC nor in the backup. The previous `config.ini` is kept as `config.ini.bak`. See [Security](security.md#security) for the encryption.
 
+## Export tunnels as ZIP
+
+- Page *Tunnels*: **Export as ZIP …** writes every tunnel stored by WG-AutoSwitch as a plain `<name>.conf` file into one ZIP archive protected with a password (AES-256, WinZip AE-2 format). Open it with 7-Zip, WinRAR or Keka, or import the files into the WireGuard app on another device; Windows Explorer cannot extract AES-encrypted ZIP files. Also on the command line: `wgas export`.
+- The archive contains the private keys of your tunnels and is protected only by the password: at least 8 characters, asked twice, printable ASCII only (ZIP programs encode other characters differently). File names stay visible in the archive; the contents do not. After writing, the archive is read back and checked before the export is reported as done.
+- Unlike a backup, the export holds only tunnels, no rules or settings, and cannot be restored with **Restore …**.
+
 ## Updates
 
 - The tray app checks GitHub once a day for a newer release and shows a notification (can be turned off in the tray menu; see [PRIVACY.md](../PRIVACY.md)).

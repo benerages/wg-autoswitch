@@ -84,9 +84,12 @@ jobs:
           cargo test --locked
           if ($LASTEXITCODE -ne 0) { throw 'cargo test' }
 
-      # Enthaelt die Pruefung, dass jeder T(L"...")-Schluessel aus src/ in src/i18n_table.h steht.
+      # Enthaelt die Pruefung, dass jeder T(L"...")-Schluessel aus src/ in src/i18n_table.h steht,
+      # und das Entpacken des ZIP-Exports mit 7-Zip (auf windows-latest vorinstalliert, hier Pflicht).
       - name: Unit tests
         shell: cmd
+        env:
+          WGAS_REQUIRE_7Z: "1"
         run: build.cmd test
 
       # Dieselben Tests mit AddressSanitizer (MSVC: nur x64; der Runner ist x64).
