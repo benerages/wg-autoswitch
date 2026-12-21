@@ -130,3 +130,16 @@ fn ffi_backup_parse() {
         assert!(!wgas_backup_parse(core::ptr::null(), 0, out.as_mut_ptr(), 4, &mut count));
     }
 }
+
+#[test]
+fn ffi_zeroes_output_on_every_failure() {
+    let r = valid().0;
+    let mut out = vec![BackupEntryC::ZERO; 4];
+    out[0].kind = 7;
+    out[3].len = 9;
+    let mut count = -1;
+    unsafe {
+        assert!(!wgas_backup_parse(r.as_ptr(), 3, out.as_mut_ptr(), 4, &mut count));
+    }
+    assert!(out.iter().all(|e| e.kind == 0 && e.len == 0));
+}

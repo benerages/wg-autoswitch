@@ -251,3 +251,19 @@ fn ffi_exports() {
         assert_eq!(l[0] as usize, core::mem::size_of::<UpdateInfo>());
     }
 }
+
+#[test]
+fn missing_arch_or_repo_accepts_nothing() {
+    // ohne Architektur kein Paket (1.9: ParseMsiPackageName mit arch == nullptr -> false)
+    assert_eq!(parse_msi_package_name(&w("wg-autoswitch-1.0.0-windows-.msi"), &[]), None);
+    let js = format!(
+        "{{\"assets\": [{}, {}]}}",
+        asset("https://github.com/benerages/wg-autoswitch/releases/download/v1/wg-autoswitch-1.0.0-windows-.msi"),
+        asset("https://github.com//releases/download/v1/SHA256SUMS.txt")
+    );
+    let mut u = Box::new(UpdateInfo::zeroed());
+    parse_release_json(js.as_bytes(), &[], &w(REPO), &mut u);
+    assert!(wstr(&u.pkg_url).is_empty());
+    parse_release_json(js.as_bytes(), &w("x64"), &[], &mut u);
+    assert!(wstr(&u.sums_url).is_empty()); // ohne Repository keine Adresse
+}

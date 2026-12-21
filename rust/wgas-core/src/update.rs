@@ -64,7 +64,7 @@ pub const SIG_NAME: &[WChar] = w!("SHA256SUMS.txt.sig");
 pub fn parse_msi_package_name(name: &[WChar], arch: &[WChar]) -> Option<[u32; 3]> {
     const PREFIX: &[WChar] = w!("wg-autoswitch-");
     let (name, arch) = (wstr(name), wstr(arch));
-    if !starts_with_i(name, PREFIX) {
+    if arch.is_empty() || !starts_with_i(name, PREFIX) {
         return None;
     }
     let v = name.get(PREFIX.len()..)?;
@@ -387,6 +387,9 @@ fn download_prefix<'a>(repo: &[WChar], buf: &'a mut [WChar; 200]) -> &'a [WChar]
 /// Liest das Release-Objekt: oberste Felder `tag_name`, `html_url`, `body` und `assets[].browser_download_url`
 /// (nur Projektadressen; Paket fuer `arch`, SHA256SUMS.txt und .sig). Andere Felder von `u` bleiben.
 pub fn parse_release_json(js: &[u8], arch: &[WChar], repo: &[WChar], u: &mut UpdateInfo) {
+    if wstr(repo).is_empty() {
+        return; // ohne Repository keine Projektadresse
+    }
     let mut prefix_buf = [0 as WChar; 200];
     let prefix = download_prefix(repo, &mut prefix_buf);
     let mut tmp = [0u8; 16384];

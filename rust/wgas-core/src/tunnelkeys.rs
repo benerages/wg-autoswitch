@@ -153,7 +153,7 @@ struct Out<'a> {
 impl Out<'_> {
     fn put(&mut self, s: &[WChar]) {
         for &c in s {
-            if self.len + 1 < self.buf.len()
+            if self.len.saturating_add(1) < self.buf.len()
                 && let Some(slot) = self.buf.get_mut(self.len)
             {
                 *slot = c;

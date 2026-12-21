@@ -12,6 +12,19 @@ use crate::types::*;
 use crate::validate;
 use core::mem::{offset_of, size_of};
 
+/// Ausgabepuffer aus C++ (darf ungenullt sein, z. B. HeapAlloc ohne HEAP_ZERO_MEMORY): erst mit Nullbytes
+/// fuellen, dann als Slice verwenden - eine Referenz auf ungenullten Speicher waere in Rust undefiniert.
+///
+/// # Safety
+/// `p` zeigt auf `n` beschreibbare Elemente; fuer `T` sind Nullbytes ein gueltiger Wert.
+pub unsafe fn zeroed_out<'a, T>(p: *mut T, n: usize) -> &'a mut [T] {
+    // SAFETY: laut Vertrag beschreibbar, und nach dem Nullen gueltig.
+    unsafe {
+        core::ptr::write_bytes(p, 0, n);
+        core::slice::from_raw_parts_mut(p, n)
+    }
+}
+
 /// Feld aus Zeiger + Anzahl; nullptr oder Anzahl <= 0 = leer.
 ///
 /// # Safety
@@ -508,7 +521,7 @@ pub unsafe extern "C" fn wgas_config_write(c: *const Config, out: *mut WChar, ca
     if c.is_null() || out.is_null() || cap == 0 {
         return false;
     }
-    let buf = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    let buf = unsafe { zeroed_out(out, cap) };
     crate::config::write_config(unsafe { &*c }, buf)
 }
 
@@ -640,7 +653,7 @@ pub unsafe extern "C" fn wgas_parse_sha256sums(
     if text.is_null() || file.is_null() || hex_out.is_null() || cap < 65 {
         return false;
     }
-    let out = unsafe { core::slice::from_raw_parts_mut(hex_out, cap) };
+    let out = unsafe { zeroed_out(hex_out, cap) };
     if let Some(first) = out.first_mut() {
         *first = 0;
     }
@@ -723,11 +736,15 @@ pub unsafe extern "C" fn wgas_backup_parse(
         return false;
     }
     unsafe { count.write(0) };
-    if plain.is_null() || out.is_null() || cap <= 0 || len < 4 {
+    if out.is_null() || cap <= 0 {
+        return false;
+    }
+    // Zuerst nullen: bei jedem Fehler ist out leer, und Rust sieht nie ungenullten Speicher.
+    let out = unsafe { zeroed_out(out, usize::try_from(cap).unwrap_or(0)) };
+    if plain.is_null() || len < 4 {
         return false;
     }
     let plain = unsafe { core::slice::from_raw_parts(plain, len) };
-    let out = unsafe { core::slice::from_raw_parts_mut(out, usize::try_from(cap).unwrap_or(0)) };
     match crate::backup::backup_parse(plain, out) {
         Some(n) => {
             unsafe { count.write(i32::try_from(n).unwrap_or(0)) };
@@ -747,7 +764,7 @@ unsafe fn text_and_out<'a>(
     cap: usize,
 ) -> (&'a [WChar], &'a mut [WChar]) {
     let t: &[WChar] = if text.is_null() { &[] } else { unsafe { core::slice::from_raw_parts(text, len) } };
-    let o: &mut [WChar] = if out.is_null() { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(out, cap) } };
+    let o: &mut [WChar] = if out.is_null() { &mut [] } else { unsafe { zeroed_out(out, cap) } };
     (t, o)
 }
 
@@ -768,6 +785,8 @@ pub unsafe extern "C" fn wgas_hide_tunnel_keys(
         return 0;
     }
     let (t, o) = unsafe { text_and_out(text, len, out, cap) };
+    // k darf ungenullt sein (wird ohnehin neu geschrieben): erst nullen, dann als Referenz verwenden.
+    unsafe { core::ptr::write_bytes(k, 0, 1) };
     crate::tunnelkeys::hide_tunnel_keys(t, unsafe { &mut *k }, o)
 }
 

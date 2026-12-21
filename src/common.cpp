@@ -202,7 +202,7 @@ bool ReadSection(const wchar_t* path, const wchar_t* sec, wchar_t* buf, WgasSect
     if (out.tooLarge) return false;
     if (n == 0) buf[0] = buf[1] = 0;
     out.body = buf;
-    out.bodyLen = n + 2;   // samt der beiden abschliessenden Nullzeichen
+    out.bodyLen = n ? n + 1 : 2;   // bis einschliesslich des letzten Nullzeichens (nur gelesene Zeichen)
     return true;
 }
 
