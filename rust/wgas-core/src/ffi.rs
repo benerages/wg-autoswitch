@@ -1,7 +1,102 @@
-//! C-Schnittstelle (src/wgas_core.h), die nicht zu einem Fachmodul gehoert.
+//! C-Schnittstelle (src/wgas_core.h).
+//!
+//! Vertrag fuer alle Exporte: Textzeiger sind nullterminiert oder nullptr (= leer); Ausgabezeiger zeigen auf
+//! beschreibbaren Speicher der angegebenen Groesse. Bei `false` bleibt die Ausgabe unveraendert.
 
+use crate::WChar;
 use crate::types::*;
+use crate::validate;
 use core::mem::{offset_of, size_of};
+
+/// Nullterminierter Text als Ausschnitt (ohne das Nullzeichen); nullptr = leer.
+///
+/// # Safety
+/// `p` ist nullptr oder zeigt auf einen nullterminierten `WChar`-Text, der waehrend `'a` gueltig bleibt.
+pub unsafe fn cstr<'a>(p: *const WChar) -> &'a [WChar] {
+    if p.is_null() {
+        return &[];
+    }
+    let mut n = 0;
+    // SAFETY: laut Vertrag nullterminiert; gelesen wird nur bis einschliesslich des Nullzeichens.
+    unsafe {
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        core::slice::from_raw_parts(p, n)
+    }
+}
+
+/// Schreibt `v` nach `out`, falls vorhanden; gibt zurueck, ob `v` vorhanden war.
+///
+/// # Safety
+/// `out` ist nullptr oder beschreibbar.
+unsafe fn put<T>(out: *mut T, v: Option<T>) -> bool {
+    match v {
+        Some(v) if !out.is_null() => {
+            // SAFETY: laut Vertrag beschreibbar.
+            unsafe { out.write(v) };
+            true
+        }
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// # Safety
+/// Siehe Modul-Vertrag; `out` fasst 6 Bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_parse_mac(s: *const WChar, out: *mut u8) -> bool {
+    unsafe { put(out.cast::<[u8; 6]>(), validate::parse_mac(cstr(s))) }
+}
+
+/// # Safety
+/// Siehe Modul-Vertrag.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_parse_uint(s: *const WChar, out: *mut u32) -> bool {
+    unsafe { put(out, validate::parse_uint(cstr(s))) }
+}
+
+/// # Safety
+/// Siehe Modul-Vertrag.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_parse_seconds(s: *const WChar, out_ms: *mut u32) -> bool {
+    unsafe { put(out_ms, validate::parse_seconds(cstr(s))) }
+}
+
+/// # Safety
+/// Siehe Modul-Vertrag; `out` fasst 3 Zahlen.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_parse_version(s: *const WChar, out: *mut u32) -> bool {
+    unsafe { put(out.cast::<[u32; 3]>(), validate::parse_version(cstr(s))) }
+}
+
+/// # Safety
+/// Siehe Modul-Vertrag.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_is_reserved_dos_name(s: *const WChar) -> bool {
+    validate::is_reserved_dos_name(unsafe { cstr(s) })
+}
+
+/// # Safety
+/// Siehe Modul-Vertrag.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_is_valid_tunnel_name(s: *const WChar) -> bool {
+    validate::is_valid_tunnel_name(unsafe { cstr(s) })
+}
+
+/// # Safety
+/// Siehe Modul-Vertrag.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_is_valid_rule_name(s: *const WChar) -> bool {
+    validate::is_valid_rule_name(unsafe { cstr(s) })
+}
+
+/// # Safety
+/// Siehe Modul-Vertrag.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_is_valid_dns_suffix(s: *const WChar) -> bool {
+    validate::is_valid_dns_suffix(unsafe { cstr(s) })
+}
 
 /// Spiegel von `WgasLayout` in src/wgas_core.h.
 #[repr(C)]

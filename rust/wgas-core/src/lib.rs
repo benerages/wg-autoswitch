@@ -14,6 +14,7 @@ pub type WChar = u32;
 pub mod ffi;
 pub mod text;
 pub mod types;
+pub mod validate;
 
 /// Version der C-Schnittstelle (src/wgas_core.h); erhoeht sich bei jeder inkompatiblen Aenderung.
 pub const ABI_VERSION: u32 = 1;
