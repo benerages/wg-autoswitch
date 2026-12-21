@@ -7,4 +7,6 @@
 pub const VERSION: &str = env!("WGAS_VERSION");
 
 pub mod cfmt;
+pub mod cli;
 pub mod i18n;
+pub mod store;

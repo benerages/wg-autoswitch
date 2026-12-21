@@ -1,10 +1,6 @@
 //! wgas.exe - Dienst und Kommandozeile von WG-AutoSwitch.
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(args.first().map(String::as_str), Some("version" | "--version")) {
-        println!("WG-AutoSwitch {}", wgas::VERSION);
-        return;
-    }
-    std::process::exit(2);
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    std::process::exit(wgas::cli::run(&args));
 }

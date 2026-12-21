@@ -1,0 +1,9 @@
+# Aufrufe ohne Dienst und ohne Adminrechte (Compare-Cli.ps1)
+<keine>
+version
+--version
+VERSION
+foo
+connect
+portal x y
+backup
