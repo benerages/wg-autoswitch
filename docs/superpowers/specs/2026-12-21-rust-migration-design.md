@@ -146,8 +146,9 @@ Danach ist kein C++ mehr im Projekt; `build.cmd` und MSVC-Abhängigkeiten werden
   hat; jede neue Abhängigkeit wird im PR begründet. `Cargo.lock` wird eingecheckt.
 - Release-Profil: `panic = "abort"`, LTO, `opt-level` auf Grösse, `codegen-units = 1`, statische
   C-Laufzeit; Härtung (Control Flow Guard, CET-Kompatibilität) über Linker-Optionen wie heute.
-- Übersetzungen: die bestehende Tabelle `i18n_table.h` wird in Etappe 1 in ein gemeinsames Datenformat
-  überführt, aus dem C++ und Rust lesen; die i18n-Prüfung (jeder verwendete Schlüssel übersetzt) bleibt.
+- Übersetzungen: die bestehende Tabelle `i18n_table.h` wird in Etappe 2 (nicht 1, Nachtrag 21.12.2026) in ein
+  gemeinsames Datenformat überführt, aus dem C++ und Rust lesen; in Etappe 1 liefert Rust nur Fehlercodes mit
+  Feldern, die Texte erzeugt C++. Die i18n-Prüfung (jeder verwendete Schlüssel übersetzt) bleibt.
 - CI: Rust-Toolchain auf beiden Runnern, `cargo test`, `cargo clippy -D warnings`, Fuzzing-Kurzlauf,
   danach der bestehende Build- und MSI-Testablauf.
 - Lokal: Rust wird per `rustup` installiert (einmalig, mit Zustimmung des Benutzers).

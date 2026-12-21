@@ -15,7 +15,9 @@ Requirements: [Build Tools for Visual Studio 2026](https://visualstudio.microsof
 - *MSVC ARM64 build tools* (for ARM64) and *MSVC x64/x86 build tools* (for x64)
 - Windows 11 SDK (10.0.22621 or newer)
 
-No other dependencies: C++20 and Win32 only, no frameworks. `build.cmd` finds the newest installed Visual Studio / Build Tools via `vswhere` and works from a plain command prompt. Building from the Visual Studio IDE also works: open the folder and use the tasks from `tasks.vs.json` (right-click the root folder).
+and [Rust](https://rustup.rs) via `rustup` (since 1.10.0: the decision logic and all parsers are in the Rust crate `rust/wgas-core`, linked statically into both programs). `rustup` installs the pinned version and targets from `rust/rust-toolchain.toml` on the first build; `build.cmd` also finds `cargo` in `%USERPROFILE%\.cargo\bin`. The crate has no dependencies besides the Rust standard library.
+
+No other dependencies: C++20, Rust and Win32 only, no frameworks. `build.cmd` finds the newest installed Visual Studio / Build Tools via `vswhere` and works from a plain command prompt. Building from the Visual Studio IDE also works: open the folder and use the tasks from `tasks.vs.json` (right-click the root folder).
 
 ```bat
 build.cmd test      & rem unit tests (decision logic, translation table and coverage, parsers)
@@ -35,6 +37,8 @@ Each binary is about 320–370 KB. If `wgas-gui.exe` is still running, the linke
 `build.cmd analyze` compiles all sources of both programs with MSVC `/analyze` (no linking; output and log in `build\analyze\`). The printf-style helpers (`FormatBuf`, `FormatExact`, `Appendf` in `src/common.h`, `Out`, `Err`, `Warn`, `Log` in `src/wgas.cpp`) are annotated with `_Printf_format_string_`, and `WGAS_FMTCHECK` turns `T(L"…")` into the literal itself (`src/i18n.h`), so the analyzer can compare each format string with its arguments. The step fails only on format errors (missing or extra arguments, wrong type, narrow/wide mix-up, wrong size: C6063, C6064, C6066, C6067, C6270–C6274, C6284, C6302, C6303, C6328) and on ordinary compiler errors. All other analysis warnings are only listed in the log (`/analyze:WX-`): the existing code has never been analyzed, so making them all errors would block every build until each one is reviewed. The format check uses the log rather than `/we6064` and similar, because that works the same with every MSVC version.
 
 ### Fuzzing
+
+The Rust parsers are also fuzzed directly with `cargo-fuzz` (CI job `fuzz-core`, Linux, nightly toolchain; targets in `rust/fuzz/fuzz_targets/`, 60 s each, seeded from `tests/fuzz_corpus/`). `build.cmd` fails if the Rust panic runtime is linked into `wgas.exe` or `wgas-gui.exe`: a panic would end the service, so `wgas-core` must handle every input without one.
 
 `build.cmd fuzz [seconds]` builds [`tests/fuzz_parsers.cpp`](../tests/fuzz_parsers.cpp) with `/fsanitize=fuzzer /fsanitize=address` and runs it (default 60 s). The first input byte selects the parser: decrypted backup container, release JSON, `SHA256SUMS.txt`, the service's status reply, hiding/restoring tunnel keys, pipe fields. Seed inputs are in `tests/fuzz_corpus/`; new inputs go to `build\fuzz\corpus\`. A crash leaves `build\fuzz\crash-*` (CI: artifact `fuzz-crashes`); reproduce it with `build\fuzz\fuzz_parsers.exe build\fuzz\crash-…`.
 

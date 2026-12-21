@@ -33,3 +33,8 @@ msi-logs/
 
 # Rust-Build (build.cmd: rust\target\static, rust\target\dynamic)
 rust/target/
+# Fuzzing (rust/fuzz): Build, erzeugte Eingaben, Funde
+rust/fuzz/target/
+rust/fuzz/corpus/
+rust/fuzz/artifacts/
+rust/fuzz/coverage/
