@@ -57,7 +57,8 @@ function Get-SetupState([string] $source) {
     }
     "Dienst $((Get-Service WgAutoSwitch -ErrorAction SilentlyContinue).Status)"
     foreach ($s in Get-Service 'WireGuardTunnel$*' -ErrorAction SilentlyContinue | Sort-Object Name) {
-        "$($s.Name) $($s.Status) | $((& sc.exe qc $s.Name | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' / ')"
+        "Tunnelstatus $($s.Name) $($s.Status)"
+        "$($s.Name) | $((& sc.exe qc $s.Name | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' / ')"
         "$($s.Name) sdshow | $((& sc.exe sdshow $s.Name) -join '')"
     }
     foreach ($p in $progDir, $dataDir, $tunDir, $cfgFile) { "Rechte $p | $(Get-Sddl $p)" }
@@ -146,9 +147,13 @@ function Invoke-InstallRun([string] $label, [string] $exe, [string] $ini) {
     $log
 }
 
+# Bekannte Abweichung: 1.10 kann einen gerade gestarteten Tunnel nicht anhalten (Warnung 1052, er laeuft weiter), Rust
+# wartet den Start ab (scm.rs: stop_tunnel). Verglichen wird ohne diese Zeilen; Rust darf die Warnung nie zeigen.
 function Compare-InstallRuns($cpp, $rust) {
     foreach ($name in $cpp.Keys) {
-        $diff = @(Compare-Object -CaseSensitive $cpp[$name] $rust[$name])
+        $known = @($rust[$name] -match '\b1052\b')
+        Check "${name}: Rust haelt gestartete Tunnel an" ($known.Count -eq 0) ($known -join ' | ')
+        $diff = @(Compare-Object -CaseSensitive @($cpp[$name] -notmatch '\b1052\b|^Tunnelstatus ') @($rust[$name] -notmatch '^Tunnelstatus '))
         Check "$name wie C++ ($($cpp[$name].Count) Zeilen)" ($cpp[$name].Count -gt 15 -and $diff.Count -eq 0)
         $diff | Select-Object -First 12 | ForEach-Object { Write-Host "  $($_.SideIndicator) $($_.InputObject)" }
     }

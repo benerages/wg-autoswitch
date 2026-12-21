@@ -13,8 +13,8 @@ use crate::win::{from_wide_ptr, last_error, wide};
 use wgas_core::types::Config;
 use wgas_core::validate::{is_valid_tunnel_name, str_ieq};
 use windows_sys::Win32::Foundation::{
-    ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST,
-    ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_REQUEST_TIMEOUT, ERROR_TIMEOUT,
+    ERROR_INVALID_SERVICE_CONTROL, ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_REQUEST_TIMEOUT, ERROR_TIMEOUT,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
@@ -119,31 +119,45 @@ pub fn wait_while(h: &Scm, pending: u32, timeout_ms: u32) -> bool {
     service_status(h).is_some_and(|ss| ss.dwCurrentState != pending)
 }
 
-/// Tunnel stoppen und bis `wait_ms` auf STOPPED warten. 0 = gestoppt (auch: lief nicht), sonst Win32-Code.
+/// Tunnel stoppen und insgesamt bis `wait_ms` auf STOPPED warten. 0 = gestoppt (auch: lief nicht), sonst Win32-Code.
+///
+/// Anders als 1.10: Direkt nach dem Start lehnt ein Tunneldienst den Stopp noch ab (Fehler 1052/1061). 1.10 gab dann
+/// auf; WireGuard merkte den laufenden Dienst beim Deinstallieren nur zum Loeschen vor, und ein abgebrochenes restore
+/// konnte den bisherigen Tunnel nicht zuruecksetzen. Hier wird der Stopp innerhalb der Frist wiederholt.
 pub fn stop_tunnel(scm: &Scm, tunnel: &str, wait_ms: u32) -> u32 {
     let h = match scm.service(&svc_name(tunnel), SERVICE_STOP | SERVICE_QUERY_STATUS) {
         Ok(h) => h,
         Err(e) => return e,
     };
-    let mut ss: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-    let stopped = |h: &Scm| {
-        wait_while(h, SERVICE_STOP_PENDING, wait_ms)
-            && service_status(h).is_some_and(|s| s.dwCurrentState == SERVICE_STOPPED)
-    };
-    // SAFETY: ss beschreibbar.
-    if unsafe { ControlService(h.raw(), SERVICE_CONTROL_STOP, &mut ss) } == 0 {
+    let mut left = wait_ms;
+    loop {
+        // SAFETY: mit Nullen gueltig.
+        let mut ss: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        // SAFETY: ss beschreibbar.
+        if unsafe { ControlService(h.raw(), SERVICE_CONTROL_STOP, &mut ss) } != 0 {
+            break;
+        }
         let e = last_error();
         if e == ERROR_SERVICE_NOT_ACTIVE {
             return 0;
         }
-        if e == ERROR_SERVICE_CANNOT_ACCEPT_CTRL
-            && service_status(&h).is_some_and(|s| s.dwCurrentState == SERVICE_STOP_PENDING)
-        {
-            return if stopped(&h) { 0 } else { ERROR_TIMEOUT };
+        if e != ERROR_SERVICE_CANNOT_ACCEPT_CTRL && e != ERROR_INVALID_SERVICE_CONTROL {
+            return e;
         }
-        return e;
+        match service_status(&h).map(|s| s.dwCurrentState) {
+            Some(SERVICE_STOPPED) => return 0,
+            Some(SERVICE_STOP_PENDING) => break,
+            Some(SERVICE_START_PENDING | SERVICE_RUNNING) if left > 0 => {
+                // SAFETY: einfacher Systemaufruf.
+                unsafe { Sleep(100) };
+                left = left.saturating_sub(100);
+            }
+            _ => return e,
+        }
     }
-    if stopped(&h) { 0 } else { ERROR_TIMEOUT }
+    let stopped = wait_while(&h, SERVICE_STOP_PENDING, left)
+        && service_status(&h).is_some_and(|s| s.dwCurrentState == SERVICE_STOPPED);
+    if stopped { 0 } else { ERROR_TIMEOUT }
 }
 
 /// Tunnel starten und bis `TUNNEL_WAIT_MS` auf RUNNING warten. 0 = laeuft, sonst Win32-Code (Exitcode des Dienstes).

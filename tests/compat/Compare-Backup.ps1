@@ -106,6 +106,10 @@ function Invoke-RestoreRun($run, [byte[]] $backup) {
     Invoke-Step $run 'restore leere Datei' 1 @('restore', "$work\defekt.wgasbackup", (New-PwFile $pw))
 
     Invoke-Step $run 'restore auf leerem Rechner' 0 @('restore', $bak, (New-PwFile $pw))
+    if ($n -eq 'Rust') {
+        $on = @($run.Log['restore auf leerem Rechner'] -match '^Tunnelstatus ' -notmatch ' Stopped$')
+        Check "${n}: neue Tunnel sind angehalten" ($on.Count -eq 0) ($on -join ', ')
+    }
     $null = Wgas $run.Exe @('export', $zip, (New-PwFile $zipPw))
     Test-Export "$n nach restore" $all
     # laufender, unveraenderter Tunnel wird nicht unterbrochen
@@ -114,17 +118,23 @@ function Invoke-RestoreRun($run, [byte[]] $backup) {
     Invoke-Step $run 'restore unveraendert' 0 @('restore', $bak, (New-PwFile $pw))
     Check "${n}: laufender Tunnel nicht unterbrochen" ($before -and $before -eq (Get-CimInstance Win32_Service -Filter "Name='WireGuardTunnel`$$a'").ProcessId)
 
-    # b anders: ersetzt; danach ein Fehler nach dem Ersetzen: alles zurueck
+    # b anders: ersetzt
     $edit = { $null = New-Item -ItemType Directory -Force "$work\anders"; Copy-Item "$dir\$a.conf" "$work\anders\$b.conf"; $null = Wgas $Cpp @('import', "$work\anders\$b.conf") }
     & $edit
     Invoke-Step $run 'restore ersetzt geaenderten Tunnel' 0 @('restore', $bak, (New-PwFile $pw))
-    & $edit
-    Remove-Item "$cfgFile.bak" -Force -ErrorAction SilentlyContinue
-    $null = New-Item -ItemType SymbolicLink "$cfgFile.bak" -Target "$dir\ci.ini"
-    Invoke-Step $run 'restore scheitert an config.ini' 1 @('restore', $bak, (New-PwFile $pw))
-    Remove-Item "$cfgFile.bak" -Force
-    $null = Wgas $run.Exe @('export', $zip, (New-PwFile $zipPw))
-    Test-Export "$n nach Ruecksetzen" @{ $a = "$dir\$a.conf"; $b = "$dir\$a.conf"; 'wgas-ci-c' = "$dir\$b.conf" }
+    # Fehler nach dem Ersetzen: alles zurueck. Nur Rust - 1.10 kann den eben gestarteten Tunnel nicht anhalten und damit
+    # nicht zuruecksetzen (siehe Compare-InstallRuns).
+    if ($n -eq 'Rust') {
+        & $edit
+        Remove-Item "$cfgFile.bak" -Force -ErrorAction SilentlyContinue
+        $null = New-Item -ItemType SymbolicLink "$cfgFile.bak" -Target "$dir\ci.ini"
+        $r = Wgas $run.Exe @('restore', $bak, (New-PwFile $pw))
+        Remove-Item "$cfgFile.bak" -Force
+        Check "${n}: restore scheitert an config.ini" ($r.Code -eq 1 -and $r.Out -notmatch '1052') "$($r.Code) $($r.Out)"
+        Check "${n}: keine Reste im Tunnelordner" (-not (Get-ChildItem $tunDir -Filter "$b*" | Where-Object Name -ne "$b.conf.dpapi")) $r.Out
+        $null = Wgas $run.Exe @('export', $zip, (New-PwFile $zipPw))
+        Test-Export "$n nach Ruecksetzen" @{ $a = "$dir\$a.conf"; $b = "$dir\$a.conf"; 'wgas-ci-c' = "$dir\$b.conf" }
+    }
     # liegengebliebene Sicherung eines Tunnels: nie ueberschreiben
     Set-Content "$tunDir\$b.conf.dpapi.bak" 'einzige Kopie'
     Invoke-Step $run 'restore mit liegengebliebener .bak' 1 @('restore', $bak, (New-PwFile $pw))
