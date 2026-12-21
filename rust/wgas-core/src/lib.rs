@@ -4,6 +4,10 @@
 //! Keine Abhaengigkeiten ausser der Standardbibliothek. Feindliche Eingaben duerfen nie zu einem Panic
 //! fuehren: Release-Builds brechen dann ab (panic = "abort"), und das waere der Dienst.
 
+// WChar ist unter Windows u16 und in den Linux-Tests u32: Umwandlungen nach u32, die unter Windows noetig sind,
+// sind unter Linux dieselbe Breite. Beide Lints wuerden sonst nur auf einer der Plattformen anschlagen.
+#![allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+
 /// Zeichen wie `wchar_t` der C++-Seite: 16 Bit unter Windows, 32 Bit in den Linux-Tests.
 #[cfg(windows)]
 pub type WChar = u16;
