@@ -384,7 +384,7 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install nightly --profile minimal
-          cargo +nightly install cargo-fuzz --locked --version 0.12.0
+          cargo +nightly install cargo-fuzz --locked --version 0.13.2
 
       - name: Fuzz wgas-core (60 s per target)
         working-directory: rust/fuzz
