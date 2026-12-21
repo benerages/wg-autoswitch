@@ -53,7 +53,7 @@ impl Engine {
     }
 
     pub(super) fn health_stop(&mut self, a: &mut Vec<Action>) {
-        a.push(Action::Cancel(Timer::Health));
+        self.cancel(Timer::Health, a);
         self.st.health_tunnel.clear();
         self.st.health_fails = 0;
         self.st.health_restart_due = false;
@@ -68,7 +68,9 @@ impl Engine {
     }
 
     fn health_arm(&mut self, ms: u64, a: &mut Vec<Action>) {
-        a.push(Action::SetTimer(Timer::Health, ms));
+        if self.arm(Timer::Health, ms, a).is_err() {
+            self.health_stop(a); // ohne Zeitgeber keine Ueberwachung
+        }
     }
 
     /// `HealthFollow`: nach jedem Schaltvorgang. Bleibt es derselbe Tunnel im selben Netz, laeuft die Ueberwachung

@@ -8,20 +8,28 @@
     clippy::arithmetic_side_effects
 )]
 
+use super::host::Waits;
 use super::timers;
-use crate::engine::Platform;
+use crate::engine::{Platform, Timer};
 use crate::scm::{Scm, TState, query_tunnel};
-use windows_sys::Win32::Foundation::{ERROR_NOT_SUPPORTED, HANDLE};
+use std::rc::Rc;
+use windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED;
 use windows_sys::Win32::System::Services::SC_MANAGER_CONNECT;
 
 pub struct WinPlatform {
-    /// Zeitgeber der Pause; gehoert der Hauptschleife und lebt laenger als die Ablaufsteuerung
-    pub pause_timer: HANDLE,
+    /// Zeitgeber der Hauptschleife
+    pub waits: Rc<Waits>,
 }
 
 impl Platform for WinPlatform {
     fn arm_pause(&mut self, until_ft: u64) -> u32 {
-        timers::arm_abs(self.pause_timer, until_ft).err().unwrap_or(0)
+        timers::arm_abs(self.waits.timer(Timer::Pause).raw(), until_ft).err().unwrap_or(0)
+    }
+    fn arm(&mut self, timer: Timer, ms: u64) -> u32 {
+        self.waits.timer(timer).arm(ms).err().unwrap_or(0)
+    }
+    fn cancel(&mut self, timer: Timer) {
+        self.waits.timer(timer).cancel();
     }
     fn tunnel_running(&mut self, name: &str) -> bool {
         !name.is_empty() && Scm::open(SC_MANAGER_CONNECT).is_some_and(|scm| query_tunnel(&scm, name) == TState::Running)

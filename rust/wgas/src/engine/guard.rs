@@ -49,7 +49,7 @@ impl Engine {
             return;
         }
         self.st.guard_switch = false;
-        a.push(Action::Cancel(Timer::Guard));
+        self.cancel(Timer::Guard, a);
     }
 
     pub(super) fn guard_sync(&mut self, w: &World, a: &mut Vec<Action>) {
@@ -109,9 +109,10 @@ impl Engine {
             luid = self.platform.tunnel_luid(&target).unwrap_or(0);
             if luid != 0 {
                 self.st.guard_luid_tries = 0;
-            } else if self.st.guard_luid_tries < GUARD_LUID_TRIES {
+            } else if self.st.guard_luid_tries < GUARD_LUID_TRIES
+                && self.arm(Timer::Guard, GUARD_LUID_RETRY_MS, a).is_ok()
+            {
                 // Adapter (noch) nicht sichtbar: Sperre ohne Freigabe, gleich erneut suchen
-                a.push(Action::SetTimer(Timer::Guard, GUARD_LUID_RETRY_MS));
                 self.st.guard_luid_tries = self.st.guard_luid_tries.saturating_add(1);
             } else {
                 // Eine Sperre ohne Tunnel-Freigabe wuerde auch den laufenden Tunnel blockieren: fail-open.
@@ -193,7 +194,9 @@ impl Engine {
         if self.st.guard_switch {
             return;
         }
-        a.push(Action::SetTimer(Timer::Guard, K_GUARD_SWITCH_MS));
+        if self.arm(Timer::Guard, K_GUARD_SWITCH_MS, a).is_err() {
+            return; // nie eine Sperre ohne absehbares Ende
+        }
         self.st.guard_switch = true;
         self.st.guard_switch_until = w.now_ms.saturating_add(K_GUARD_SWITCH_MS);
     }
@@ -236,12 +239,6 @@ impl Engine {
         }
         self.guard_sync(w, a);
         a.push(Action::Pulse);
-    }
-
-    /// Zeitgeber der Sperre nicht stellbar: Zeitgrenze bzw. Suche gelten sofort als abgelaufen.
-    pub(super) fn guard_timer_failed(&mut self, w: &World, a: &mut Vec<Action>) {
-        self.st.guard_luid_tries = GUARD_LUID_TRIES;
-        self.guard_timer(w, a);
     }
 
     /// `GuardPreCheck`: bei jedem Netzereignis VOR der Entprellung sperren, wenn das Netz einen Tunnel verlangt,

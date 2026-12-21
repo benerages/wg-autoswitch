@@ -25,7 +25,6 @@ use crate::scm::{Scm, TState, TUNNEL_WAIT_MS, enum_tunnels, query_tunnel, start_
 use crate::store::eventlog::{self, Level};
 use crate::store::paths::Paths;
 use crate::win::{Handle, Local, last_error, wide};
-use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use wgas_core::types::{Config, Connectivity};
@@ -180,7 +179,7 @@ impl StateSignal {
 }
 
 /// Handles der Hauptschleife; leben bis nach dem Setzen von STOPPING.
-struct Waits {
+pub(super) struct Waits {
     stop: Handle,
     net: Handle,
     reload: Handle,
@@ -211,7 +210,7 @@ impl Waits {
         })
     }
 
-    fn timer(&self, t: Timer) -> &WTimer {
+    pub(super) fn timer(&self, t: Timer) -> &WTimer {
         match t {
             Timer::Debounce => &self.debounce,
             Timer::Retry => &self.retry,
@@ -237,10 +236,9 @@ impl Waits {
 }
 
 struct Host {
-    // Reihenfolge = Reihenfolge der Freigabe: Ablaufsteuerung (nutzt den Pausen-Zeitgeber) vor den Handles.
     engine: Engine,
     pipe: PipeServer,
-    waits: Waits,
+    waits: Rc<Waits>,
     signal: StateSignal,
     paths: Paths,
     /// Konfiguration der Ablaufsteuerung fuer Netzabfragen (`collect_interfaces` laesst verwaltete Tunnel aus)
@@ -283,8 +281,8 @@ impl Host {
         }
     }
 
-    /// Ereignis verarbeiten und die Aktionen ausfuehren, samt Folgeereignissen (Ergebnis des Schaltens zuerst,
-    /// danach nicht stellbare Zeitgeber). `true`, wenn eine Pipe-Anfrage beantwortet wurde.
+    /// Ereignis verarbeiten und die Aktionen ausfuehren, samt Folgeereignissen (Ergebnis des
+    /// Schaltens). `true`, wenn eine Pipe-Anfrage beantwortet wurde.
     fn dispatch(&mut self, ev: Event, w: &World) -> bool {
         let first = self.engine.handle(ev, w);
         self.run(first)
@@ -292,34 +290,30 @@ impl Host {
 
     fn run(&mut self, first: Vec<Action>) -> bool {
         let mut replied = false;
-        let mut queue: VecDeque<(Event, Option<String>)> = VecDeque::new();
         let mut actions = first;
         loop {
+            // Ergebnis des Schaltens (hoechstens eines je Aktionsliste, immer deren letzte Wirkung)
+            let mut follow: Option<(Event, Option<String>)> = None;
             for a in actions {
                 match a {
                     Action::Apply { target, why, t0_ms } => {
                         let (ok, err) = self.apply_tunnel(target.as_deref(), &why, t0_ms);
-                        queue.push_front((Event::Applied { ok, err }, target));
+                        follow = Some((Event::Applied { ok, err }, target));
                     }
                     Action::Restart(name) => {
                         let err = self.restart_tunnel(&name);
-                        queue.push_front((Event::Restarted { err }, Some(name)));
+                        follow = Some((Event::Restarted { err }, Some(name)));
                     }
-                    Action::SetTimer(timer, ms) => {
-                        if !self.waits.arm(timer, ms) {
-                            queue.push_back((Event::TimerFailed(timer), None));
-                        }
-                    }
-                    Action::Cancel(timer) => self.waits.timer(timer).cancel(),
+                    Action::SetTimer(..) | Action::Cancel(_) => {} // schon ueber Platform geschehen
                     Action::Log(level, text) => log(level, &text),
                     Action::Pulse => self.signal.pulse(),
                     Action::Reply(text) => {
-                        self.pipe.respond(&text);
+                        self.reply(&text);
                         replied = true;
                     }
                 }
             }
-            let Some((ev, tunnel)) = queue.pop_front() else { return replied };
+            let Some((ev, tunnel)) = follow else { return replied };
             let mut w = self.world(true);
             w.traffic = tunnel.as_deref().and_then(crate::net::traffic);
             actions = self.engine.handle(ev, &w);
@@ -472,7 +466,7 @@ impl Host {
         };
         if kind == ReqKind::Status {
             let text = self.status();
-            self.pipe.respond(&text);
+            self.reply(&text);
         } else {
             let who = self.pipe.client_user();
             let mut w = self.world(true);
@@ -483,10 +477,18 @@ impl Host {
             }
             if !self.dispatch(Event::Request(Request { kind, who }), &w) {
                 self.pipe_reset(); // nie eine Verbindung ohne Antwort offen halten
-                return;
             }
         }
+    }
+
+    /// Antwort senden; Zeitlimit vorher stellen. Ist der Client schon weg, lauscht die Pipe wieder: kein Zeitgeber,
+    /// der den Dienst im Leerlauf weckt.
+    fn reply(&mut self, text: &str) {
         self.waits.arm(Timer::PipeIdle, PIPE_IDLE_MS);
+        if !self.pipe.respond(text) {
+            self.waits.pipe.cancel();
+            self.pipe_check();
+        }
     }
 
     fn pipe_reset(&mut self) {
@@ -673,7 +675,7 @@ pub(super) fn service_main() {
     };
     // Ohne Ereignisse und Zeitgeber ist der Dienst nutzlos -> Start abbrechen (echter Fehlercode).
     let (waits, pipe) = match Waits::new().and_then(|w| PipeServer::new(PIPE_NAME).map(|p| (w, p))) {
-        Ok(x) => x,
+        Ok((w, p)) => (Rc::new(w), p),
         Err(e) => {
             log_start_error(t("Ereignisse und Zeitgeber"), e);
             shutdown(e, None, Notifications::default(), false);
@@ -687,7 +689,7 @@ pub(super) fn service_main() {
 
     let signal = StateSignal::create();
     let (cfg, valid, err) = Host::load_config(&paths);
-    let engine = Engine::with_platform(Box::new(WinPlatform { pause_timer: waits.pause.raw() }));
+    let engine = Engine::with_platform(Box::new(WinPlatform { waits: Rc::clone(&waits) }));
     let mut host = Host {
         engine,
         pipe,

@@ -67,8 +67,6 @@ pub enum Event {
         ok: bool,
         err: u32,
     },
-    /// Zeitgeber liess sich nicht stellen: nie eine Sperre oder Portal-Filter ohne absehbares Ende
-    TimerFailed(Timer),
     /// Ergebnis einer `Action::Restart` (0 = laeuft wieder); `World.traffic`: Zaehler danach.
     Restarted {
         err: u32,
@@ -99,6 +97,12 @@ pub trait Platform {
     fn arm_pause(&mut self, _until_ft: u64) -> u32 {
         0
     }
+    /// Zeitgeber einmalig in `ms` Millisekunden stellen (`ArmTimer`); 0 oder Win32-Fehler. Synchron, weil das
+    /// Ergebnis den Ablauf steuert: nie eine Sperre oder Portal-Filter ohne absehbares Ende.
+    fn arm(&mut self, _timer: Timer, _ms: u64) -> u32 {
+        0
+    }
+    fn cancel(&mut self, _timer: Timer) {}
     /// Tunneldienst laeuft (`TunnelRunning`)
     fn tunnel_running(&mut self, name: &str) -> bool;
     /// LUID des Tunnel-Adapters (`ConvertInterfaceAliasToLuid`)
@@ -169,6 +173,7 @@ pub enum Action {
     },
     /// Tunnel stoppen und neu starten (Ueberwachung); Antwort `Event::Restarted`
     Restart(String),
+    /// Zeitgeber gestellt bzw. abgebrochen: schon ueber `Platform` geschehen, hier nur zum Nachvollziehen des Ablaufs
     SetTimer(Timer, u64),
     Cancel(Timer),
     Log(Level, String),
@@ -221,6 +226,22 @@ impl Engine {
             platform,
             last_snap: Snapshot { ok: false, ifs: Vec::new() },
         }
+    }
+
+    /// `ArmTimer`: stellen und protokollieren; Fehler: Win32-Code (der Aufrufer entscheidet wie in C++).
+    fn arm(&mut self, timer: Timer, ms: u64, a: &mut Vec<Action>) -> Result<(), u32> {
+        let e = self.platform.arm(timer, ms);
+        if e != 0 {
+            log(a, Level::Error, cfmt(t("Zeitgeber konnte nicht gesetzt werden (Fehler %lu)."), &[Arg::U(e.into())]));
+            return Err(e);
+        }
+        a.push(Action::SetTimer(timer, ms));
+        Ok(())
+    }
+
+    fn cancel(&mut self, timer: Timer, a: &mut Vec<Action>) {
+        self.platform.cancel(timer);
+        a.push(Action::Cancel(timer));
     }
 
     /// `LoadState`: Ergebnis des Ladens uebernehmen und Fehler protokollieren. Eine ungueltige Datei kommt mit
@@ -281,10 +302,13 @@ impl Engine {
                     }
                     // schon vor der Entprellung sperren, wenn gleich ein Tunnel startet
                     self.guard_pre_check(w, &mut a);
-                    a.push(Action::SetTimer(Timer::Debounce, u64::from(self.cfg.debounce_ms)));
+                    let ms = u64::from(self.cfg.debounce_ms);
+                    if self.arm(Timer::Debounce, ms, &mut a).is_err() {
+                        self.evaluate(false, None, w, &mut a);
+                    }
                 }
             }
-            Event::Suspend => a.push(Action::Cancel(Timer::Debounce)), // im Standby nichts tun
+            Event::Suspend => self.cancel(Timer::Debounce, &mut a), // im Standby nichts tun
             Event::Debounce | Event::Captive => {
                 if !paused {
                     self.evaluate(false, None, w, &mut a);
@@ -315,7 +339,7 @@ impl Engine {
                 }
                 self.st.manual = false; // neue Regeln/Konfiguration direkt anwenden
                 self.fallback_clear(&mut a);
-                a.push(Action::Cancel(Timer::Debounce));
+                self.cancel(Timer::Debounce, &mut a);
                 if !paused {
                     self.evaluate(false, None, w, &mut a); // gleicht auch die Sperre an (neuer Modus)
                 } else {
@@ -326,13 +350,6 @@ impl Engine {
             Event::Request(r) => self.request(r, w, &mut a),
             Event::PortalTick => self.portal_tick(w, &mut a),
             Event::GuardTimer => self.guard_timer(w, &mut a),
-            Event::TimerFailed(timer) => match timer {
-                Timer::Debounce if !paused => self.evaluate(false, None, w, &mut a),
-                Timer::Guard => self.guard_timer_failed(w, &mut a),
-                Timer::Health => self.health_stop(&mut a),
-                Timer::Portal => self.end_portal(portal::PORTAL_END_TIMEOUT, None, w, &mut a),
-                _ => {} // Wiederholung und Wartezeit: naechstes Netzereignis bewertet neu
-            },
             Event::Applied { ok, err } => self.applied(ok, err, w, &mut a),
             Event::Restarted { err } => self.restarted(err, w, &mut a),
             Event::HealthTick => self.health_tick(w, &mut a),
@@ -484,7 +501,7 @@ impl Engine {
                 ),
             );
         }
-        a.push(Action::Cancel(Timer::Captive));
+        self.cancel(Timer::Captive, a);
         // Trennen hebt die Sperre auf; Verbinden sperrt im fremden Netz, bis der Tunnel laeuft (switching).
         let (m, untrusted, fp) = (self.st.manual_tunnel.clone(), self.st.last_decision.tunnel >= 0, self.st.last_fp);
         self.guard_before(&m, untrusted, fp, w, a);
@@ -497,7 +514,7 @@ impl Engine {
     fn pause(&mut self, minutes: u32, who: &str, w: &World, a: &mut Vec<Action>) {
         if minutes == 0 {
             self.fallback_clear(a); // Fortsetzen ist eine Benutzeraktion
-            a.push(Action::Cancel(Timer::Pause));
+            self.cancel(Timer::Pause, a);
             if self.st.paused_until != 0 {
                 log(a, Level::Info, cfmt(t("Pause aufgehoben. Benutzer: %ls"), &[Arg::S(who)]));
             }
@@ -519,9 +536,9 @@ impl Engine {
             return;
         }
         self.st.paused_until = until;
-        a.push(Action::Cancel(Timer::Debounce));
-        a.push(Action::Cancel(Timer::Retry));
-        a.push(Action::Cancel(Timer::Captive));
+        self.cancel(Timer::Debounce, a);
+        self.cancel(Timer::Retry, a);
+        self.cancel(Timer::Captive, a);
         self.health_stop(a); // waehrend der Pause ist der Dienst nicht zustaendig
         self.fallback_clear(a);
         self.guard_switch_end(a);

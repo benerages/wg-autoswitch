@@ -24,11 +24,16 @@ struct Mock {
     internet: bool,
     pause_err: u32,
     pause_until: u64,
+    /// dieser Zeitgeber laesst sich nicht stellen
+    broken: Option<Timer>,
 }
 
 struct P(Rc<RefCell<Mock>>);
 
 impl Platform for P {
+    fn arm(&mut self, timer: Timer, _ms: u64) -> u32 {
+        if self.0.borrow().broken == Some(timer) { 1450 } else { 0 }
+    }
     fn arm_pause(&mut self, until_ft: u64) -> u32 {
         let mut m = self.0.borrow_mut();
         if m.pause_err == 0 {
@@ -344,17 +349,19 @@ fn pause_timer_failure_leaves_automation_running() {
 }
 
 #[test]
-fn failed_timers_never_leave_filters_without_end() {
-    // Entprellung nicht stellbar: sofort bewerten
+fn guard_timer_failure_never_blocks_without_end() {
+    // switching: ohne Zeitgrenze gar nicht erst sperren, und das Netz gilt nicht als abgelaufen
     let (mut e, m) = engine("", "tf1", "office", false);
+    m.borrow_mut().broken = Some(Timer::Guard);
     let _ = e.handle(Event::NetChanged, &w(100, "hotel"));
+    assert!(!m.borrow().guard_on && m.borrow().guard_applies == 0);
+    assert!(!e.st.guard_capped);
+    assert_eq!(e.guard_event(), (0, 0));
+    // Zeitgeber wieder in Ordnung: im selben Netz schuetzen
+    m.borrow_mut().broken = None;
+    let _ = e.handle(Event::NetChanged, &w(200, "hotel"));
     assert!(m.borrow().guard_on);
-    // Zeitgrenze der Sperre nicht stellbar: Sperre sofort aufheben
-    let _ = e.handle(Event::TimerFailed(Timer::Guard), &w(110, "hotel"));
-    assert!(!m.borrow().guard_on);
-    let a = e.handle(Event::TimerFailed(Timer::Debounce), &w(120, "hotel"));
-    assert_eq!(applies(&a), vec![Some("wg-home".into())]);
-    // strict, Adapter nicht gefunden und kein Zeitgeber fuer die naechste Suche: ohne Sperre weiter
+    // strict, Adapter nicht gefunden und kein Zeitgeber fuer die naechste Suche: sofort ohne Sperre weiter
     let (mut e, m) = engine(
         "leak_protection = strict
 ",
@@ -362,18 +369,58 @@ fn failed_timers_never_leave_filters_without_end() {
         "hotel",
         true,
     );
+    let before = m.borrow().guard_applies;
     m.borrow_mut().luid = None;
+    m.borrow_mut().broken = Some(Timer::Guard);
     let _ = e.handle(Event::Debounce, &w(5_000, "hotel"));
-    let _ = e.handle(Event::Applied { ok: true, err: 0 }, &w(5_000, "hotel"));
-    let _ = e.handle(Event::TimerFailed(Timer::Guard), &w(5_000, "hotel"));
     assert!(!m.borrow().guard_on);
-    // Portal-Anmeldung ohne Zeitgeber: beenden
+    assert_eq!(m.borrow().guard_applies, before, "keine Sperre ohne Freigabe des laufenden Tunnels");
+    assert_eq!(e.guard_event().1, 2);
+}
+
+#[test]
+fn portal_timer_failure_aborts_before_any_change() {
     let (mut e, m) = engine("", "tf3", "hotel", true);
+    let _ = e.handle(req(ReqKind::Pause("5".into())), &w(500, "hotel"));
+    m.borrow_mut().broken = Some(Timer::Portal);
+    let a = e.handle(req(ReqKind::PortalStart(String::new())), &w(1_000, "hotel"));
+    let r = replies(&a);
+    assert!(r.len() == 1 && r[0].starts_with("ERR	") && r[0].contains("1450"), "{r:?}");
+    assert!(applies(&a).is_empty(), "Tunnel bleibt unberuehrt");
+    assert!(!m.borrow().portal_on && !e.portal_active());
+    assert_ne!(e.st.paused_until, 0, "Pause bleibt");
+    assert_eq!(e.portal_end(), (0, 0));
+    // waehrend der Anmeldung: nie Filter ohne absehbares Ende
+    let (mut e, m) = engine("", "tf4", "hotel", true);
     let _ = e.handle(req(ReqKind::PortalStart(String::new())), &w(1_000, "hotel"));
     let _ = e.handle(Event::Applied { ok: true, err: 0 }, &w(1_000, "hotel"));
-    let _ = e.handle(Event::TimerFailed(Timer::Portal), &w(6_000, "hotel"));
+    m.borrow_mut().broken = Some(Timer::Portal);
+    let a = e.handle(Event::PortalTick, &w(6_000, "hotel"));
+    assert_eq!(applies(&a), vec![Some("wg-home".into())]);
     let _ = e.handle(Event::Applied { ok: true, err: 0 }, &w(6_000, "hotel"));
     assert!(!m.borrow().portal_on && !e.portal_active());
+}
+
+#[test]
+fn debounce_and_health_timer_failures() {
+    let (mut e, m) = engine("", "tf5", "office", false);
+    m.borrow_mut().broken = Some(Timer::Debounce);
+    let a = e.handle(Event::NetChanged, &w(100, "hotel"));
+    assert_eq!(applies(&a), vec![Some("wg-home".into())], "ohne Entprellung sofort bewerten");
+    m.borrow_mut().broken = Some(Timer::Health);
+    m.borrow_mut().running.insert("wg-home".into());
+    let _ = e.handle(Event::Applied { ok: true, err: 0 }, &w(200, "hotel"));
+    assert_eq!(e.health_tunnel(), "", "ohne Zeitgeber keine Ueberwachung");
+}
+
+#[test]
+fn state_signal_comes_before_the_reply() {
+    let (mut e, _) = engine("", "ord", "hotel", true);
+    let _ = e.handle(req(ReqKind::Disconnect), &w(1_000, "hotel"));
+    let a = e.handle(Event::Applied { ok: true, err: 0 }, &w(1_000, "hotel"));
+    let pulse = a.iter().position(|x| *x == Action::Pulse).unwrap();
+    let reply = a.iter().position(|x| matches!(x, Action::Reply(_))).unwrap();
+    assert!(pulse < reply);
 }
 
 #[test]

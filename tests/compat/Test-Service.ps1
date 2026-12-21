@@ -188,6 +188,7 @@ try {
     Write-Host '--- Ereignisprotokoll'
     Events | ForEach-Object { Write-Host "$($_.TimeCreated.ToString('HH:mm:ss.fff')) $($_.LevelDisplayName): $($_.Properties[0].Value)" }
     # Aufraeumen mit der C++-Referenz: spaetere Schritte erwarten einen Rechner ohne WG-AutoSwitch
+    Remove-NetIPAddress -IPAddress 10.214.0.9 -Confirm:$false -ErrorAction SilentlyContinue
     Stop-Service WgAutoSwitch -ErrorAction SilentlyContinue
     Remove-Item $rustExe -ErrorAction SilentlyContinue
     $r = Wgas $Cpp @('uninstall', '/purge')

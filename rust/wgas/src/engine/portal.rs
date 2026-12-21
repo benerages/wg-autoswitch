@@ -76,7 +76,7 @@ impl Engine {
             return;
         }
         self.st.portal_active = false;
-        a.push(Action::Cancel(Timer::Portal));
+        self.cancel(Timer::Portal, a);
         self.st.portal_end_pending = reason;
         self.evaluate(false, reply, w, a);
     }
@@ -136,11 +136,20 @@ impl Engine {
             a.push(Action::Reply(text));
             return;
         }
-        a.push(Action::SetTimer(Timer::Portal, PORTAL_PROBE_MS));
+        if let Err(te) = self.arm(Timer::Portal, PORTAL_PROBE_MS, a) {
+            // ohne Zeitgeber kein sicheres Ende -> nicht starten
+            self.platform.portal_fw_stop();
+            self.guard_sync(w, a);
+            a.push(Action::Reply(cfmt(
+                t("ERR\tPortal-Anmeldung konnte nicht gestartet werden (Zeitgeber, Fehler %lu). Bitte erneut versuchen."),
+                &[Arg::U(te.into())],
+            )));
+            return;
+        }
         if self.st.paused_until != 0 {
             // Pause wuerde Neubewertungen und damit das Ende blockieren
             self.fallback_clear(a);
-            a.push(Action::Cancel(Timer::Pause));
+            self.cancel(Timer::Pause, a);
             log(a, Level::Info, cfmt(t("Pause aufgehoben. Benutzer: %ls"), &[Arg::S(who)]));
             self.st.paused_until = 0;
         }
@@ -176,6 +185,8 @@ impl Engine {
             return;
         }
         let left = self.st.portal_until.saturating_sub(w.now_ms);
-        a.push(Action::SetTimer(Timer::Portal, left.min(PORTAL_PROBE_MS)));
+        if self.arm(Timer::Portal, left.min(PORTAL_PROBE_MS), a).is_err() {
+            self.end_portal(PORTAL_END_TIMEOUT, None, w, a); // nie Filter ohne absehbares Ende
+        }
     }
 }

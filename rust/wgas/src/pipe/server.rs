@@ -12,6 +12,7 @@
 use super::request::MAX_REQUEST_BYTES;
 use super::status::RSP_CHARS;
 use crate::win::{Handle, Local, last_error, wide};
+use std::ptr::NonNull;
 use windows_sys::Win32::Foundation::{
     ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -71,10 +72,16 @@ pub struct PipeServer {
     h: Option<Handle>,
     ev: Handle,
     state: State,
-    // Overlapped-Struktur und Puffer bleiben an fester Adresse, solange I/O laeuft.
-    ov: Box<OVERLAPPED>,
-    req: Box<[u16; REQ_CHARS]>,
-    rsp: Box<[u16]>,
+    /// Speicher, in den Windows waehrend laufender I/O schreibt: eigene Zuteilung mit fester Adresse, nur ueber
+    /// Rohzeiger angesprochen (keine Referenz und kein `Box`, solange I/O laeuft), freigegeben in `drop`.
+    io: NonNull<Io>,
+}
+
+#[repr(C)]
+struct Io {
+    ov: OVERLAPPED,
+    req: [u16; REQ_CHARS],
+    rsp: [u16; RSP_CHARS],
 }
 
 impl PipeServer {
@@ -88,10 +95,8 @@ impl PipeServer {
             h: None,
             ev,
             state: State::Off,
-            // SAFETY: OVERLAPPED ist ohne Zeiger gueltig mit Nullen.
-            ov: Box::new(unsafe { std::mem::zeroed() }),
-            req: Box::new([0u16; REQ_CHARS]),
-            rsp: vec![0u16; RSP_CHARS].into_boxed_slice(),
+            // SAFETY: Io ist mit Nullen gueltig (OVERLAPPED ohne Zeiger, Zahlenfelder).
+            io: NonNull::from(Box::leak(Box::new(unsafe { std::mem::zeroed::<Io>() }))),
         })
     }
 
@@ -158,10 +163,17 @@ impl PipeServer {
         self.h.as_ref().map_or(INVALID_HANDLE_VALUE, Handle::raw)
     }
 
+    fn ov(&self) -> *mut OVERLAPPED {
+        // SAFETY: io ist bis `drop` gueltig; nur die Adresse, keine Referenz.
+        unsafe { &raw mut (*self.io.as_ptr()).ov }
+    }
+
     fn rearm(&mut self, state: State) {
         // SAFETY: keine I/O laeuft (vorher abgeschlossen oder abgebrochen).
-        *self.ov = unsafe { std::mem::zeroed() };
-        self.ov.hEvent = self.ev.raw();
+        unsafe {
+            self.ov().write(std::mem::zeroed());
+            (*self.ov()).hEvent = self.ev.raw();
+        }
         // SAFETY: eigenes Ereignis.
         unsafe { ResetEvent(self.ev.raw()) };
         self.state = state;
@@ -170,8 +182,8 @@ impl PipeServer {
     /// `PipeListen`. `false`: Lauschen gescheitert - spaeter erneut versuchen (Leerlauf-Zeitgeber).
     fn listen(&mut self) -> bool {
         self.rearm(State::Listening);
-        // SAFETY: ov lebt in einer Box bis zum Abschluss.
-        if unsafe { ConnectNamedPipe(self.raw(), &mut *self.ov) } == 0 {
+        // SAFETY: ov bleibt bis zum Abschluss gueltig.
+        if unsafe { ConnectNamedPipe(self.raw(), self.ov()) } == 0 {
             let e = last_error();
             if e == ERROR_PIPE_CONNECTED {
                 // SAFETY: eigenes Ereignis.
@@ -194,7 +206,7 @@ impl PipeServer {
             // SAFETY: gueltiges Handle; auf das Ende der abgebrochenen I/O warten, bevor Puffer wiederverwendet werden.
             unsafe {
                 CancelIo(self.raw());
-                GetOverlappedResult(self.raw(), &*self.ov, &mut n, 1);
+                GetOverlappedResult(self.raw(), self.ov(), &mut n, 1);
             }
         }
         // SAFETY: gueltiges Handle.
@@ -205,33 +217,41 @@ impl PipeServer {
     fn start_read(&mut self) -> bool {
         self.rearm(State::Reading);
         let max = u32::try_from(MAX_REQUEST_BYTES).unwrap_or(0);
-        // SAFETY: req fasst REQ_CHARS Zeichen (> max Bytes) und lebt in einer Box bis zum Abschluss.
-        let ok =
-            unsafe { ReadFile(self.raw(), self.req.as_mut_ptr().cast(), max, std::ptr::null_mut(), &mut *self.ov) };
+        // SAFETY: nur die Adresse.
+        let req = unsafe { &raw mut (*self.io.as_ptr()).req };
+        // SAFETY: req fasst REQ_CHARS Zeichen (> max Bytes) und bleibt bis zum Abschluss gueltig.
+        let ok = unsafe { ReadFile(self.raw(), req.cast(), max, std::ptr::null_mut(), self.ov()) };
         ok != 0 || last_error() == ERROR_IO_PENDING
     }
 
     /// Antwort senden (`PipeStartWrite`); hoechstens 32767 Zeichen wie der Puffer des Dienstes.
-    pub fn respond(&mut self, text: &str) {
+    /// `false`: der Client ist schon weg, die Pipe lauscht wieder.
+    pub fn respond(&mut self, text: &str) -> bool {
         let mut n = 0usize;
-        for (slot, u) in self.rsp.iter_mut().zip(text.encode_utf16().take(RSP_CHARS.saturating_sub(1))) {
+        // SAFETY: keine I/O laeuft (Anfrage fertig gelesen); die Referenz endet vor WriteFile.
+        let rsp = unsafe { &mut (*self.io.as_ptr()).rsp };
+        for (slot, u) in rsp.iter_mut().zip(text.encode_utf16().take(RSP_CHARS.saturating_sub(1))) {
             *slot = u;
             n = n.saturating_add(1);
         }
         self.rearm(State::Writing);
         let bytes = u32::try_from(n.saturating_mul(2)).unwrap_or(0);
-        // SAFETY: rsp fasst n Zeichen und lebt in einer Box bis zum Abschluss.
-        let ok = unsafe { WriteFile(self.raw(), self.rsp.as_ptr().cast(), bytes, std::ptr::null_mut(), &mut *self.ov) };
+        // SAFETY: nur die Adresse.
+        let rsp = unsafe { &raw const (*self.io.as_ptr()).rsp };
+        // SAFETY: rsp fasst n Zeichen und bleibt bis zum Abschluss gueltig.
+        let ok = unsafe { WriteFile(self.raw(), rsp.cast(), bytes, std::ptr::null_mut(), self.ov()) };
         if ok == 0 && last_error() != ERROR_IO_PENDING {
             self.reset();
+            return false;
         }
+        true
     }
 
     /// `PipeOnEvent`: Ergebnis der abgeschlossenen I/O auswerten.
     pub fn on_event(&mut self) -> Step {
         let mut n = 0u32;
         // SAFETY: I/O abgeschlossen (Ereignis gesetzt) oder nie gestartet.
-        let ok = unsafe { GetOverlappedResult(self.raw(), &*self.ov, &mut n, 0) } != 0;
+        let ok = unsafe { GetOverlappedResult(self.raw(), self.ov(), &mut n, 0) } != 0;
         match self.state {
             State::Listening => {
                 if !ok && last_error() != ERROR_PIPE_CONNECTED {
@@ -250,7 +270,9 @@ impl PipeServer {
                     return Step::Rejected;
                 }
                 let len = usize::try_from(n).unwrap_or(0).min(MAX_REQUEST_BYTES);
-                let bytes: Vec<u8> = self.req.iter().flat_map(|u| u.to_le_bytes()).take(len).collect();
+                // SAFETY: Lesen abgeschlossen, keine I/O laeuft.
+                let req = unsafe { &(*self.io.as_ptr()).req };
+                let bytes: Vec<u8> = req.iter().flat_map(|u| u.to_le_bytes()).take(len).collect();
                 Step::Request(bytes)
             }
             State::Writing => {
@@ -329,9 +351,11 @@ impl Drop for PipeServer {
             // SAFETY: gueltiges Handle; ov lebt noch.
             unsafe {
                 CancelIo(self.raw());
-                GetOverlappedResult(self.raw(), &*self.ov, &mut n, 1);
+                GetOverlappedResult(self.raw(), self.ov(), &mut n, 1);
             }
         }
+        // SAFETY: aus Box::leak, keine I/O laeuft mehr.
+        drop(unsafe { Box::from_raw(self.io.as_ptr()) });
     }
 }
 

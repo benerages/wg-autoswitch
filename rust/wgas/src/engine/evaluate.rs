@@ -84,7 +84,7 @@ impl Engine {
     pub(super) fn evaluate(&mut self, from_retry: bool, reply: Option<String>, w: &World, a: &mut Vec<Action>) {
         if !from_retry {
             self.st.retry_stage = 0;
-            a.push(Action::Cancel(Timer::Retry));
+            self.cancel(Timer::Retry, a);
         }
         let (snap, conn) = super::measure(w);
         let ok = snap.ok;
@@ -121,7 +121,7 @@ impl Engine {
         // Portal-Anmeldung endet, sobald ein anderes oder gar kein Netz verbunden ist (Grund 4).
         if self.st.portal_active && ok && (ifs.is_empty() || fp != self.st.portal_fp) {
             self.st.portal_active = false;
-            a.push(Action::Cancel(Timer::Portal));
+            self.cancel(Timer::Portal, a);
             self.st.portal_end_pending = PORTAL_END_NETWORK;
         }
         let d = decide(&self.cfg, ifs, conn, ok && self.st.cfg_valid, self.st.captive.expired);
@@ -183,10 +183,10 @@ impl Engine {
                 self.st.captive_logged = true;
             }
             // Ablauf der Wartezeit weckt den Dienst (sonst kaeme ohne Netzereignis keine Neubewertung).
-            a.push(Action::SetTimer(Timer::Captive, remaining.saturating_add(500)));
+            let _ = self.arm(Timer::Captive, remaining.saturating_add(500), a);
         } else {
             self.st.captive_logged = false;
-            a.push(Action::Cancel(Timer::Captive));
+            self.cancel(Timer::Captive, a);
             if portal && !self.st.portal_logged && !self.st.captive.expired && !target.is_empty() {
                 log(
                     a,
@@ -235,11 +235,11 @@ impl Engine {
                     && !list_ok
                     && let Some(&ms) = RETRY_MS.get(self.st.retry_stage)
                 {
-                    a.push(Action::SetTimer(Timer::Retry, ms));
+                    let _ = self.arm(Timer::Retry, ms, a);
                     self.st.retry_stage = self.st.retry_stage.saturating_add(1);
                 }
+                a.push(Action::Pulse); // vor der Antwort: der Client sieht den neuen Zustand
                 a.push(Action::Reply(if err == 0 { "OK".to_string() } else { switch_error_text(err) }));
-                a.push(Action::Pulse);
             }
             Some(Pending::Evaluate { reply, use_manual }) => {
                 // Ende-Reihenfolge: erst Zieltunnel gestartet (wireguard.exe ist freigegeben), dann Filter weg;
@@ -272,7 +272,7 @@ impl Engine {
                             ),
                         );
                     }
-                    a.push(Action::SetTimer(Timer::Retry, ms));
+                    let _ = self.arm(Timer::Retry, ms, a);
                     self.st.retry_stage = self.st.retry_stage.saturating_add(1);
                 } else if err != 0 {
                     log(
