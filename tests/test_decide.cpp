@@ -1,8 +1,8 @@
 // test_decide.cpp - Unit-Tests der reinen Entscheidungslogik (ohne Windows-APIs).
 // Windows:  build.cmd test
 // Linux:    (cd rust && cargo build --release -p wgas-core) &&
-//           g++ -std=c++20 -Wall -Wextra -Werror tests/test_decide.cpp rust/target/release/libwgas_core.a \
-//               -lpthread -ldl -lm -o test && ./test
+//           g++ -std=c++20 -Wall -Wextra -Werror tests/test_decide.cpp rust/target/release/libwgas_core.a
+//               -lpthread -ldl -lm -o test && ./test   (eine Zeile; kein "\" am Kommentarende: -Wcomment)
 #include "../src/decide.h"
 #include "../src/wgas_core.h"
 #include <cstddef>
