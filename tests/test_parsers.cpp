@@ -2,6 +2,7 @@
 // Windows:  build.cmd test
 #include "../src/common.h"
 #include "../src/update.h"
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 
@@ -266,6 +267,37 @@ static void TestConfigLeak() {
     }
     w.leakMode = static_cast<LeakMode>(7);   // ungueltig
     CHECK(!WriteConfigText(w, text, _countof(text)));
+}
+
+// wgas-core (Rust) muss TunInfo und StatusModel exakt gleich sehen: Groessen und jedes Feld.
+static void TestStatusLayout() {
+#define OFF(t, f) static_cast<unsigned>(offsetof(t, f))
+    const unsigned want[] = {
+        OFF(TunInfo, name), OFF(TunInfo, state), OFF(TunInfo, rx), OFF(TunInfo, tx),
+        OFF(StatusModel, connected), OFF(StatusModel, err), OFF(StatusModel, protoMajor), OFF(StatusModel, protoNewer),
+        OFF(StatusModel, installed), OFF(StatusModel, mode), OFF(StatusModel, pausedUntil), OFF(StatusModel, manualTunnel),
+        OFF(StatusModel, cfgValid), OFF(StatusModel, cfgErr), OFF(StatusModel, target), OFF(StatusModel, captive),
+        OFF(StatusModel, failsafe), OFF(StatusModel, conflict), OFF(StatusModel, snapOk), OFF(StatusModel, portal),
+        OFF(StatusModel, captiveExpired), OFF(StatusModel, tunListOk), OFF(StatusModel, portalLoginLeft),
+        OFF(StatusModel, portalEndSeq), OFF(StatusModel, portalEndReason), OFF(StatusModel, healthSeq),
+        OFF(StatusModel, healthEvent), OFF(StatusModel, healthTunnel), OFF(StatusModel, fallbackActive),
+        OFF(StatusModel, fallbackFrom), OFF(StatusModel, guardKnown), OFF(StatusModel, guardActive),
+        OFF(StatusModel, guardFailed), OFF(StatusModel, guardSeq), OFF(StatusModel, guardEvent), OFF(StatusModel, conn),
+        OFF(StatusModel, why), OFF(StatusModel, nIf), OFF(StatusModel, ifs), OFF(StatusModel, ifRule),
+        OFF(StatusModel, nTun), OFF(StatusModel, tun), OFF(StatusModel, cfg), OFF(StatusModel, svcVersion),
+        OFF(StatusModel, stateSeq),
+    };
+#undef OFF
+    WgasStatusLayout l;
+    ZeroBytes(&l, sizeof l);
+    wgas_status_layout(&l);
+    static_assert(_countof(want) == _countof(l.offset), "alle Felder");
+    CHECK(l.size[0] == sizeof(TunInfo) && l.size[1] == sizeof(StatusModel));
+    for (size_t i = 0; i < _countof(want); ++i)
+        if (l.offset[i] != want[i]) {
+            std::printf("  Feld %zu: Rust %u, C++ %u\n", i, l.offset[i], want[i]);
+            CHECK(l.offset[i] == want[i]);
+        }
 }
 
 static void TestParseStatus() {
@@ -1560,6 +1592,7 @@ int main() {
     TestConfigCaptiveDefault();
     TestConfigHealth();
     TestConfigLeak();
+    TestStatusLayout();
     TestParseStatus();
     TestParseStatusCaptiveTags();
     TestParseStatusPortalLogin();

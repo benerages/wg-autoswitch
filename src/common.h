@@ -389,7 +389,8 @@ bool PortalBrowserCmdLine(const wchar_t* path, wchar_t* out, size_t cap);
 // Datei vorhanden, kein Reparse-Point. err = Windows-Fehlercode bei false.
 bool LaunchPortalBrowser(const wchar_t* path, DWORD& err);
 
-// Zerlegt die Tab-getrennte "status"-Antwort des Dienstes in m (veraendert rsp in place).
+// Zerlegt die Tab-getrennte "status"-Antwort des Dienstes in m (wgas-core; rsp bleibt unveraendert).
+// Felder von TunInfo/StatusModel nur zusammen mit rust/wgas-core/src/status.rs aendern (Layout-Abgleich im Test).
 void ParseStatus(wchar_t* rsp, StatusModel& m);
 
 // Sendet eine Anfrage an den Dienst. Prueft, dass der Pipe-Server wirklich der

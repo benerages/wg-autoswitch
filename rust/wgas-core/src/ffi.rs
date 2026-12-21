@@ -511,3 +511,94 @@ pub unsafe extern "C" fn wgas_config_write(c: *const Config, out: *mut WChar, ca
     let buf = unsafe { core::slice::from_raw_parts_mut(out, cap) };
     crate::config::write_config(unsafe { &*c }, buf)
 }
+
+/// Spiegel von `WgasStatusLayout` in src/wgas_core.h: Groessen von TunInfo und StatusModel, dann die Offsets
+/// aller Felder von TunInfo und StatusModel in Deklarationsreihenfolge (src/common.h).
+#[repr(C)]
+pub struct StatusLayout {
+    pub size: [u32; 2],
+    pub offset: [u32; 45],
+}
+
+/// Layout von `TunInfo` und `StatusModel`, wie wgas-core sie sieht (Abgleich in tests/test_parsers.cpp).
+pub fn status_layout() -> StatusLayout {
+    use crate::status::{StatusModel as S, TunInfo as T};
+    macro_rules! o {
+        ($t:ty, $f:ident) => {
+            offset_of!($t, $f) as u32
+        };
+    }
+    StatusLayout {
+        size: [size_of::<T>() as u32, size_of::<S>() as u32],
+        offset: [
+            o!(T, name),
+            o!(T, state),
+            o!(T, rx),
+            o!(T, tx),
+            o!(S, connected),
+            o!(S, err),
+            o!(S, proto_major),
+            o!(S, proto_newer),
+            o!(S, installed),
+            o!(S, mode),
+            o!(S, paused_until),
+            o!(S, manual_tunnel),
+            o!(S, cfg_valid),
+            o!(S, cfg_err),
+            o!(S, target),
+            o!(S, captive),
+            o!(S, failsafe),
+            o!(S, conflict),
+            o!(S, snap_ok),
+            o!(S, portal),
+            o!(S, captive_expired),
+            o!(S, tun_list_ok),
+            o!(S, portal_login_left),
+            o!(S, portal_end_seq),
+            o!(S, portal_end_reason),
+            o!(S, health_seq),
+            o!(S, health_event),
+            o!(S, health_tunnel),
+            o!(S, fallback_active),
+            o!(S, fallback_from),
+            o!(S, guard_known),
+            o!(S, guard_active),
+            o!(S, guard_failed),
+            o!(S, guard_seq),
+            o!(S, guard_event),
+            o!(S, conn),
+            o!(S, why),
+            o!(S, n_if),
+            o!(S, ifs),
+            o!(S, if_rule),
+            o!(S, n_tun),
+            o!(S, tun),
+            o!(S, cfg),
+            o!(S, svc_version),
+            o!(S, state_seq),
+        ],
+    }
+}
+
+/// # Safety
+/// `out` zeigt auf einen beschreibbaren `WgasStatusLayout` (oder ist nullptr: dann nichts).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_status_layout(out: *mut StatusLayout) {
+    if !out.is_null() {
+        unsafe { out.write(status_layout()) };
+    }
+}
+
+/// Wertet die Status-Antwort des Dienstes aus (siehe `crate::status::parse_status`).
+///
+/// # Safety
+/// `rsp` zeigt auf `len` lesbare Zeichen (oder ist nullptr bei `len == 0`). `m` ist beschreibbar und
+/// initialisiert (genullt oder von einem frueheren Aufruf gefuellt), wie es alle C++-Aufrufer sicherstellen.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_parse_status(rsp: *const WChar, len: usize, m: *mut crate::status::StatusModel) {
+    if m.is_null() {
+        return;
+    }
+    let text: &[WChar] = if rsp.is_null() || len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(rsp, len) } };
+    crate::status::parse_status(text, unsafe { &mut *m });
+}

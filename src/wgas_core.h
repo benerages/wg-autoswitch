@@ -27,6 +27,20 @@ struct LocationHint;
 }  // namespace wgas
 
 using SizeT_wgas = decltype(sizeof 0);   // size_t ohne Header (= usize in Rust)
+namespace wgas { struct StatusModel; }   // src/common.h (Windows-Typen)
+
+extern "C" {
+// Status-Antwort des Dienstes (rust/wgas-core/src/status.rs). rsp: len Zeichen (Ende auch am ersten Nullzeichen);
+// m muss initialisiert sein (genullt oder von einem frueheren Aufruf gefuellt).
+void wgas_parse_status(const wchar_t* rsp, SizeT_wgas len, wgas::StatusModel* m);
+// Layout von TunInfo und StatusModel, wie wgas-core sie sieht (Abgleich in tests/test_parsers.cpp):
+// size[] = TunInfo, StatusModel; offset[] = alle Felder von TunInfo, dann von StatusModel (Reihenfolge in common.h).
+struct WgasStatusLayout {
+    unsigned size[2];
+    unsigned offset[45];
+};
+void wgas_status_layout(WgasStatusLayout* out);
+}  // extern "C"
 
 extern "C" {
 
