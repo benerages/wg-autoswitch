@@ -27,7 +27,25 @@ struct LocationHint;
 }  // namespace wgas
 
 using SizeT_wgas = decltype(sizeof 0);   // size_t ohne Header (= usize in Rust)
-namespace wgas { struct StatusModel; struct UpdateInfo; }   // src/common.h, src/update.h (Windows-Typen)
+namespace wgas { struct StatusModel; struct UpdateInfo; struct HiddenKeys; }   // src/common.h, src/update.h
+
+extern "C" {
+// Sicherung: Eintrag des Klartext-Containers mit Lage der Daten (rust/wgas-core/src/backup.rs).
+struct WgasBackupEntry {
+    unsigned char kind;
+    wchar_t       name[65];
+    unsigned      offset;   // Daten: plain + offset
+    unsigned      len;
+};
+// Prueft und zerlegt den Container (Regeln siehe BackupParse in common.h). false: alle cap Eintraege genullt.
+bool wgas_backup_parse(const unsigned char* plain, SizeT_wgas len, WgasBackupEntry* out, int cap, int* count);
+// Tunnel-Editor (rust/wgas-core/src/tunnelkeys.rs): Rueckgabe = benoetigte Laenge samt Nullzeichen; der Text
+// steht nur in out, wenn cap so gross ist (cap = 0, out = nullptr: Laenge abfragen).
+SizeT_wgas wgas_hide_tunnel_keys(const wchar_t* text, SizeT_wgas len, wgas::HiddenKeys* k, wchar_t* out, SizeT_wgas cap);
+SizeT_wgas wgas_restore_tunnel_keys(const wchar_t* text, SizeT_wgas len, const wgas::HiddenKeys* k, wchar_t* out,
+                                    SizeT_wgas cap, bool* unknown);
+}  // extern "C"
+static_assert(sizeof(WgasBackupEntry) == ((sizeof(wchar_t) * 66 + 3) / 4) * 4 + 8, "WgasBackupEntry wie in Rust");
 
 extern "C" {
 // Update-Pruefung (rust/wgas-core/src/update.rs). Release-JSON: nur Adressen

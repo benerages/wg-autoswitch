@@ -15,6 +15,7 @@ pub type WChar = u16;
 #[cfg(not(windows))]
 pub type WChar = u32;
 
+pub mod backup;
 pub mod config;
 pub mod decide;
 pub mod ffi;
@@ -23,6 +24,7 @@ pub mod health;
 pub mod notify;
 pub mod status;
 pub mod text;
+pub mod tunnelkeys;
 pub mod types;
 pub mod update;
 pub mod validate;

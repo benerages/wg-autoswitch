@@ -692,3 +692,104 @@ pub unsafe extern "C" fn wgas_update_layout(out: *mut u32) {
     ];
     unsafe { out.cast::<[u32; 10]>().write(v) };
 }
+
+// Layout von BackupEntryC und HiddenKeys wie in src/wgas_core.h bzw. src/common.h (dort dieselben Pruefungen)
+const _: () = {
+    use crate::backup::BackupEntryC as B;
+    use crate::tunnelkeys::HiddenKeys as H;
+    let w = size_of::<WChar>();
+    assert!(offset_of!(B, name) == w);
+    assert!(offset_of!(B, offset) == (w + 65 * w).div_ceil(4) * 4);
+    assert!(size_of::<B>() == offset_of!(B, offset) + 8);
+    assert!(offset_of!(H, n_peers) == 64 * w);
+    assert!(offset_of!(H, peer_pub) == 64 * w + 4);
+    assert!(offset_of!(H, peer_psk) == 64 * w + 4 + 32 * 64 * w);
+};
+
+/// Zerlegt den Klartext-Container der Sicherung (siehe `crate::backup::backup_parse`): Eintraege mit Offset und
+/// Laenge der Daten in `plain`. Bei `false` sind alle `cap` Eintraege genullt und `count` = 0.
+///
+/// # Safety
+/// `plain` zeigt auf `len` lesbare Bytes; `out` auf `cap` beschreibbare Eintraege; `count` beschreibbar.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_backup_parse(
+    plain: *const u8,
+    len: usize,
+    out: *mut crate::backup::BackupEntryC,
+    cap: i32,
+    count: *mut i32,
+) -> bool {
+    if count.is_null() {
+        return false;
+    }
+    unsafe { count.write(0) };
+    if plain.is_null() || out.is_null() || cap <= 0 || len < 4 {
+        return false;
+    }
+    let plain = unsafe { core::slice::from_raw_parts(plain, len) };
+    let out = unsafe { core::slice::from_raw_parts_mut(out, usize::try_from(cap).unwrap_or(0)) };
+    match crate::backup::backup_parse(plain, out) {
+        Some(n) => {
+            unsafe { count.write(i32::try_from(n).unwrap_or(0)) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// # Safety
+/// `text` zeigt auf `len` lesbare Zeichen (Ende auch am ersten Nullzeichen); `out` auf `cap` beschreibbare
+/// Zeichen oder ist nullptr (`cap` = 0: nur die Laenge abfragen).
+unsafe fn text_and_out<'a>(
+    text: *const WChar,
+    len: usize,
+    out: *mut WChar,
+    cap: usize,
+) -> (&'a [WChar], &'a mut [WChar]) {
+    let t: &[WChar] = if text.is_null() { &[] } else { unsafe { core::slice::from_raw_parts(text, len) } };
+    let o: &mut [WChar] = if out.is_null() { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(out, cap) } };
+    (t, o)
+}
+
+/// Verbirgt die Schluessel (siehe `crate::tunnelkeys::hide_tunnel_keys`); Rueckgabe = benoetigte Laenge samt
+/// Nullzeichen (der Text steht nur in `out`, wenn `cap` mindestens so gross ist).
+///
+/// # Safety
+/// Siehe [`text_and_out`]; `k` beschreibbar.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_hide_tunnel_keys(
+    text: *const WChar,
+    len: usize,
+    k: *mut crate::tunnelkeys::HiddenKeys,
+    out: *mut WChar,
+    cap: usize,
+) -> usize {
+    if k.is_null() {
+        return 0;
+    }
+    let (t, o) = unsafe { text_and_out(text, len, out, cap) };
+    crate::tunnelkeys::hide_tunnel_keys(t, unsafe { &mut *k }, o)
+}
+
+/// Setzt die Schluessel wieder ein (siehe `crate::tunnelkeys::restore_tunnel_keys`); Rueckgabe wie oben.
+///
+/// # Safety
+/// Siehe [`text_and_out`]; `k` gueltig; `unknown` beschreibbar.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_restore_tunnel_keys(
+    text: *const WChar,
+    len: usize,
+    k: *const crate::tunnelkeys::HiddenKeys,
+    out: *mut WChar,
+    cap: usize,
+    unknown: *mut bool,
+) -> usize {
+    if k.is_null() || unknown.is_null() {
+        return 0;
+    }
+    let (t, o) = unsafe { text_and_out(text, len, out, cap) };
+    let mut unk = false;
+    let n = crate::tunnelkeys::restore_tunnel_keys(t, unsafe { &*k }, o, &mut unk);
+    unsafe { unknown.write(unk) };
+    n
+}
