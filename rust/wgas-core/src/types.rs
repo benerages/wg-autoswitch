@@ -4,6 +4,10 @@
 //! Aufzaehlungen sind Byte-Huellen statt Rust-`enum`s: Die C++-Seite kann Werte durchreichen, die sie selbst
 //! nicht prueft (z. B. aus der Statusantwort der Pipe), und ein unbekannter Wert in einem Rust-`enum` waere
 //! undefiniertes Verhalten.
+//!
+//! Vertrag fuer `bool`-Felder: Eingaben von der C++-Seite enthalten nur 0 oder 1 (auch in unbenutzten Feldern,
+//! z. B. `rules[ruleCount..]`); C++ legt solche Structs mit `ZeroBytes`/`ResetConfig` an. Exporte, die ein
+//! Struct erst fuellen (Reset), schreiben ueber den Zeiger, ohne vorher eine Rust-Referenz darauf zu bilden.
 
 use crate::WChar;
 

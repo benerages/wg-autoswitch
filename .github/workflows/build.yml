@@ -66,8 +66,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install fehlgeschlagen ($LASTEXITCODE)" }
           rustc --version
+          if ($LASTEXITCODE -ne 0) { throw 'rustc fehlt' }
           cargo --version
+          if ($LASTEXITCODE -ne 0) { throw 'cargo fehlt' }
 
       - name: Rust tests and lint
         shell: pwsh
@@ -301,7 +304,9 @@ jobs:
             $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
           }
           rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install fehlgeschlagen ($LASTEXITCODE)" }
           rustc --version
+          if ($LASTEXITCODE -ne 0) { throw 'rustc fehlt' }
           cargo test --locked
           if ($LASTEXITCODE -ne 0) { throw 'cargo test' }
 
@@ -347,6 +352,7 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install
+          cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           cargo build --locked --release -p wgas-core
 

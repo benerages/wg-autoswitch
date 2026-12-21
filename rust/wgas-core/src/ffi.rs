@@ -311,7 +311,10 @@ pub unsafe extern "C" fn wgas_core_layout(out: *mut Layout) {
 /// `h` gueltig und beschreibbar.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wgas_health_reset(h: *mut TunnelHealth, now_ms: u64) {
-    unsafe { health::health_reset(&mut *h, now_ms) }
+    // Ohne Referenz auf den (moeglicherweise uninitialisierten) alten Inhalt: direkt neu schreiben.
+    let mut fresh = TunnelHealth::default();
+    health::health_reset(&mut fresh, now_ms);
+    unsafe { h.write(fresh) }
 }
 
 /// # Safety

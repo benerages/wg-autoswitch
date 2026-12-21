@@ -33,3 +33,10 @@ fn wstr_of_unterminated_buffer_is_whole_buffer() {
     let buf = w("abc");
     assert_eq!(wstr(&buf).len(), 3);
 }
+
+#[test]
+fn w_matches_wchar_t_encoding() {
+    // wie L"\U0001F600": zwei UTF-16-Einheiten unter Windows, ein UTF-32-Zeichen sonst
+    let expected = if cfg!(windows) { 2 } else { 1 };
+    assert_eq!(w("\u{1F600}").len(), expected);
+}

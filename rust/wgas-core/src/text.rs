@@ -25,9 +25,16 @@ pub fn str_copy(dst: &mut [WChar], src: &[WChar]) {
     dst[n] = 0;
 }
 
-/// Text aus einem Rust-Literal (fuer Tests und feste Schluesselwoerter).
-// Unter Windows ist WChar = u16 und die Umwandlung leer, in den Linux-Tests (u32) noetig.
-#[allow(clippy::useless_conversion)]
+/// Text aus einem Rust-Literal (fuer Tests und feste Schluesselwoerter), kodiert wie `L"..."` der C++-Seite:
+/// UTF-16 unter Windows, UTF-32 (ein Zeichen = eine Einheit) in den Linux-Tests.
+#[cfg(windows)]
 pub fn w(s: &str) -> Vec<WChar> {
-    s.encode_utf16().map(WChar::from).collect()
+    s.encode_utf16().collect()
+}
+
+/// Text aus einem Rust-Literal (fuer Tests und feste Schluesselwoerter), kodiert wie `L"..."` der C++-Seite:
+/// UTF-16 unter Windows, UTF-32 (ein Zeichen = eine Einheit) in den Linux-Tests.
+#[cfg(not(windows))]
+pub fn w(s: &str) -> Vec<WChar> {
+    s.chars().map(|c| c as WChar).collect()
 }

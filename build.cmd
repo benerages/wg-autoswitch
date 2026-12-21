@@ -75,7 +75,7 @@ if defined WGAS_TEST_KEY_DIR set "CFLAGS=%CFLAGS% /DWGAS_TEST_RELEASE_KEY /I "%W
 set "LFLAGS=/LTCG /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /guard:cf /MANIFEST:EMBED"
 rem Linkerwarnungen sind Fehler (z. B. LNK4098: Rust und C++ mit verschiedener C-Laufzeit).
 if not defined WGAS_NOWX set "LFLAGS=%LFLAGS% /WX"
-set "LIBS=/NODEFAULTLIB:libucrt.lib ucrt.lib %SYSLIBS% "%RUSTLIB%" %RUSTLIBS%"
+set "LIBS=/NODEFAULTLIB:libucrt.lib ucrt.lib %SYSLIBS% %RUSTLIB% %RUSTLIBS%"
 if /i "%ARCH%"=="x64" set "LFLAGS=%LFLAGS% /CETCOMPAT"
 
 rem Dienst + CLI
@@ -95,6 +95,10 @@ call :sizecheck "%OUT%\wgas-gui.exe" %MAXGUI% || goto :fail
 exit /b 0
 
 :sizecheck
+if not exist "%~1" (
+  echo %~1 fehlt.
+  exit /b 1
+)
 if %~z1 GTR %~2 (
   echo %~nx1 ist %~z1 Bytes gross, erlaubt sind hoechstens %~2 Bytes ^(Groessenbudget, siehe build.cmd^).
   exit /b 1
@@ -110,7 +114,8 @@ where cargo >nul 2>nul || (
   echo cargo nicht gefunden. Bitte Rust installieren: https://rustup.rs ^(Version siehe rust\rust-toolchain.toml^).
   exit /b 1
 )
-if /i "%~2"=="static" (set "RUSTFLAGS=-C target-feature=+crt-static") else (set "RUSTFLAGS=-C target-feature=-crt-static")
+rem Control Flow Guard wie /guard:cf der C++-Programme (die Tests linken ohne /guard:cf - dort wirkungslos, aber harmlos).
+if /i "%~2"=="static" (set "RUSTFLAGS=-C target-feature=+crt-static -C control-flow-guard") else (set "RUSTFLAGS=-C target-feature=-crt-static")
 set "CARGO_TARGET_DIR=target\%~2"
 pushd rust || exit /b 1
 cargo build --release --locked -p wgas-core --target %~1
@@ -123,16 +128,21 @@ set "RUSTLIB=rust\target\%~2\%~1\release\wgas_core.lib"
 exit /b 0
 
 :test
+if /i "%~2"=="asan" if /i not "%HOSTARCH%"=="x64" (
+  echo AddressSanitizer-Tests laufen nur auf x64-Rechnern.
+  exit /b 1
+)
 call :vsenv %HOSTARCH% || exit /b 1
 set "TOUT=build"
 rem Release-Optionen (BASEFLAGS) plus /O1 wie im Release: manche Fehler (z. B. undefiniertes Verhalten,
 rem das der Optimierer ausnutzt) zeigen sich erst optimiert. Laufzeit /MT ist die Voreinstellung von cl.
 set "TFLAGS=%BASEFLAGS% /O1"
 set "TLINK=/NOLOGO"
+if not defined WGAS_NOWX set "TLINK=%TLINK% /WX"
 set "RUSTCRT=static"
 if /i "%~2"=="asan" set "RUSTCRT=dynamic"
 call :rustlib %HOSTTRIPLE% %RUSTCRT% || goto :fail
-set "TRUST="%RUSTLIB%" %RUSTLIBS%"
+set "TRUST=%RUSTLIB% %RUSTLIBS%"
 if /i not "%~2"=="asan" goto :test_build
 rem AddressSanitizer (MSVC: nur x64/x86). Laufzeit-DLL clang_rt.asan_dynamic-x86_64.dll liegt neben cl.exe;
 rem der Ordner wird ausdruecklich vorn in PATH gesetzt, damit die Tests sie sicher finden.
@@ -209,12 +219,14 @@ if /i not "%HOSTARCH%"=="x64" (
 )
 call :vsenv x64 || exit /b 1
 call :rustlib x86_64-pc-windows-msvc dynamic || goto :fail
+set "FUZZWX="
+if not defined WGAS_NOWX set "FUZZWX=/WX"
 set "FOUT=build\fuzz"
 if not exist "%FOUT%\corpus" mkdir "%FOUT%\corpus"
 set "FUZZSECS=60"
 if not "%~2"=="" set "FUZZSECS=%~2"
 set "PATH=%VCToolsInstallDir%bin\Hostx64\x64;%PATH%"
-cl %BASEFLAGS% /fsanitize=address /fsanitize=fuzzer /Zi /Od /MD /Fd%FOUT%\ /Fo%FOUT%\ /Fe%FOUT%\fuzz_parsers.exe tests\fuzz_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link /NOLOGO /INCREMENTAL:NO %SYSLIBS% winhttp.lib shell32.lib ole32.lib "%RUSTLIB%" %RUSTLIBS% || goto :fail
+cl %BASEFLAGS% /fsanitize=address /fsanitize=fuzzer /Zi /Od /MD /Fd%FOUT%\ /Fo%FOUT%\ /Fe%FOUT%\fuzz_parsers.exe tests\fuzz_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link /NOLOGO /INCREMENTAL:NO %FUZZWX% %SYSLIBS% winhttp.lib shell32.lib ole32.lib %RUSTLIB% %RUSTLIBS% || goto :fail
 set "ASAN_OPTIONS=windows_hook_rtl_allocators=true"
 %FOUT%\fuzz_parsers.exe -max_total_time=%FUZZSECS% -timeout=10 -artifact_prefix=%FOUT%\ %FOUT%\corpus tests\fuzz_corpus || goto :fail
 exit /b 0
