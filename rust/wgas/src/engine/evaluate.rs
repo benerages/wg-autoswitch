@@ -53,15 +53,15 @@ pub(super) fn switch_error_text(e: u32) -> String {
 
 impl Engine {
     /// `Describe`: Netze und Konnektivitaet fuer Protokoll und Status (WHY).
-    fn describe(&self, w: &World) -> String {
+    fn describe(&self, snap: &crate::net::Snapshot, conn: Connectivity) -> String {
         let mut out = String::new();
-        if !w.snap.ok {
+        if !snap.ok {
             out.push_str(t("Netzwerkzustand nicht lesbar. "));
-        } else if w.snap.ifs.is_empty() {
+        } else if snap.ifs.is_empty() {
             out.push_str(t("Kein Netz verbunden. "));
         }
-        if w.snap.ok {
-            for f in &w.snap.ifs {
+        if snap.ok {
+            for f in &snap.ifs {
                 let r = match_rule(&self.cfg, f);
                 let alias = ws(&f.alias);
                 match usize::try_from(r).ok().and_then(|i| self.cfg.rules.get(i)) {
@@ -76,7 +76,7 @@ impl Engine {
                 }
             }
         }
-        out.push_str(&cfmt(t("Konnektivität: %ls."), &[Arg::S(conn_name(w.conn))]));
+        out.push_str(&cfmt(t("Konnektivität: %ls."), &[Arg::S(conn_name(conn))]));
         truncate_units(&out, WHY_UNITS)
     }
 
@@ -86,16 +86,16 @@ impl Engine {
             self.st.retry_stage = 0;
             a.push(Action::Cancel(Timer::Retry));
         }
-        let ok = w.snap.ok;
-        let conn = w.conn;
-        let ifs = if ok { w.snap.ifs.as_slice() } else { &[] };
+        let (snap, conn) = super::measure(w);
+        let ok = snap.ok;
+        let ifs = if ok { snap.ifs.as_slice() } else { &[] };
         let fp = net_fingerprint(ifs);
         self.st.last_fp = fp;
         self.st.last_fp_valid = ok; // sonst ist fp nur der Fingerabdruck "kein Netz" und taugt nicht als Bezug
         self.st.last_conn = conn;
         // Schaltdauer: ab dem ersten Netzereignis seit der letzten Bewertung (sonst ab jetzt)
         let t0 = std::mem::take(&mut self.st.switch_t0);
-        self.st.last_why = self.describe(w);
+        self.st.last_why = self.describe(&snap, conn);
 
         // Captive Portal: Windows-Meldung unabhaengig vom Modus merken; mit "wait" den Tunnel hoechstens
         // CAPTIVE_TIMEOUT_MS je Netz-Episode zurueckhalten, danach bleibt er an.
@@ -211,14 +211,20 @@ impl Engine {
             self.st.last_why.clone()
         };
         a.push(Action::Apply { target: Some(target).filter(|s| !s.is_empty()), why, t0_ms: t0 });
-        self.pending = Some(Pending::Evaluate { reply });
+        self.pending = Some(Pending::Evaluate { reply, use_manual });
     }
 
     /// Ergebnis des Schaltens: Wiederholungen bei Startfehler bzw. unvollstaendiger Dienstliste, Antworten.
-    pub(super) fn applied(&mut self, list_ok: bool, err: u32, a: &mut Vec<Action>) {
+    pub(super) fn applied(&mut self, list_ok: bool, err: u32, w: &World, a: &mut Vec<Action>) {
         self.st.tun_list_ok = list_ok;
         match self.pending.take() {
             Some(Pending::Manual) => {
+                if err == 0 {
+                    let m = self.st.manual_tunnel.clone();
+                    self.health_follow(&m, true, w, a);
+                } else {
+                    self.health_stop(a);
+                }
                 // Unvollstaendige Dienstliste: geschaltet ist trotzdem (OK), aber spaeter erneut, damit auch nicht
                 // gelistete Tunnel sicher aus sind (Evaluate wendet die manuelle Wahl wieder an).
                 if err == 0
@@ -231,7 +237,13 @@ impl Engine {
                 a.push(Action::Reply(if err == 0 { "OK".to_string() } else { switch_error_text(err) }));
                 a.push(Action::Pulse);
             }
-            Some(Pending::Evaluate { reply }) => {
+            Some(Pending::Evaluate { reply, use_manual }) => {
+                if err == 0 {
+                    let target = self.st.last_target.clone();
+                    self.health_follow(&target, use_manual, w, a);
+                } else {
+                    self.health_stop(a); // Startfehler: Wiederholungen unten, danach erneut health_follow
+                }
                 a.push(Action::Pulse);
                 if err == 0 && list_ok {
                     self.st.retry_stage = 0;
@@ -268,7 +280,7 @@ impl Engine {
                     a.push(Action::Reply(r));
                 }
             }
-            None => {}
+            Some(Pending::Restart { .. }) | None => {}
         }
     }
 }

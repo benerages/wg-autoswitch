@@ -11,6 +11,7 @@
 )]
 
 mod evaluate;
+mod health;
 pub mod state;
 
 use crate::cfmt::{Arg, cfmt};
@@ -78,9 +79,14 @@ pub enum Event {
     /// Standby beginnt
     Suspend,
     Request(Request),
-    /// Ergebnis einer `Action::Apply`: `ok` = Dienstliste vollstaendig, `err` = Fehler beim Schalten (0 = keiner)
+    /// Ergebnis einer `Action::Apply`: `ok` = Dienstliste vollstaendig, `err` = Fehler beim Schalten (0 = keiner).
+    /// `World.traffic`: Zaehler des Soll-Tunnels (Messbasis der Ueberwachung).
     Applied {
         ok: bool,
+        err: u32,
+    },
+    /// Ergebnis einer `Action::Restart` (0 = laeuft wieder); `World.traffic`: Zaehler danach.
+    Restarted {
         err: u32,
     },
 }
@@ -97,6 +103,9 @@ pub struct World {
     pub tunnels: Vec<(String, TState)>,
     /// Zaehler des ueberwachten Tunnels (rx, tx, verworfen)
     pub traffic: Option<(u64, u64, u64)>,
+    /// Frische Netzabfrage auf Abruf (beim Takt der Ueberwachung nur im seltenen Fall gebraucht); `None` = `snap`
+    /// und `conn` sind aktuell.
+    pub refresh: Option<Box<dyn Fn() -> (Snapshot, Connectivity)>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -120,6 +129,7 @@ pub enum Action {
         why: String,
         t0_ms: u64,
     },
+    /// Tunnel stoppen und neu starten (Ueberwachung); Antwort `Event::Restarted`
     Restart(String),
     SetTimer(Timer, u64),
     /// absolute Zeit (FILETIME, UTC)
@@ -138,9 +148,11 @@ pub enum Action {
 #[derive(Clone, Debug)]
 enum Pending {
     /// Auswertung; danach ggf. Antwort an die Pipe
-    Evaluate { reply: Option<String> },
+    Evaluate { reply: Option<String>, use_manual: bool },
     /// manuelles Verbinden/Trennen; Antwort haengt vom Ergebnis ab
     Manual,
+    /// Neustart durch die Ueberwachung: nach der Backoff-Wartezeit bzw. ob der Server unerreichbar war
+    Restart { backoff: bool, unreachable: bool },
 }
 
 pub struct Engine {
@@ -266,9 +278,11 @@ impl Engine {
                 }
             }
             Event::Request(r) => self.request(r, w, &mut a),
-            Event::Applied { ok, err } => self.applied(ok, err, &mut a),
+            Event::Applied { ok, err } => self.applied(ok, err, w, &mut a),
+            Event::Restarted { err } => self.restarted(err, w, &mut a),
+            Event::HealthTick => self.health_tick(w, &mut a),
             // Ueberwachung (Task 8), Leckschutz und Portal-Anmeldung (Task 9)
-            Event::PortalTick | Event::HealthTick | Event::GuardTimer => {}
+            Event::PortalTick | Event::GuardTimer => {}
         }
         a
     }
@@ -406,6 +420,7 @@ impl Engine {
         a.push(Action::Cancel(Timer::Debounce));
         a.push(Action::Cancel(Timer::Retry));
         a.push(Action::Cancel(Timer::Captive));
+        self.health_stop(a); // waehrend der Pause ist der Dienst nicht zustaendig
         self.fallback_clear(a);
         log(
             a,
@@ -424,4 +439,12 @@ impl Engine {
 pub(crate) fn truncate_units(s: &str, max: usize) -> String {
     let w: Vec<u16> = s.encode_utf16().take(max).collect();
     String::from_utf16_lossy(&w)
+}
+
+/// Netz und Konnektivitaet zum Ereignis: frisch abgefragt, falls die Hauptschleife das anbietet.
+pub(crate) fn measure(w: &World) -> (Snapshot, Connectivity) {
+    match &w.refresh {
+        Some(f) => f(),
+        None => (w.snap.clone(), w.conn),
+    }
 }

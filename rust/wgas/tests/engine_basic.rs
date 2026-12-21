@@ -45,6 +45,7 @@ fn world(now_ms: u64, ifs: Vec<IfInfo>, conn: Connectivity) -> World {
         conn,
         tunnels: vec![("wg-home".into(), TState::Stopped), ("wg-office".into(), TState::Stopped)],
         traffic: None,
+        refresh: None,
     }
 }
 

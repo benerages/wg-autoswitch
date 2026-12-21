@@ -1,7 +1,7 @@
 //! Zustand des Dienstes (`SvcState` in src/wgas.cpp). Ueberwachung (Task 8), Leckschutz und Portal-Anmeldung
 //! (Task 9) ergaenzen ihre Felder; hier stehen die, die Auswertung, Pause und manuelle Wahl brauchen.
 
-use wgas_core::types::{CaptiveEpisode, Connectivity, Decision};
+use wgas_core::types::{CaptiveEpisode, Connectivity, Decision, TunnelHealth};
 
 #[derive(Clone, Debug, Default)]
 pub struct SvcState {
@@ -47,4 +47,20 @@ pub struct SvcState {
     pub fallback_fp: u64,
     pub fallback_fp_pending: bool,
     pub fallback_from: String,
+    // Tunnel-Ueberwachung (Task 8)
+    /// ueberwachter Tunnel; "" = keine Ueberwachung (Zeitgeber aus)
+    pub health_tunnel: String,
+    pub health: TunnelHealth,
+    /// Ausfaelle in Folge ohne Lebenszeichen
+    pub health_fails: i32,
+    /// manuell verbunden: Neustarts ja, Ersatztunnel nein
+    pub health_manual: bool,
+    /// Backoff laeuft: naechster Takt startet den Tunnel neu
+    pub health_restart_due: bool,
+    /// Netz, in dem die Ausfaelle gezaehlt werden
+    pub health_fp: u64,
+    /// HEALTH: zaehlt jedes Ereignis
+    pub health_seq: u32,
+    pub health_event: i32,
+    pub health_event_tunnel: String,
 }

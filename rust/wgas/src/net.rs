@@ -38,6 +38,7 @@ const IF_TYPE_WWANPP: u32 = 243;
 const IF_TYPE_WWANPP2: u32 = 244;
 
 /// Netzabfrage: `ok` = Abfrage gelungen (dann auch leer moeglich).
+#[derive(Clone)]
 pub struct Snapshot {
     pub ok: bool,
     pub ifs: Vec<IfInfo>,
