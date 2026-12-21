@@ -9,6 +9,9 @@
 )]
 
 use crate::win::wide;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 use windows_sys::Win32::Networking::WinHttp::*;
 
 pub const EXPECT: &[u8] = b"Microsoft Connect Test";
@@ -35,10 +38,40 @@ pub fn internet_probe() -> bool {
     probe("www.msftconnecttest.com", 80, "/connecttest.txt")
 }
 
-/// `true` nur bei HTTP 200 und genau dem erwarteten Text. Kurze Zeitlimits: laeuft alle 5 s im Dienst-Thread und
-/// haelt ihn so lange auf (hoechstens etwa 4 s).
+/// So lange wartet der Dienst-Thread hoechstens auf eine Probe.
+const PROBE_LIMIT: Duration = Duration::from_secs(4);
+/// Hoechstens so viele Proben zugleich: aufgegebene koennen noch auf ein troepfelndes Portal warten.
+const MAX_RUNNING: usize = 4;
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// Zaehlt eine laufende Probe, bis ihr Thread endet.
+struct Slot;
+
+impl Slot {
+    fn take() -> Option<Slot> {
+        let free = |n: usize| (n < MAX_RUNNING).then(|| n.saturating_add(1));
+        RUNNING.try_update(Ordering::AcqRel, Ordering::Acquire, free).ok().map(|_| Slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// `true` nur bei HTTP 200 und genau dem erwarteten Text, spaetestens nach `PROBE_LIMIT`. Die Zeitlimits von WinHTTP
+/// gelten je Lesevorgang: Ein Portal, das tropfenweise antwortet, hielte sonst den einzigen Dienst-Thread
+/// minutenlang auf (kein Schalten, kein Stopp). Darum laeuft die Abfrage in einem eigenen Thread.
 pub fn probe(host: &str, port: u16, path: &str) -> bool {
-    fetch(host, port, path).is_some_and(|b| b == EXPECT)
+    let Some(slot) = Slot::take() else { return false };
+    let (host, path) = (host.to_string(), path.to_string());
+    let (tx, rx) = mpsc::channel();
+    let started = std::thread::Builder::new().name("wgas-probe".into()).spawn(move || {
+        let _slot = slot;
+        let _ = tx.send(fetch(&host, port, &path).is_some_and(|b| b == EXPECT));
+    });
+    started.is_ok() && rx.recv_timeout(PROBE_LIMIT).unwrap_or(false)
 }
 
 fn fetch(host: &str, port: u16, path: &str) -> Option<Vec<u8>> {

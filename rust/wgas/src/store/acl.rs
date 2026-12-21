@@ -33,7 +33,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileBasicInfo,
     GetFileInformationByHandleEx, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
-use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
+use windows_sys::Win32::System::SystemServices::{
+    ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// Dienstkonto (`kSvcAccount`).
@@ -152,10 +154,11 @@ pub fn is_secure_object(path: &str) -> bool {
         if u32::from(hdr.AceFlags) & INHERIT_ONLY_ACE != 0 || u32::from(hdr.AceType) == ACCESS_DENIED_ACE_TYPE {
             continue;
         }
-        if u32::from(hdr.AceType) != ACCESS_ALLOWED_ACE_TYPE {
+        // Bedingte Eintraege (z. B. Leserecht am Ordner von Edge) zaehlen, als gelte ihre Bedingung immer.
+        if !matches!(u32::from(hdr.AceType), ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE) {
             return false;
         }
-        // ACCESS_ALLOWED_ACE: Header (4 Byte), Mask (4 Byte), dann die SID
+        // ACCESS_ALLOWED_ACE und ACCESS_ALLOWED_CALLBACK_ACE: Header (4 Byte), Mask (4 Byte), dann die SID
         // SAFETY: Typ geprueft; Mask folgt dem Header, die SID der Mask.
         let (mask, sid) = unsafe {
             let p = ace.cast::<u8>();

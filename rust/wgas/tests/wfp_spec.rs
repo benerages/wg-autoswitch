@@ -159,3 +159,73 @@ fn browser_outside_program_files_rejected() {
         assert_eq!(wgas::browser::resolve(&fake.to_string_lossy()), Some(p));
     }
 }
+
+#[test]
+fn browser_in_a_user_writable_folder_rejected() {
+    use wgas::store::acl;
+    if !acl::is_elevated_admin() {
+        eprintln!("uebersprungen: Ordner unter Program Files anlegen braucht Adminrechte");
+        return;
+    }
+    let pf = std::env::var("ProgramFiles").unwrap();
+    let app = format!(r"{pf}\wgas-rs-test-{}", std::process::id());
+    let sub = format!(r"{app}\cache");
+    let exe = format!(r"{sub}\chrome.exe");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(&exe, b"x").unwrap();
+    let admin_dir = acl::SDDL_ADMIN_DIR;
+    let admin_file = acl::SDDL_ADMIN_FILE;
+    for d in [&app, &sub] {
+        acl::apply_sddl(d, admin_dir).unwrap();
+    }
+    acl::apply_sddl(&exe, admin_file).unwrap();
+    let check = wgas::browser::valid_system_browser;
+    assert_eq!(check(&exe).as_deref(), Some(exe.as_str()), "nur Administratoren schreiben: erlaubt");
+    // Datei, ihr Ordner oder ein Ordner darueber fuer Benutzer beschreibbar
+    acl::apply_sddl(&exe, "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FW;;;BU)").unwrap();
+    assert_eq!(check(&exe), None, "beschreibbare Datei");
+    // bedingte Eintraege: Lesen wie bei Edge erlaubt, Schreiben nicht
+    let cond = |r: &str| format!(r#"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(XA;;{r};;;BU;(WIN://SYSAPPID Contains "x"))"#);
+    acl::apply_sddl(&exe, &cond("0x1200a9")).unwrap();
+    assert!(check(&exe).is_some(), "bedingtes Leserecht");
+    acl::apply_sddl(&exe, &cond("FA")).unwrap();
+    assert_eq!(check(&exe), None, "bedingtes Schreibrecht");
+    acl::apply_sddl(&exe, admin_file).unwrap();
+    for d in [&sub, &app] {
+        acl::apply_sddl(d, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)").unwrap();
+        acl::apply_sddl(&exe, admin_file).unwrap();
+        assert_eq!(check(&exe), None, "beschreibbarer Ordner {d}");
+        acl::apply_sddl(d, admin_dir).unwrap();
+    }
+    // Verzeichnis-Umleitung (Junction) auf einen fremden Ordner
+    let evil = std::env::temp_dir().join(format!("wgas-rs-evil-{}", std::process::id()));
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::write(evil.join("chrome.exe"), b"x").unwrap();
+    let link = format!(r"{app}\link");
+    let ok = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J", &link]).arg(&evil).status().unwrap();
+    assert!(ok.success());
+    assert!(std::path::Path::new(&format!(r"{link}\chrome.exe")).is_file());
+    assert_eq!(check(&format!(r"{link}\chrome.exe")), None, "Junction");
+    std::fs::remove_dir(&link).unwrap();
+    let _ = std::fs::remove_dir_all(&app);
+    let _ = std::fs::remove_dir_all(&evil);
+}
+
+#[test]
+fn installed_browsers_still_accepted() {
+    // echte Installationen duerfen an der strengeren Pruefung nicht scheitern
+    for (var, rest) in [
+        ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
+        ("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
+        ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
+        ("ProgramFiles", r"Mozilla Firefox\firefox.exe"),
+        ("ProgramFiles", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+    ] {
+        let Ok(dir) = std::env::var(var) else { continue };
+        let p = format!(r"{dir}\{rest}");
+        if std::path::Path::new(&p).is_file() {
+            eprintln!("installiert: {p}");
+            assert_eq!(wgas::browser::valid_system_browser(&p), Some(p));
+        }
+    }
+}

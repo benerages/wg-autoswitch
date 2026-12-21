@@ -56,3 +56,31 @@ fn unreachable_server_is_no_internet() {
     drop(l);
     assert!(!probe("127.0.0.1", port, "/connecttest.txt"));
 }
+
+#[test]
+fn a_dripping_portal_cannot_hold_the_service() {
+    // Ein Portal, das Kopfzeilen bzw. Inhalt tropfenweise liefert, setzt das Zeitlimit von WinHTTP immer wieder
+    // zurueck; der Dienst wartet trotzdem hoechstens wenige Sekunden.
+    for head in ["HTTP/1.1 200 OK\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 60\r\n\r\n"] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0u8; 2048]);
+            let _ = s.write_all(head.as_bytes());
+            let drip: &[u8] = if head.ends_with("\r\n\r\n") { b"M" } else { b"X-A: b\r\n" };
+            for _ in 0..14 {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                if s.write_all(drip).is_err() {
+                    break;
+                }
+            }
+        });
+        let t0 = std::time::Instant::now();
+        assert!(!probe("127.0.0.1", port, "/connecttest.txt"));
+        assert!(t0.elapsed().as_millis() < 5_500, "{:?}", t0.elapsed());
+        t.join().unwrap();
+    }
+    // danach arbeitet die Probe wieder normal
+    assert!(with_server(http("200 OK", "", "Microsoft Connect Test")).0);
+}

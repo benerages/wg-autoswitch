@@ -132,29 +132,33 @@ pub fn under_dir(path: &str, dir: &str) -> bool {
     !d.is_empty() && wgas_core::validate::starts_with_i(&p, &d) && p.get(d.len()) == Some(&u16::from(b'\\'))
 }
 
-/// `ValidSystemBrowser`: bekannter Browser, fuer alle Benutzer unter Program Files installiert (dort schreiben nur
-/// Administratoren), vorhandene Datei ohne Reparse-Point. Sonst koennte jedes Programm eine Datei mit Browsernamen
-/// ablegen und bekaeme waehrend der Portal-Anmeldung Netz. Ergebnis: voller Pfad.
+/// Alle Ordner unterhalb von `dir` und die Datei `path` selbst: keine Umleitung (Reparse-Point), Besitzer und
+/// Schreibrechte nur SYSTEM/Administratoren/TrustedInstaller. Manche Programme lassen unter Program Files Ordner
+/// zurueck, in die jeder Benutzer schreiben darf.
+fn admin_only_below(path: &str, dir: &str) -> bool {
+    let start = dir.trim_end_matches('\\').len().saturating_add(1);
+    let Some(rest) = path.get(start..).filter(|r| !r.is_empty()) else { return false };
+    let folders = rest.match_indices('\\').map(|(i, _)| start.saturating_add(i));
+    folders.chain(Some(path.len())).all(|end| path.get(..end).is_some_and(crate::store::acl::is_secure_object))
+}
+
+/// `ValidSystemBrowser`: bekannter Browser, fuer alle Benutzer unter Program Files installiert, vorhandene Datei.
+/// Strenger als 1.10: jeder Ordner auf dem Weg und die Datei duerfen nur fuer Administratoren schreibbar sein. Sonst
+/// koennte ein Programm des Benutzers eine Datei mit Browsernamen ablegen und bekaeme waehrend der Portal-Anmeldung
+/// Netz. Ergebnis: voller Pfad.
 pub fn valid_system_browser(path: &str) -> Option<String> {
     if path.is_empty() || kind(path) == Kind::Unknown {
         return None;
     }
     let full = crate::config::full_path(path).ok()?;
-    if kind(&full) == Kind::Unknown {
+    if kind(&full) == Kind::Unknown || !crate::store::files::file_exists(&full) {
         return None;
     }
-    let allowed =
-        ["ProgramFiles", "ProgramFiles(x86)"].iter().any(|v| std::env::var(v).is_ok_and(|dir| under_dir(&full, &dir)));
-    if !allowed {
-        return None;
-    }
-    let w = wide(&full);
-    // SAFETY: w nullterminiert.
-    let attr = unsafe { GetFileAttributesW(w.as_ptr()) };
-    if attr == INVALID_FILE_ATTRIBUTES || attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return None;
-    }
-    Some(full)
+    ["ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .any(|dir| under_dir(&full, &dir) && admin_only_below(&full, &dir))
+        .then_some(full)
 }
 
 /// `ResolveEdgePath`: Edge aus HKLM, App Paths (erst die native, dann die 32-Bit-Sicht), mit denselben Pruefungen.

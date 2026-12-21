@@ -66,8 +66,19 @@ function Field([string] $text, [string] $key, [int] $index) {
     if ($line) { ($line -split "`t")[$index] }
 }
 
-function Events { Get-WinEvent -LogName Application -MaxEvents 400 -ErrorAction SilentlyContinue |
-    Where-Object { $_.ProviderName -eq 'WgAutoSwitch' -and $_.TimeCreated -ge $began } | Sort-Object RecordId }
+# Eintraege des Dienstes seit Testbeginn (aelteste zuerst). Nicht mit Get-WinEvent: das laedt wgas.exe fuer die
+# Meldungstexte und haelt sie offen - uninstall koennte sie dann erst beim Neustart loeschen.
+function Events {
+    $q = [System.Diagnostics.Eventing.Reader.EventLogQuery]::new('Application', 'LogName',
+        "*[System[Provider[@Name='WgAutoSwitch'] and TimeCreated[@SystemTime>='$($began.ToUniversalTime().ToString('o'))']]]")
+    $reader = [System.Diagnostics.Eventing.Reader.EventLogReader]::new($q)
+    try {
+        while ($e = $reader.ReadEvent()) {
+            [pscustomobject]@{ Time = $e.TimeCreated; Level = $e.Level; Text = "$($e.Properties[0].Value)" }
+            $e.Dispose()
+        }
+    } finally { $reader.Dispose() }
+}
 
 . (Join-Path $PSScriptRoot 'Compare-Wfp.ps1')
 
@@ -191,30 +202,48 @@ try {
     Check 'Neustarts: Dienst und Pipe wieder da' (Wait-Until { try { (Raw-Status).StartsWith("V`t2") } catch { $false } })
     Check 'Neustart: genau der Standardtunnel laeuft' (Wait-Until { (Tunnel $a) -eq 'Running' -and (Tunnel $b) -eq 'Stopped' }) "a=$(Tunnel $a) b=$(Tunnel $b)"
 
-    $leak = @(Events | Where-Object { $_.Level -eq 3 -and $_.Properties[0].Value -match 'Leak protection|Datenlecks' })
-    Check 'Sperre nie ausgefallen' ($leak.Count -eq 0) (($leak | ForEach-Object { $_.Properties[0].Value }) -join ' | ')
+    $leak = @(Events | Where-Object { $_.Level -eq 3 -and $_.Text -match 'Leak protection|Datenlecks' })
+    Check 'Sperre nie ausgefallen' ($leak.Count -eq 0) (($leak | ForEach-Object { $_.Text }) -join ' | ')
     Check 'keine Filter uebrig' ((Get-OurFilters (@($PortalLayer) + $GuardLayers)).Count -eq 0)
 
-    # Harter Abbruch waehrend der Sperre: die dynamische Sitzung nimmt alle Filter mit
-    $null = Wgas $Rust @('setconfig', "$dir\strict.ini")
-    $locked = Wait-Until { (Get-OurFilters $GuardLayers).Count -gt 0 }
-    Stop-Process -Id (Get-CimInstance Win32_Service -Filter "Name='WgAutoSwitch'").ProcessId -Force
-    Check 'Absturz waehrend der Sperre: Filter weg, Netz wieder da' ($locked -and (Wait-Until { (Get-OurFilters $GuardLayers).Count -eq 0 }) -and (Wait-Until { Test-Reachable $outside 443 }))
+    # Harter Abbruch waehrend Sperre und Portal-Anmeldung: die dynamischen Sitzungen nehmen alle Filter mit.
+    # Der SCM startet den Dienst erst nach 60 s neu; vorher ist er hier wieder gestartet bzw. unten entfernt.
+    $watchdog = Start-Watchdog
+    try {
+        $kill = { Stop-Process -Id (Get-CimInstance Win32_Service -Filter "Name='WgAutoSwitch'").ProcessId -Force }
+        $gone = { (Get-OurFilters (@($PortalLayer) + $GuardLayers)).Count -eq 0 }
+        $null = Wgas $Rust @('setconfig', "$dir\strict.ini")
+        $locked = Wait-Until { (Get-OurFilters $GuardLayers).Count -gt 0 }
+        & $kill
+        Check 'Absturz waehrend der Sperre: Filter weg, Netz wieder da' ($locked -and (Wait-Until $gone) -and (Wait-Until { Test-Reachable $outside 443 }))
+        Start-Service WgAutoSwitch
+        $null = Wait-Until { try { (Raw-Status).StartsWith("V`t2") } catch { $false } }
+        [IO.File]::AppendAllText($HostsFile, "`r`n192.0.2.1 www.msftconnecttest.com`r`n")
+        Clear-DnsClientCache
+        $rsp = Raw-Request "portal`tstart"
+        $locked = (Get-OurFilters $PortalLayer).Count -gt 0
+        & $kill
+        Check 'Absturz waehrend der Portal-Anmeldung: Filter weg, Netz wieder da' ($locked -and (Wait-Until $gone) -and (Wait-Until { Test-Reachable $outside 443 })) $rsp
+    } finally {
+        Stop-Watchdog $watchdog
+    }
 
     # Protokoll: keine Fehler
     $errors = @(Events | Where-Object { $_.Level -eq 2 })
-    Check 'keine Fehler im Ereignisprotokoll' ($errors.Count -eq 0) (($errors | ForEach-Object { $_.Properties[0].Value }) -join ' | ')
+    Check 'keine Fehler im Ereignisprotokoll' ($errors.Count -eq 0) (($errors | ForEach-Object { $_.Text }) -join ' | ')
 } catch {
     $script:failed++
     Write-Host "FEHLER  Abbruch: $_ $($_.ScriptStackTrace)"
 } finally {
     Write-Host '--- Ereignisprotokoll'
-    Events | ForEach-Object { Write-Host "$($_.TimeCreated.ToString('HH:mm:ss.fff')) $($_.LevelDisplayName): $($_.Properties[0].Value)" }
+    Events | ForEach-Object { Write-Host "$($_.Time.ToString('HH:mm:ss.fff')) $(@{ 2 = 'Fehler'; 3 = 'Warnung'; 4 = 'Info' }[[int]$_.Level]): $($_.Text)" }
     # Aufraeumen mit der C++-Referenz: spaetere Schritte erwarten einen Rechner ohne WG-AutoSwitch
     Remove-NetIPAddress -IPAddress 127.0.0.9 -Confirm:$false -ErrorAction SilentlyContinue
     Stop-Service WgAutoSwitch -ErrorAction SilentlyContinue
     $r = Wgas $Cpp @('uninstall', '/purge')
     if ($r.Code -ne 0) { $script:failed++; Write-Host "FEHLER  uninstall /purge: $($r.Out)" }
+    # Eine liegengebliebene Rust-Datei gleicher Version ersetzte das MSI im naechsten Schritt nicht
+    Check 'Programmdatei und Dienst entfernt' (-not (Test-Path $svcExe) -and -not (Get-Service WgAutoSwitch -ErrorAction SilentlyContinue))
 }
 if ($script:failed) { throw "$($script:failed) Pruefungen fehlgeschlagen" }
 Write-Host 'Alle Pruefungen ok'

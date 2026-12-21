@@ -75,6 +75,8 @@ fn merge_ace(dacl: *const ACL, sid: PSID, mask: u32, inherit: ACE_FLAGS, on: boo
     Ok(Local(out.cast()))
 }
 
+/// `on`: Rechte geben, der erste Fehler bricht ab. Sonst zuruecknehmen: alle Stellen versuchen (kein Rest eines
+/// Dienstkontos, das es gleich nicht mehr gibt) und den ersten Fehler melden.
 pub fn grant_service(svc_sid: &str, on: bool) -> Result<(), u32> {
     let s = wide(svc_sid);
     let mut sid: PSID = std::ptr::null_mut();
@@ -84,29 +86,31 @@ pub fn grant_service(svc_sid: &str, on: bool) -> Result<(), u32> {
     }
     let _sid = Local(sid);
     let engine = Engine::open("WG-AutoSwitch setup", false)?;
-    let h = engine.raw();
-    let info = DACL_SECURITY_INFORMATION;
-    let (no_sid, no_acl) = (std::ptr::null(), std::ptr::null());
-    // Engine: oeffnen, Transaktion, eigene Objekte anlegen und verknuepfen; vererbt auf Unterschichten und Filter.
-    // Nichts lesen, nichts loeschen.
-    let mut old = Security::empty();
-    // SAFETY: Ausgaben beschreibbar.
-    check(unsafe {
-        FwpmEngineGetSecurityInfo0(h, info, &mut old.owner, &mut old.group, &mut old.dacl, &mut old.sacl, &mut old.sd)
-    })?;
-    let new = merge_ace(old.dacl, sid, ENGINE_RIGHTS, SUB_CONTAINERS_AND_OBJECTS_INHERIT, on)?;
-    // SAFETY: new enthaelt eine gueltige ACL.
-    check(unsafe { FwpmEngineSetSecurityInfo0(h, info, no_sid, no_sid, new.0.cast(), no_acl) })?;
+    let mut result = change(&engine, None, sid, on);
     // Die vier Schichten zusaetzlich direkt: Filter verlangen ADD_LINK auf ihrer Schicht. Ob die Schichten das
     // Engine-Recht erben, ist nicht dokumentiert - doppelt schadet nicht.
     for layer in [Layer::ConnectV4, Layer::AcceptV4, Layer::ConnectV6, Layer::AcceptV6] {
-        let key = layer_guid(layer);
-        let mut old = Security::empty();
-        // SAFETY: wie oben.
+        if on && result.is_err() {
+            break;
+        }
+        result = result.and(change(&engine, Some(layer), sid, on));
+    }
+    result
+}
+
+/// DACL der Filter-Engine (`None`) oder einer Schicht aendern.
+fn change(engine: &Engine, layer: Option<Layer>, sid: PSID, on: bool) -> Result<(), u32> {
+    let h = engine.raw();
+    let info = DACL_SECURITY_INFORMATION;
+    let (no_sid, no_acl) = (std::ptr::null(), std::ptr::null());
+    let mut old = Security::empty();
+    let Some(layer) = layer else {
+        // Oeffnen, Transaktion, eigene Objekte anlegen und verknuepfen; vererbt auf Unterschichten und Filter.
+        // Nichts lesen, nichts loeschen.
+        // SAFETY: Ausgaben beschreibbar.
         check(unsafe {
-            FwpmLayerGetSecurityInfoByKey0(
+            FwpmEngineGetSecurityInfo0(
                 h,
-                &key,
                 info,
                 &mut old.owner,
                 &mut old.group,
@@ -115,9 +119,25 @@ pub fn grant_service(svc_sid: &str, on: bool) -> Result<(), u32> {
                 &mut old.sd,
             )
         })?;
-        let new = merge_ace(old.dacl, sid, LAYER_RIGHTS, NO_INHERITANCE, on)?;
-        // SAFETY: wie oben.
-        check(unsafe { FwpmLayerSetSecurityInfoByKey0(h, &key, info, no_sid, no_sid, new.0.cast(), no_acl) })?;
-    }
-    Ok(())
+        let new = merge_ace(old.dacl, sid, ENGINE_RIGHTS, SUB_CONTAINERS_AND_OBJECTS_INHERIT, on)?;
+        // SAFETY: new enthaelt eine gueltige ACL.
+        return check(unsafe { FwpmEngineSetSecurityInfo0(h, info, no_sid, no_sid, new.0.cast(), no_acl) });
+    };
+    let key = layer_guid(layer);
+    // SAFETY: wie oben.
+    check(unsafe {
+        FwpmLayerGetSecurityInfoByKey0(
+            h,
+            &key,
+            info,
+            &mut old.owner,
+            &mut old.group,
+            &mut old.dacl,
+            &mut old.sacl,
+            &mut old.sd,
+        )
+    })?;
+    let new = merge_ace(old.dacl, sid, LAYER_RIGHTS, NO_INHERITANCE, on)?;
+    // SAFETY: wie oben.
+    check(unsafe { FwpmLayerSetSecurityInfoByKey0(h, &key, info, no_sid, no_sid, new.0.cast(), no_acl) })
 }
