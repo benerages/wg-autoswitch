@@ -16,6 +16,8 @@ pub mod out;
 #[cfg(windows)]
 mod pipecmd;
 #[cfg(windows)]
+pub mod setconfig;
+#[cfg(windows)]
 mod status;
 
 use crate::cfmt::{Arg, cfmt};
@@ -181,12 +183,8 @@ fn run_admin(ctx: &Ctx, c: &AdminCmdInfo, args: &[String]) -> i32 {
     let rest = args.get(1..).unwrap_or(&[]);
     let rc = match c.id {
         AdminCmd::Reload => check::reload(ctx),
-        AdminCmd::Import
-        | AdminCmd::Remove
-        | AdminCmd::SetConfig
-        | AdminCmd::Install
-        | AdminCmd::Uninstall
-        | AdminCmd::Update => {
+        AdminCmd::SetConfig => setconfig::run(ctx, rest.first().map_or("", String::as_str), rest.len() == 2),
+        AdminCmd::Import | AdminCmd::Remove | AdminCmd::Install | AdminCmd::Uninstall | AdminCmd::Update => {
             err(t("Ungültiges Argument.\n"));
             2
         }
