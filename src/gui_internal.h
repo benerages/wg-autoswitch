@@ -52,6 +52,7 @@ enum : int {
     IDC_PW1 = 380, IDC_PW2,   // Passwortfelder (Sicherung)
     IDF_GEAR = 400, IDF_MAIN, IDF_TRUST, IDF_P15, IDF_P60, IDF_P480, IDF_MANAGE, IDF_LOCATION,
     IDF_MORE,         // "+N weitere": mehr Tunnel als kFlyMaxTun, oeffnet das Hauptfenster
+    IDF_PORTAL,       // Netzkarte: "Anmeldeseite? Im Portal anmelden" (fremde Netze, auch ohne erkanntes Portal)
     IDF_TUN0 = 420,   // IDF_TUN0 .. IDF_TUN0 + kFlyMaxTun - 1
     IDC_NAV_TUN = 500, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG, IDC_DISCARD, IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN,
     IDC_TILE, IDC_HEAD,
@@ -104,6 +105,7 @@ struct FlyState {
     bool     busy;               // ein Befehl an den Dienst laeuft: Schaltknoepfe gesperrt
     bool     trustOk;            // "Als vertraut speichern" moeglich
     bool     locHint;            // Standorthinweis in der Netzkarte
+    bool     portalLink;         // Link "Im Portal anmelden" in der Netzkarte (fremdes Netz, Tunnel vorgesehen)
 };
 
 extern StatusModel     g_m;

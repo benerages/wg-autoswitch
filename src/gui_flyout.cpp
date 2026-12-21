@@ -16,6 +16,9 @@ HFONT     g_ffNormal, g_ffSmall, g_ffBold, g_ffHead, g_ffIcon;
 ULONGLONG g_flyHiddenAt;     // Zeitpunkt des letzten Schliessens (Klick aufs Symbol bei offenem Flyout)
 POINT     g_flyClick;        // Klickpunkt als Ersatz, falls die Lage des Symbols nicht ermittelbar ist
 RECT      g_rcCard, g_rcNet, g_rcTun, g_rcPause, g_rcFoot;
+int       g_portalLineY = -1;   // Trennlinie ueber dem Portal-Link in der Netzkarte (-1 = keine)
+
+const wchar_t* PortalLinkText() { return T(L"Anmeldeseite? Im Portal anmelden"); }
 
 // Hoehen und Breiten, die mit der Systemschrift wachsen (bei Standardgroesse wie entworfen). FlyoutLayout
 // berechnet sie, Zeichnen und Knoepfe verwenden dieselben Werte.
@@ -145,17 +148,24 @@ void FlyoutLayout() {
         // Standorthinweis: Infozeile unter dem Netznamen, darunter "Standorteinstellungen oeffnen"
         const int lth = g_fs.locHint ? TextHeight(g_ffSmall, LocTextWidth(inner), LocationHintText()) : 0;
         const int top = g_fm.netTopH, linkH = g_fm.linkH;
-        const int nh = top + (g_fs.locHint ? FS(8) + lth + FS(2) + linkH + FS(6) : 0);
+        const int locH = top + (g_fs.locHint ? FS(8) + lth + FS(2) + linkH + FS(6) : 0);
+        // Portal-Link unter einer Trennlinie am Ende der Netzkarte
+        const int nh = locH + (g_fs.portalLink ? FS(4) + linkH + FS(4) : 0);
         g_rcNet = { pad, y, pad + inner, y + nh };
         SetDlgItemTextW(g_flyout, IDF_TRUST, g_fs.netRule[0] ? T(L"Regel ansehen") : T(L"Als vertraut speichern"));
         place(IDF_TRUST, pad + inner - FS(8) - FS(170), y + (top - g_fm.trustH) / 2, FS(170), g_fm.trustH,
               g_m.nIf > 0 && (g_fs.netRule[0] || g_fs.trustOk));
-        place(IDF_LOCATION, pad + FS(6), y + nh - FS(6) - linkH, inner - FS(12), linkH, g_fs.locHint);
+        place(IDF_LOCATION, pad + FS(6), y + locH - FS(6) - linkH, inner - FS(12), linkH, g_fs.locHint);
+        g_portalLineY = g_fs.portalLink ? y + locH : -1;
+        place(IDF_PORTAL, pad + FS(6), y + locH + FS(4), inner - FS(12), linkH, g_fs.portalLink);
+        EnableWindow(GetDlgItem(g_flyout, IDF_PORTAL), !g_fs.busy);
         y += nh + gap;
     } else {
         SetRectEmpty(&g_rcNet);
+        g_portalLineY = -1;
         place(IDF_TRUST, 0, 0, 0, 0, false);
         place(IDF_LOCATION, 0, 0, 0, 0, false);
+        place(IDF_PORTAL, 0, 0, 0, 0, false);
     }
 
     if (g_m.connected) {
@@ -258,6 +268,9 @@ void OnFlyoutCommand(int id) {
         HideFlyout();
         OpenLocationSettings();
         return;
+    case IDF_PORTAL:
+        StartPortalLogin();
+        return;
     case IDF_P15:  SendCommand(L"pause\t15"); return;
     case IDF_P60:  SendCommand(L"pause\t60"); return;
     case IDF_P480: SendCommand(L"pause\t480"); return;
@@ -286,7 +299,8 @@ void DrawFlyButton(const DRAWITEMSTRUCT* d) {
     const bool hot = IsHot(d->hwndItem);
     const bool focus = (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT);
     const bool disabled = (d->itemState & ODS_DISABLED) != 0;
-    const bool onSurface = id == IDF_TRUST || id == IDF_LOCATION || id == IDF_MORE || (id >= IDF_TUN0 && id < IDF_TUN0 + kFlyMaxTun);
+    const bool onSurface = id == IDF_TRUST || id == IDF_LOCATION || id == IDF_PORTAL || id == IDF_MORE ||
+                           (id >= IDF_TUN0 && id < IDF_TUN0 + kFlyMaxTun);
     const COLORREF behind = id == IDF_MAIN ? g_fs.card : onSurface ? fc::Surface : fc::Bg;
     FillRectColor(dc, r, behind);
     wchar_t text[160];
@@ -324,11 +338,11 @@ void DrawFlyButton(const DRAWITEMSTRUCT* d) {
     } else if (id == IDF_TRUST) {
         if (pressed || hot) FillRound(dc, r, FS(6), fc::BlueSoft, fc::BlueSoft);
         DrawTextIn(dc, g_ffBold, fc::Blue, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    } else if (id == IDF_LOCATION) {
-        if (pressed || hot) FillRound(dc, r, FS(6), fc::BlueSoft, fc::BlueSoft);
+    } else if (id == IDF_LOCATION || id == IDF_PORTAL) {
+        if ((pressed || hot) && !disabled) FillRound(dc, r, FS(6), fc::BlueSoft, fc::BlueSoft);
         tr.left += FS(8);
         tr.right -= FS(8);
-        DrawTextIn(dc, g_ffBold, fc::Blue, tr, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextIn(dc, g_ffBold, disabled ? fc::Text2 : fc::Blue, tr, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     } else if (id == IDF_MANAGE) {
         if (pressed || hot) FillRectColor(dc, r, fc::Pressed);
         tr.left += FS(8);
@@ -419,6 +433,10 @@ void PaintFlyout(HDC dc, const RECT& client) {
             const int h = TextHeight(g_ffSmall, w, LocationHintText());
             r = { g_rcNet.left + np, ly + FS(8), g_rcNet.left + np + w, ly + FS(8) + h };
             DrawTextIn(dc, g_ffSmall, fc::WarnText, r, LocationHintText(), DT_LEFT | DT_WORDBREAK);
+        }
+        if (g_portalLineY >= 0) {
+            const RECT line = { g_rcNet.left + 1, g_portalLineY, g_rcNet.right - 1, g_portalLineY + 1 };
+            FillRectColor(dc, line, fc::Divider);
         }
     }
 
@@ -620,6 +638,22 @@ void BuildFlyState(FlyState& s) {
             }
             StrCopy(s.netRule, kRuleLen, rule);
             s.locHint = LocationHintActive();
+            // Fremdes Netz, in dem der Tunnel (bzw. die Sperre) den Browser vom Anmeldeportal fernhaelt: Anmeldung
+            // immer anbieten - Windows erkennt ein Portal nicht zuverlaessig (z. B. nie bei strengem Leak-Schutz).
+            // Nicht, wenn der Hauptknopf sie schon anbietet oder sie laeuft, und nicht in der Pause (Netz frei).
+            // Alle verbundenen Netze pruefen: Der Tunnel kann wegen eines zweiten, fremden Netzes laufen (z. B.
+            // Dockingstation im vertrauten LAN plus Hotel-WLAN). Nur ein vertrautes Netz (Regel ohne Tunnel) braucht
+            // keine Anmeldung ueber diesen Weg; eine Regel, die ein Netz ueber einen Tunnel leitet, schon.
+            bool untrusted = false;
+            for (int k = 0; k < g_m.nIf && !untrusted; ++k) {
+                if (!g_m.ifRule[k][0]) { untrusted = true; break; }
+                for (int ri = 0; ri < g_m.cfg.ruleCount; ++ri) {
+                    const Rule& rr = g_m.cfg.rules[ri];
+                    if (StrIEq(rr.name, g_m.ifRule[k])) { untrusted = rr.tunnel != kNoTunnel; break; }
+                }
+            }
+            s.portalLink = untrusted && !paused && !PortalLoginActive() && !g_m.portal &&
+                           (run || g_m.target[0] || blocked);
         }
         // Hoechstens kFlyMaxTun Zeilen: verbundene und schaltende Tunnel zuerst, der Rest als "+N weitere".
         int total = 0;
@@ -762,6 +796,7 @@ bool CreateFlyout() {
     make(IDF_MAIN, L"");
     make(IDF_TRUST, T(L"Als vertraut speichern"));
     make(IDF_LOCATION, T(L"Standorteinstellungen öffnen"));   // Standorthinweis in der Netzkarte
+    make(IDF_PORTAL, PortalLinkText());
     for (int i = 0; i < kFlyMaxTun; ++i) make(IDF_TUN0 + i, L"");
     make(IDF_MORE, L"");
     make(IDF_P15, T(L"15 Minuten"));    // Name fuer Bildschirmleser; gezeichnet wird die Kurzform
