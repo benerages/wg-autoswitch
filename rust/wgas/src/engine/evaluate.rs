@@ -203,6 +203,8 @@ impl Engine {
             self.st.portal_logged = true;
         }
 
+        // Vor dem Schalten sperren, wenn der Soll-Tunnel erst noch startet (bzw. strict: immer im fremden Netz).
+        self.guard_before(&target, d.tunnel >= 0, fp, w, a);
         let why = if self.st.portal_active {
             t("Portal-Anmeldung").to_string()
         } else if use_manual {
@@ -219,6 +221,7 @@ impl Engine {
         self.st.tun_list_ok = list_ok;
         match self.pending.take() {
             Some(Pending::Manual) => {
+                self.guard_after(w, a);
                 if err == 0 {
                     let m = self.st.manual_tunnel.clone();
                     self.health_follow(&m, true, w, a);
@@ -238,6 +241,12 @@ impl Engine {
                 a.push(Action::Pulse);
             }
             Some(Pending::Evaluate { reply, use_manual }) => {
+                // Ende-Reihenfolge: erst Zieltunnel gestartet (wireguard.exe ist freigegeben), dann Filter weg;
+                // danach die Sperre (Portal-Filter und Sperre nie gleichzeitig).
+                if self.st.portal_end_pending != 0 {
+                    self.portal_finish(a);
+                }
+                self.guard_after(w, a);
                 if err == 0 {
                     let target = self.st.last_target.clone();
                     self.health_follow(&target, use_manual, w, a);

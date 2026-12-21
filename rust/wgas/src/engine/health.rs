@@ -129,6 +129,7 @@ impl Engine {
                 ),
             );
             self.health_stop(a);
+            self.guard_after(w, a); // strict: Sperre bleibt, aber ohne Freigabe des verschwundenen Adapters
             a.push(Action::Pulse);
             return;
         }
@@ -149,6 +150,7 @@ impl Engine {
                 self.health_arm(K_HEALTH_TICK_MS, a);
                 return;
             }
+            self.guard_before_restart(w, a);
             a.push(Action::Restart(name));
             self.pending = Some(Pending::Restart { backoff: true, unreachable: false });
             return;
@@ -193,6 +195,7 @@ impl Engine {
                     )
                 };
                 log(a, Level::Warning, cfmt(text, &[Arg::S(&name), Arg::I(fails.into())]));
+                self.guard_before_restart(w, a);
                 a.push(Action::Restart(name));
                 self.pending = Some(Pending::Restart { backoff: false, unreachable });
             }
@@ -272,6 +275,7 @@ impl Engine {
     /// Ergebnis eines Neustarts durch die Ueberwachung.
     pub(super) fn restarted(&mut self, err: u32, w: &World, a: &mut Vec<Action>) {
         let Some(Pending::Restart { backoff, unreachable }) = self.pending.take() else { return };
+        self.guard_after(w, a);
         let name = self.st.health_tunnel.clone();
         if err != 0 {
             log(

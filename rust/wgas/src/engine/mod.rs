@@ -11,7 +11,9 @@
 )]
 
 mod evaluate;
+mod guard;
 mod health;
+pub mod portal;
 pub mod state;
 
 use crate::cfmt::{Arg, cfmt};
@@ -20,7 +22,6 @@ use crate::net::Snapshot;
 use crate::scm::TState;
 use crate::store::eventlog::Level;
 use state::SvcState;
-use std::net::IpAddr;
 use wgas_core::types::{Config, Connectivity};
 
 /// Wiederholungen nach einem Startfehler (`kRetryMs`): 30 s, 2 min, 10 min.
@@ -108,16 +109,66 @@ pub struct World {
     pub refresh: Option<Box<dyn Fn() -> (Snapshot, Connectivity)>>,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum GuardCmd {
-    Apply { luid: Option<u64>, dns: Vec<IpAddr> },
-    Remove,
+/// Synchrone Abfragen und Firewall-Aufrufe, deren Ergebnis den Ablauf sofort steuert (fail-open der Sperre,
+/// Meldungen je Fehlerphase, "Tunnel laeuft?"). Im Dienst Windows (SCM, WFP), in Tests nachgebildet.
+pub trait Platform {
+    /// Tunneldienst laeuft (`TunnelRunning`)
+    fn tunnel_running(&mut self, name: &str) -> bool;
+    /// LUID des Tunnel-Adapters (`ConvertInterfaceAliasToLuid`)
+    fn tunnel_luid(&mut self, alias: &str) -> Option<u64>;
+    /// Sperre setzen bzw. aktualisieren (`GuardFwApply`); bei einem Fehler ist kein Filtersatz aktiv
+    fn guard_apply(&mut self, luid: u64) -> u32;
+    fn guard_stop(&mut self);
+    fn guard_active(&self) -> bool;
+    /// gepruefter Browser fuer die Portal-Anmeldung, sonst Edge (`ResolvePortalBrowser`)
+    fn resolve_browser(&mut self, requested: &str) -> Option<String>;
+    fn portal_fw_start(&mut self, browser: &str) -> u32;
+    fn portal_fw_stop(&mut self);
+    fn portal_fw_active(&self) -> bool;
+    /// Internet erreichbar (`PortalProbeInternet`)
+    fn probe_internet(&mut self) -> bool;
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum PortalCmd {
-    Start { browser: String, dns: Vec<IpAddr> },
-    Stop,
+/// Plattform ohne Firewall: Tunnel gelten nach dem Schalten als laufend, Filter nur als Merker.
+#[derive(Default)]
+pub struct NullPlatform {
+    guard: bool,
+    portal: bool,
+}
+
+impl Platform for NullPlatform {
+    fn tunnel_running(&mut self, name: &str) -> bool {
+        !name.is_empty()
+    }
+    fn tunnel_luid(&mut self, _alias: &str) -> Option<u64> {
+        Some(1)
+    }
+    fn guard_apply(&mut self, _luid: u64) -> u32 {
+        self.guard = true;
+        0
+    }
+    fn guard_stop(&mut self) {
+        self.guard = false;
+    }
+    fn guard_active(&self) -> bool {
+        self.guard
+    }
+    fn resolve_browser(&mut self, requested: &str) -> Option<String> {
+        Some(requested.to_string())
+    }
+    fn portal_fw_start(&mut self, _browser: &str) -> u32 {
+        self.portal = true;
+        0
+    }
+    fn portal_fw_stop(&mut self) {
+        self.portal = false;
+    }
+    fn portal_fw_active(&self) -> bool {
+        self.portal
+    }
+    fn probe_internet(&mut self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -136,8 +187,6 @@ pub enum Action {
     SetTimerAbs(Timer, u64),
     Cancel(Timer),
     Log(Level, String),
-    Guard(GuardCmd),
-    Portal(PortalCmd),
     /// Zustandssignal fuer die Oberflaeche
     Pulse,
     /// Antwort auf die laufende Pipe-Anfrage
@@ -159,6 +208,7 @@ pub struct Engine {
     pub st: SvcState,
     pub cfg: Box<Config>,
     pending: Option<Pending>,
+    platform: Box<dyn Platform>,
 }
 
 impl Default for Engine {
@@ -173,10 +223,15 @@ fn log(a: &mut Vec<Action>, level: Level, text: String) {
 
 impl Engine {
     pub fn new() -> Engine {
+        Self::with_platform(Box::new(NullPlatform::default()))
+    }
+
+    pub fn with_platform(platform: Box<dyn Platform>) -> Engine {
         Engine {
             st: SvcState { tun_list_ok: true, ..SvcState::default() },
             cfg: Box::new(Config::zeroed()),
             pending: None,
+            platform,
         }
     }
 
@@ -236,6 +291,8 @@ impl Engine {
                     if self.st.switch_t0 == 0 {
                         self.st.switch_t0 = w.now_ms.max(1); // Beginn fuer die Schaltdauer im Protokoll
                     }
+                    // schon vor der Entprellung sperren, wenn gleich ein Tunnel startet
+                    self.guard_pre_check(w, &mut a);
                     a.push(Action::SetTimer(Timer::Debounce, u64::from(self.cfg.debounce_ms)));
                 }
             }
@@ -272,17 +329,18 @@ impl Engine {
                 self.fallback_clear(&mut a);
                 a.push(Action::Cancel(Timer::Debounce));
                 if !paused {
-                    self.evaluate(false, None, w, &mut a);
+                    self.evaluate(false, None, w, &mut a); // gleicht auch die Sperre an (neuer Modus)
                 } else {
+                    self.guard_sync(w, &mut a);
                     a.push(Action::Pulse);
                 }
             }
             Event::Request(r) => self.request(r, w, &mut a),
+            Event::PortalTick => self.portal_tick(w, &mut a),
+            Event::GuardTimer => self.guard_timer(w, &mut a),
             Event::Applied { ok, err } => self.applied(ok, err, w, &mut a),
             Event::Restarted { err } => self.restarted(err, w, &mut a),
             Event::HealthTick => self.health_tick(w, &mut a),
-            // Ueberwachung (Task 8), Leckschutz und Portal-Anmeldung (Task 9)
-            Event::PortalTick | Event::GuardTimer => {}
         }
         a
     }
@@ -352,11 +410,11 @@ impl Engine {
                 }
             }
             ReqKind::Resume => self.pause(0, who, w, a),
-            ReqKind::PortalStop if !self.st.portal_active => a.push(Action::Reply("OK".to_string())),
-            // Status (Task 10), Portal-Anmeldung (Task 9)
-            ReqKind::Status | ReqKind::PortalStart(_) | ReqKind::PortalStop | ReqKind::Unknown => {
-                a.push(Action::Reply(t("ERR\tUnbekannter Befehl.").to_string()))
-            }
+            ReqKind::PortalStart(browser) => self.portal_start(&browser, who, w, a),
+            // nicht aktiv: nichts zu tun
+            ReqKind::PortalStop => self.end_portal(portal::PORTAL_END_CANCEL, Some("OK".to_string()), w, a),
+            // Status (Task 10)
+            ReqKind::Status | ReqKind::Unknown => a.push(Action::Reply(t("ERR\tUnbekannter Befehl.").to_string())),
         }
     }
 
@@ -396,6 +454,9 @@ impl Engine {
             );
         }
         a.push(Action::Cancel(Timer::Captive));
+        // Trennen hebt die Sperre auf; Verbinden sperrt im fremden Netz, bis der Tunnel laeuft (switching).
+        let (m, untrusted, fp) = (self.st.manual_tunnel.clone(), self.st.last_decision.tunnel >= 0, self.st.last_fp);
+        self.guard_before(&m, untrusted, fp, w, a);
         let target = Some(self.st.manual_tunnel.clone()).filter(|s| !s.is_empty());
         a.push(Action::Apply { target, why: t("(manuell)").to_string(), t0_ms: w.now_ms });
         self.pending = Some(Pending::Manual);
@@ -422,6 +483,8 @@ impl Engine {
         a.push(Action::Cancel(Timer::Captive));
         self.health_stop(a); // waehrend der Pause ist der Dienst nicht zustaendig
         self.fallback_clear(a);
+        self.guard_switch_end(a);
+        self.guard_sync(w, a); // Pause hebt die Sperre immer auf
         log(
             a,
             Level::Info,

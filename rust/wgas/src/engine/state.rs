@@ -63,4 +63,36 @@ pub struct SvcState {
     pub health_seq: u32,
     pub health_event: i32,
     pub health_event_tunnel: String,
+    // Portal-Anmeldung (Task 9)
+    /// Zeitpunkt (ms) des Zeitlimits
+    pub portal_until: u64,
+    /// PLEND: zaehlt jedes Ende
+    pub portal_end_seq: u32,
+    pub portal_end_reason: i32,
+    pub browser_path: String,
+    // Schutz vor Datenlecks (Task 9): Sicht der Sperre auf den Soll-Zustand
+    /// Soll-Tunnel ("" = keiner)
+    pub guard_target: String,
+    /// automatische Entscheidung fuer das Netz ist ein Tunnel
+    pub guard_untrusted: bool,
+    /// Soll-Tunnel laeuft
+    pub guard_tunnel_up: bool,
+    /// switching: Umschaltung laeuft, Zeitgrenze gestellt
+    pub guard_switch: bool,
+    /// Zeitpunkt (ms) der Zeitgrenze
+    pub guard_switch_until: u64,
+    /// Netz der laufenden Umschaltung
+    pub guard_fp: u64,
+    /// Zeitgrenze in Netz guard_cap_fp abgelaufen: dort keine neue Sperre
+    pub guard_capped: bool,
+    pub guard_cap_fp: u64,
+    /// strict: Tunnel-Adapter noch nicht gefunden, erneute Versuche
+    pub guard_luid_tries: u32,
+    /// Fehler beim Setzen schon protokolliert (einmal je Fehlerphase)
+    pub guard_err_logged: bool,
+    /// Netz des letzten guard_before (Vorpruefung: nichts Neues -> nichts tun)
+    pub guard_before_fp: u64,
+    /// GUARD: zaehlt Ereignisse
+    pub guard_seq: u32,
+    pub guard_event: i32,
 }
