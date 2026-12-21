@@ -54,11 +54,11 @@ pub fn read_small_file(path: &str, max: usize, strict: bool) -> Result<Vec<u8>, 
     // SAFETY: buf fasst size Bytes.
     if unsafe { ReadFile(h.raw(), buf.as_mut_ptr(), fi.nFileSizeLow, &mut got, std::ptr::null_mut()) } == 0 {
         let e = last_error();
-        buf.fill(0);
+        crate::win::secure_zero(&mut buf);
         return Err(e);
     }
     if got != fi.nFileSizeLow {
-        buf.fill(0);
+        crate::win::secure_zero(&mut buf);
         return Err(ERROR_READ_FAULT);
     }
     Ok(buf)

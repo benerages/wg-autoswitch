@@ -295,8 +295,10 @@ pub fn write_tunnel_dpapi(stem: &str, plain: &[u8], path: &str) -> Result<(), u3
     let wrote = write_new_secure_file(path, &enc, crate::store::acl::SDDL_ADMIN_FILE);
     let checked = wrote.and_then(|()| {
         let raw = read_small_file(path, MAX_TUNNEL_FILE_BYTES, true)?;
-        let back = crate::store::dpapi::unprotect_tunnel(stem, &raw)?;
-        if back == plain { Ok(()) } else { Err(ERROR_INVALID_DATA) }
+        let mut back = crate::store::dpapi::unprotect_tunnel(stem, &raw)?;
+        let same = back == plain;
+        crate::win::secure_zero(&mut back); // entschluesselter privater Schluessel
+        if same { Ok(()) } else { Err(ERROR_INVALID_DATA) }
     });
     if let Err(e) = checked {
         wipe_file(path);

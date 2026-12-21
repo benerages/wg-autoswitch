@@ -64,3 +64,13 @@ impl Drop for Local {
         }
     }
 }
+
+/// Geheimnisse ueberschreiben (wie `SecureZeroMemory`): fluechtige Schreibzugriffe, die der Optimierer vor dem
+/// Freigeben des Speichers nicht weglassen darf.
+pub fn secure_zero(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: b ist eine gueltige, ausgerichtete Referenz.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}

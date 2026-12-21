@@ -93,12 +93,12 @@ fn read_tunnel_conf(path: &str) -> Option<Vec<u8>> {
     let read = ok_size && unsafe { ReadFile(h.raw(), buf.as_mut_ptr(), want, &mut got, std::ptr::null_mut()) } != 0;
     drop(h);
     if !read || got != want {
-        buf.fill(0);
+        crate::win::secure_zero(&mut buf);
         too_big_or_unreadable(path);
         return None;
     }
     if !check_conf(path, &buf) {
-        buf.fill(0);
+        crate::win::secure_zero(&mut buf);
         return None;
     }
     Some(buf)
@@ -126,12 +126,12 @@ fn read_tunnel_dpapi(path: &str, stem: &str) -> Option<Vec<u8>> {
         }
     };
     if plain.is_empty() || plain.len() > K_MAX_TUNNEL_BYTES as usize {
-        plain.fill(0);
+        crate::win::secure_zero(&mut plain);
         too_big_or_unreadable(path);
         return None;
     }
     if !check_conf(path, &plain) {
-        plain.fill(0);
+        crate::win::secure_zero(&mut plain);
         return None;
     }
     Some(plain)
@@ -294,7 +294,7 @@ pub fn import(ctx: &Ctx, files: &[String]) -> i32 {
             Some(s) => install_from_stored_file(p, &scm, stem, s, body, sid),
             None => install_tunnel_tx(p, &scm, stem, body, sid, false).is_some(),
         };
-        buf.fill(0);
+        crate::win::secure_zero(&mut buf);
         if !ok {
             failures = failures.saturating_add(1);
             continue;

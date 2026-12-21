@@ -154,3 +154,21 @@ fn service_sid_and_event_log_smoke() {
     }
     eventlog::log(eventlog::Level::Info, "wgas Rust-Test: Ereignisprotokoll");
 }
+
+#[test]
+fn secure_zero_clears_secret_buffers() {
+    // volatile, damit der Optimierer das Loeschen vor der Freigabe nicht entfernt (wie SecureZeroMemory)
+    let mut key = b"PrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=".to_vec();
+    wgas::win::secure_zero(&mut key);
+    assert!(key.iter().all(|&b| b == 0));
+    let mut empty: [u8; 0] = [];
+    wgas::win::secure_zero(&mut empty);
+}
+
+#[test]
+fn secure_data_dir_reports_the_real_error_code() {
+    // fehlender Datenordner: der Code von apply_sddl (Pfad nicht gefunden), nicht 0 oder ein alter GetLastError
+    let p = Paths::from_dirs(r"C:\x", &s(&temp("gibt-es-nicht"))).unwrap();
+    let e = acl::secure_data_dir(&p, "S-1-5-80-1").unwrap_err();
+    assert!(e == 2 || e == 3, "Fehlercode {e}");
+}

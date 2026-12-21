@@ -286,8 +286,8 @@ pub fn create_secure_dir(path: &str, sddl: &str) -> Result<(), u32> {
 
 /// Prozess laeuft mit Administratorrechten (erhoeht).
 pub fn is_elevated_admin() -> bool {
-    let mut sid = [0u8; 68]; // SECURITY_MAX_SID_SIZE
-    let mut cb = sid.len() as u32;
+    let mut sid = [0u32; 17]; // SECURITY_MAX_SID_SIZE (68 Bytes), 4-Byte-ausgerichtet wie SID
+    let mut cb = std::mem::size_of_val(&sid) as u32;
     // SAFETY: sid fasst SECURITY_MAX_SID_SIZE Bytes.
     if unsafe {
         CreateWellKnownSid(WinBuiltinAdministratorsSid, std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut cb)
@@ -333,8 +333,8 @@ pub fn current_user_sid() -> Option<String> {
 /// `GetServiceSidString`: SID des Dienstkontos `NT SERVICE\WgAutoSwitch` (gibt es nur bei installiertem Dienst
 /// bzw. als virtuelles Konto zum Dienstnamen).
 pub fn service_sid() -> Option<String> {
-    let mut sid = [0u8; 68];
-    let mut cb = sid.len() as u32;
+    let mut sid = [0u32; 17]; // 68 Bytes, 4-Byte-ausgerichtet
+    let mut cb = std::mem::size_of_val(&sid) as u32;
     let mut dom = [0u16; 256];
     let mut cch = dom.len() as u32;
     let mut used: SID_NAME_USE = 0;
@@ -358,14 +358,15 @@ pub fn service_sid() -> Option<String> {
 }
 
 /// `SecureDataDir`: Datenordner SYSTEM + Administratoren Vollzugriff, Dienstkonto nur Lesen; config.ini ebenso
-/// (falls vorhanden); Tunnelordner (private Schluessel) nur SYSTEM + Administratoren.
-pub fn secure_data_dir(p: &Paths, svc_sid: &str) -> bool {
+/// (falls vorhanden); Tunnelordner (private Schluessel) nur SYSTEM + Administratoren. Wie in 1.10 werden alle drei
+/// versucht; Fehler: Code des letzten fehlgeschlagenen Schritts.
+pub fn secure_data_dir(p: &Paths, svc_sid: &str) -> Result<(), u32> {
     if svc_sid.is_empty() {
-        return false;
+        return Err(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER);
     }
-    let mut ok = apply_sddl(&p.data_dir, &admin_sddl(true, Some(svc_sid))).is_ok();
+    let mut result = apply_sddl(&p.data_dir, &admin_sddl(true, Some(svc_sid)));
     if super::files::file_exists(&p.cfg) {
-        ok = apply_sddl(&p.cfg, &admin_sddl(false, Some(svc_sid))).is_ok() && ok;
+        result = apply_sddl(&p.cfg, &admin_sddl(false, Some(svc_sid))).and(result);
     }
-    apply_sddl(&p.tun_dir, SDDL_ADMIN_DIR).is_ok() && ok
+    apply_sddl(&p.tun_dir, SDDL_ADMIN_DIR).and(result)
 }

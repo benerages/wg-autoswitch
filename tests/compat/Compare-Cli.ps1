@@ -28,25 +28,32 @@ function Invoke-Wgas([string] $exe, [string[]] $argv) {
 }
 
 # Die Faelle schicken Befehle (disconnect, pause, portal ...) an einen laufenden Dienst und spielen Konfigurationen
-# ein: nur auf Rechnern ohne laufenden WG-AutoSwitch-Dienst (CI), nie gegen eine echte Installation.
+# ein (setconfig ersetzt config.ini): nur auf Rechnern ohne installierten WG-AutoSwitch-Dienst (CI), nie gegen eine
+# echte Installation - auch nicht, wenn sie gerade gestoppt ist.
 $svc = Get-Service -Name WgAutoSwitch -ErrorAction SilentlyContinue
-if ($svc -and $svc.Status -ne 'Stopped') {
-    Write-Host "Abbruch: Dienst WgAutoSwitch laeuft (Status $($svc.Status)) - Vergleich nur ohne laufenden Dienst."
+if ($svc) {
+    Write-Host "Abbruch: Dienst WgAutoSwitch ist installiert (Status $($svc.Status)) - Vergleich nur ohne Installation."
     exit 100
 }
 
 $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 
-# Einfuegetexte der Eintraege der Quelle WgAutoSwitch im Zeitfenster [from, to) (aelteste zuerst).
-function Get-AuditTexts([datetime] $from, [datetime] $to) {
-    if (-not $elevated) { return @() }
-    # Nicht ueber ProviderName filtern: ist die Quelle nicht registriert (Dienst nie installiert), bricht
-    # Get-WinEvent mit "The parameter is incorrect" ab. Keine Eintraege im Fenster ist ebenfalls ein Fehler.
-    $ev = try {
-        Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $from } -ErrorAction Stop
-    } catch { @() }
-    @($ev | Where-Object { $_.ProviderName -eq 'WgAutoSwitch' -and $_.TimeCreated -lt $to } | Sort-Object RecordId |
+# Hoechste RecordId im Anwendungsprotokoll (0 = leer). RecordIds steigen streng, anders als die auf Sekunden
+# gerundeten Zeitstempel - damit trennen sich die Eintraege der beiden Programme ohne Wartezeit.
+function Get-LastRecordId {
+    if (-not $elevated) { return 0 }
+    $e = try { Get-WinEvent -LogName Application -MaxEvents 1 -ErrorAction Stop } catch { $null }
+    if ($e) { [long]$e.RecordId } else { 0 }
+}
+
+# Einfuegetexte der Eintraege der Quelle WgAutoSwitch mit from < RecordId <= to (aelteste zuerst). Nicht ueber
+# ProviderName filtern: ist die Quelle nicht registriert, bricht Get-WinEvent mit "The parameter is incorrect" ab.
+function Get-AuditTexts([long] $from, [long] $to) {
+    if (-not $elevated -or $to -le $from) { return @() }
+    $xpath = "*[System[EventRecordID > $from and EventRecordID <= $to]]"
+    $ev = try { Get-WinEvent -LogName Application -FilterXPath $xpath -ErrorAction Stop } catch { @() }
+    @($ev | Where-Object { $_.ProviderName -eq 'WgAutoSwitch' } | Sort-Object RecordId |
         ForEach-Object { $_.Properties[0].Value })
 }
 
@@ -61,16 +68,13 @@ foreach ($file in $Cases) {
             continue
         }
         $argv = if ($l -eq '<keine>') { @() } else { @($l -split '\s+') }
-        # Zeitstempel des Protokolls haben Sekundengenauigkeit: Abstand halten, damit sich die Fenster nicht mischen
-        $t0 = Get-Date
+        $r0 = Get-LastRecordId
         $a = Invoke-Wgas $Cpp $argv
-        if ($elevated) { Start-Sleep -Milliseconds 1100 }
-        $t1 = Get-Date
+        $r1 = Get-LastRecordId
         $b = Invoke-Wgas $Rust $argv
-        if ($elevated) { Start-Sleep -Milliseconds 1100 }
-        $t2 = Get-Date
-        $logA = @(Get-AuditTexts $t0 $t1)
-        $logB = @(Get-AuditTexts $t1 $t2)
+        $r2 = Get-LastRecordId
+        $logA = @(Get-AuditTexts $r0 $r1)
+        $logB = @(Get-AuditTexts $r1 $r2)
         $count++
         $same = $a.Code -eq $b.Code -and [System.Linq.Enumerable]::SequenceEqual([byte[]]$a.Out, [byte[]]$b.Out) -and
                 (($logA -join "`n") -ceq ($logB -join "`n"))

@@ -129,6 +129,27 @@ jobs:
         shell: cmd
         run: build.cmd x64
 
+      # Offizielle WireGuard-App fuer die Vergleiche von import/remove (und spaeter die Ende-zu-Ende-Tests):
+      # feste Version, SHA-256 und gueltige Authenticode-Signatur geprueft, ohne Start der Oberflaeche.
+      - name: Install WireGuard (pinned)
+        shell: pwsh
+        env:
+          WG_MSI: wireguard-amd64-1.1.1.msi
+          WG_SHA256: 7BFED60AD61B785C914B38B61555A975488E1D3EC472DBFB2FCDF498FCA75242
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = Join-Path $env:RUNNER_TEMP $env:WG_MSI
+          Invoke-WebRequest "https://download.wireguard.com/windows-client/$($env:WG_MSI)" -OutFile $msi
+          $hash = (Get-FileHash $msi -Algorithm SHA256).Hash
+          if ($hash -ne $env:WG_SHA256) { throw "SHA-256 von $($env:WG_MSI) stimmt nicht: $hash" }
+          $sig = Get-AuthenticodeSignature $msi
+          if ($sig.Status -ne 'Valid') { throw "Signatur von $($env:WG_MSI) ungueltig: $($sig.Status)" }
+          Write-Host "Signiert von: $($sig.SignerCertificate.Subject)"
+          $log = Join-Path $env:RUNNER_TEMP 'wireguard-install.log'
+          $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/qn', 'DO_NOT_LAUNCH=1', '/l*v', "`"$log`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content $log -Tail 40; throw "WireGuard-Installation: Exitcode $($p.ExitCode)" }
+          if (-not (Test-Path "$env:ProgramFiles\WireGuard\wireguard.exe")) { throw 'wireguard.exe fehlt nach der Installation' }
+
       # Etappe 2: Rust-wgas.exe gegen die C++-wgas.exe - gleiche Ausgabe und gleicher Exitcode je Aufruf.
       - name: Compare CLI (C++ vs Rust)
         shell: pwsh

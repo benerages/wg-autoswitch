@@ -64,9 +64,9 @@ fn gateway_mac(luid: NET_LUID_LH, sa: *const SOCKADDR, resolve: bool) -> Option<
         // SAFETY: Familie geprueft; die passende Struktur wird kopiert.
         unsafe {
             if family == AF_INET {
-                row.Address.Ipv4 = *(sa as *const SOCKADDR_IN);
+                row.Address.Ipv4 = std::ptr::read_unaligned(sa.cast::<SOCKADDR_IN>());
             } else {
-                row.Address.Ipv6 = *(sa as *const SOCKADDR_IN6);
+                row.Address.Ipv6 = std::ptr::read_unaligned(sa.cast::<SOCKADDR_IN6>());
             }
         }
         // SAFETY: row gueltig.

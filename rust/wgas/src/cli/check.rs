@@ -71,8 +71,8 @@ pub fn reload(ctx: &Ctx) -> i32 {
         print_error(t("Dienst-SID ermitteln"), last_error());
         return 1;
     };
-    if !secure_data_dir(p, &sid) {
-        print_error(t("Dateirechte setzen"), last_error());
+    if let Err(e) = secure_data_dir(p, &sid) {
+        print_error(t("Dateirechte setzen"), e);
         return 1;
     }
     prepare_all_tunnels(p, Some(&sid)); // meldet Probleme selbst als Warnung

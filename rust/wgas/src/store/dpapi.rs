@@ -24,7 +24,7 @@ fn take_blob(b: &CRYPT_INTEGER_BLOB) -> Vec<u8> {
     // SAFETY: DPAPI liefert cbData Bytes ab pbData.
     let s = unsafe { std::slice::from_raw_parts_mut(b.pbData, b.cbData as usize) };
     let v = s.to_vec();
-    s.fill(0);
+    crate::win::secure_zero(s);
     v
 }
 
@@ -85,7 +85,7 @@ pub fn unprotect_tunnel(name: &str, enc: &[u8]) -> Result<Vec<u8>, u32> {
     let mut plain = take_blob(&out);
     // SAFETY: descr ist nullptr oder nullterminiert.
     if unsafe { from_wide_ptr(descr) } != name {
-        plain.fill(0);
+        crate::win::secure_zero(&mut plain);
         return Err(ERROR_INVALID_DATA);
     }
     Ok(plain)
