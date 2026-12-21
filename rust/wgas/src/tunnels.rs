@@ -325,6 +325,16 @@ pub fn tunnel_file_path(paths: &Paths, name: &str, dpapi: bool) -> Option<String
     fits(&p, MAX_PATH as usize).then_some(p)
 }
 
+/// `TunnelStemFromFile`: Tunnelname zu einer Datei im Tunnelordner (jede Endung eines Tunnels), sonst `None`.
+pub fn tunnel_stem_from_file(file: &str) -> Option<String> {
+    let stem = TUN_SUFFIXES.iter().find_map(|sfx| {
+        let (stem, end) = file.split_at_checked(file.len().checked_sub(sfx.len())?)?;
+        (!stem.is_empty() && end.eq_ignore_ascii_case(sfx)).then_some(stem)
+    })?;
+    let w: Vec<u16> = stem.encode_utf16().collect();
+    wgas_core::validate::is_valid_tunnel_name(&w).then(|| stem.to_string())
+}
+
 pub fn tunnel_files(paths: &Paths, stem: &str) -> Option<TunnelFiles> {
     let final_path = tunnel_file_path(paths, stem, true)?;
     let legacy = tunnel_file_path(paths, stem, false)?;

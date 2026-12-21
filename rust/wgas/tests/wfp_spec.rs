@@ -164,6 +164,7 @@ fn browser_outside_program_files_rejected() {
 fn browser_in_a_user_writable_folder_rejected() {
     use wgas::store::acl;
     if !acl::is_elevated_admin() {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "in der CI muss dieser Test laufen");
         eprintln!("uebersprungen: Ordner unter Program Files anlegen braucht Adminrechte");
         return;
     }

@@ -158,7 +158,7 @@ jobs:
       # Rust-wgas.exe als echter Dienst: Tunnel schalten, Pause, Neustarts, Stopp waehrend des Schaltens.
       - name: Test service (Rust)
         shell: pwsh
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: tests/compat/Test-Service.ps1 -Cpp build/x64/wgas.exe -Rust build/x64/rust/wgas.exe
 
       - name: Install WiX Toolset

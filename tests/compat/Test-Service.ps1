@@ -81,6 +81,7 @@ function Events {
 }
 
 . (Join-Path $PSScriptRoot 'Compare-Wfp.ps1')
+. (Join-Path $PSScriptRoot 'Compare-Install.ps1')
 
 try {
     # --- Einrichten mit der C++-Referenz
@@ -231,6 +232,13 @@ try {
     # Protokoll: keine Fehler
     $errors = @(Events | Where-Object { $_.Level -eq 2 })
     Check 'keine Fehler im Ereignisprotokoll' ($errors.Count -eq 0) (($errors | ForEach-Object { $_.Text }) -join ' | ')
+
+    # --- install/uninstall: gleicher Ablauf mit beiden Versionen, von einem leeren Rechner aus
+    $r = Wgas $Cpp @('uninstall', '/purge')
+    Check 'Rechner leer' ($r.Code -eq 0 -and -not (Test-Path $dataDir) -and -not (Test-Path $progDir)) $r.Out
+    $cppRun = Invoke-InstallRun 'C++' $Cpp "$dir\ci.ini"
+    $rustRun = Invoke-InstallRun 'Rust' $Rust "$dir\ci.ini"
+    Compare-InstallRuns $cppRun $rustRun
 } catch {
     $script:failed++
     Write-Host "FEHLER  Abbruch: $_ $($_.ScriptStackTrace)"

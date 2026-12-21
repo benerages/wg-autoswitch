@@ -46,6 +46,7 @@ fn secure_object_checks() {
     assert!(!acl::is_secure_object(r"C:\does-not-exist\wgas-test.ini"));
     assert!(!acl::is_secure_object(&s(&file)), "frische Datei im Temp-Ordner ist nicht sicher");
     if !acl::is_elevated_admin() {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "in der CI muss dieser Test laufen");
         eprintln!("uebersprungen: Dateirechte mit Besitzer Administratoren (keine Adminrechte)");
         let _ = std::fs::remove_file(&file);
         return;
@@ -135,6 +136,7 @@ fn wipe_file_overwrites_and_deletes() {
 #[test]
 fn failsafe_roundtrip_as_admin() {
     if !acl::is_elevated_admin() {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "in der CI muss dieser Test laufen");
         eprintln!("uebersprungen: HKLM schreiben braucht Adminrechte");
         return;
     }

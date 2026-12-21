@@ -14,6 +14,8 @@ mod check;
 pub mod common;
 #[cfg(windows)]
 mod import;
+#[cfg(windows)]
+pub mod install;
 pub mod out;
 #[cfg(windows)]
 mod pipecmd;
@@ -21,6 +23,8 @@ mod pipecmd;
 pub mod setconfig;
 #[cfg(windows)]
 mod status;
+#[cfg(windows)]
+pub mod uninstall;
 #[cfg(windows)]
 pub use status::format_local_time as status_time;
 
@@ -175,8 +179,8 @@ fn find_admin_cmd(args: &[String]) -> Option<&'static AdminCmdInfo> {
     {
         return None;
     }
-    // install, uninstall und update entstehen in Task 13-15; bis dahin Hilfetext wie ein unbekannter Befehl.
-    if matches!(c.id, AdminCmd::Install | AdminCmd::Uninstall | AdminCmd::Update) {
+    // update entsteht in Task 15; bis dahin Hilfetext wie ein unbekannter Befehl.
+    if c.id == AdminCmd::Update {
         return None;
     }
     Some(c)
@@ -187,14 +191,21 @@ fn run_admin(ctx: &Ctx, c: &AdminCmdInfo, args: &[String]) -> i32 {
     if !common::require_admin() {
         return 1;
     }
-    let Some(lock) = common::acquire_admin_lock() else { return 1 };
     let rest = args.get(1..).unwrap_or(&[]);
+    // "install /nolock" nur aus dem Update, das die Sperre bereits haelt.
+    let no_lock = c.id == AdminCmd::Install && rest.first().is_some_and(|a| is(a, "/nolock"));
+    let lock = if no_lock { None } else { common::acquire_admin_lock() };
+    if lock.is_none() && !no_lock {
+        return 1;
+    }
     let rc = match c.id {
         AdminCmd::Reload => check::reload(ctx),
         AdminCmd::SetConfig => setconfig::run(ctx, rest.first().map_or("", String::as_str), rest.len() == 2),
         AdminCmd::Import => import::import(ctx, rest),
         AdminCmd::Remove => import::remove(ctx, rest.first().map_or("", String::as_str), rest.len() == 2),
-        AdminCmd::Install | AdminCmd::Uninstall | AdminCmd::Update => {
+        AdminCmd::Install => install::run(ctx),
+        AdminCmd::Uninstall => uninstall::run(ctx, uninstall::Flags::parse(rest)),
+        AdminCmd::Update => {
             err(t("Ungültiges Argument.\n"));
             2
         }

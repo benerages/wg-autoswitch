@@ -9,12 +9,24 @@
 )]
 
 use crate::win::{Handle, last_error, wide};
-use windows_sys::Win32::Foundation::{ERROR_TIMEOUT, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{ERROR_TIMEOUT, MAX_PATH, WAIT_OBJECT_0};
+use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, GetExitCodeProcess, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
     TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+/// Voller Pfad des laufenden Programms (`GetModuleFileNameW`, hoechstens MAX_PATH wie in 1.10).
+pub fn own_path() -> Result<String, u32> {
+    let mut buf = [0u16; MAX_PATH as usize];
+    // SAFETY: buf fasst MAX_PATH Zeichen.
+    let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), MAX_PATH) };
+    match usize::try_from(n).ok().and_then(|n| buf.get(..n)) {
+        Some(s) if n != 0 && n < MAX_PATH => Ok(String::from_utf16_lossy(s)),
+        _ => Err(last_error()),
+    }
+}
 
 /// Startet `exe` mit der Befehlszeile `cmd` (ohne Fenster) und wartet hoechstens `timeout_ms`. Ergebnis: Exitcode
 /// des Programms, `ERROR_TIMEOUT` oder der Fehler beim Start. `terminate`: bei Zeitueberschreitung beenden.

@@ -29,6 +29,8 @@ use windows_sys::Win32::System::Threading::Sleep;
 pub const TUNNEL_PREFIX: &str = "WireGuardTunnel$";
 /// Warten auf STOPPED bzw. RUNNING je Phase (`kTunnelWaitMs`).
 pub const TUNNEL_WAIT_MS: u32 = 10_000;
+/// Warten auf den eigenen Dienst (`kSvcWaitMs`): laengster Umschaltvorgang + 20 s.
+pub const SVC_WAIT_MS: u32 = 60_000;
 /// Hoechstens so viele Tunnel-Dienste (`kMaxKnown`).
 pub const MAX_KNOWN: usize = 32;
 
@@ -79,7 +81,7 @@ pub fn svc_name(tunnel: &str) -> String {
     format!("{TUNNEL_PREFIX}{tunnel}")
 }
 
-fn status(h: &Scm) -> Option<SERVICE_STATUS> {
+pub fn service_status(h: &Scm) -> Option<SERVICE_STATUS> {
     let mut ss: SERVICE_STATUS = unsafe { std::mem::zeroed() };
     // SAFETY: ss beschreibbar.
     (unsafe { QueryServiceStatus(h.raw(), &mut ss) } != 0).then_some(ss)
@@ -98,7 +100,7 @@ pub fn query_tunnel(scm: &Scm, tunnel: &str) -> TState {
     match scm.service(&svc_name(tunnel), SERVICE_QUERY_STATUS) {
         Err(e) if e == ERROR_SERVICE_DOES_NOT_EXIST => TState::Missing,
         Err(_) => TState::Error,
-        Ok(h) => status(&h).map_or(TState::Error, |ss| state_of(ss.dwCurrentState)),
+        Ok(h) => service_status(&h).map_or(TState::Error, |ss| state_of(ss.dwCurrentState)),
     }
 }
 
@@ -106,7 +108,7 @@ pub fn query_tunnel(scm: &Scm, tunnel: &str) -> TState {
 pub fn wait_while(h: &Scm, pending: u32, timeout_ms: u32) -> bool {
     let mut waited = 0u32;
     while waited < timeout_ms {
-        let Some(ss) = status(h) else { return false };
+        let Some(ss) = service_status(h) else { return false };
         if ss.dwCurrentState != pending {
             return true;
         }
@@ -114,7 +116,7 @@ pub fn wait_while(h: &Scm, pending: u32, timeout_ms: u32) -> bool {
         unsafe { Sleep(100) };
         waited = waited.saturating_add(100);
     }
-    status(h).is_some_and(|ss| ss.dwCurrentState != pending)
+    service_status(h).is_some_and(|ss| ss.dwCurrentState != pending)
 }
 
 /// Tunnel stoppen und bis `wait_ms` auf STOPPED warten. 0 = gestoppt (auch: lief nicht), sonst Win32-Code.
@@ -125,7 +127,8 @@ pub fn stop_tunnel(scm: &Scm, tunnel: &str, wait_ms: u32) -> u32 {
     };
     let mut ss: SERVICE_STATUS = unsafe { std::mem::zeroed() };
     let stopped = |h: &Scm| {
-        wait_while(h, SERVICE_STOP_PENDING, wait_ms) && status(h).is_some_and(|s| s.dwCurrentState == SERVICE_STOPPED)
+        wait_while(h, SERVICE_STOP_PENDING, wait_ms)
+            && service_status(h).is_some_and(|s| s.dwCurrentState == SERVICE_STOPPED)
     };
     // SAFETY: ss beschreibbar.
     if unsafe { ControlService(h.raw(), SERVICE_CONTROL_STOP, &mut ss) } == 0 {
@@ -133,7 +136,8 @@ pub fn stop_tunnel(scm: &Scm, tunnel: &str, wait_ms: u32) -> u32 {
         if e == ERROR_SERVICE_NOT_ACTIVE {
             return 0;
         }
-        if e == ERROR_SERVICE_CANNOT_ACCEPT_CTRL && status(&h).is_some_and(|s| s.dwCurrentState == SERVICE_STOP_PENDING)
+        if e == ERROR_SERVICE_CANNOT_ACCEPT_CTRL
+            && service_status(&h).is_some_and(|s| s.dwCurrentState == SERVICE_STOP_PENDING)
         {
             return if stopped(&h) { 0 } else { ERROR_TIMEOUT };
         }
@@ -161,7 +165,7 @@ pub fn start_tunnel(scm: &Scm, tunnel: &str) -> u32 {
     if !wait_while(&h, SERVICE_START_PENDING, TUNNEL_WAIT_MS) {
         return ERROR_SERVICE_REQUEST_TIMEOUT;
     }
-    match status(&h) {
+    match service_status(&h) {
         None => ERROR_SERVICE_REQUEST_TIMEOUT,
         Some(ss) if ss.dwCurrentState != SERVICE_RUNNING => {
             if ss.dwWin32ExitCode != 0 {
@@ -258,4 +262,192 @@ pub fn enum_tunnels(scm: Option<&Scm>, cfg: Option<&Config>) -> (Vec<String>, bo
         cap = cap.saturating_add(need).saturating_add(4096);
     }
     (k, false)
+}
+
+// =====================================================================================
+// Eigener Dienst: anhalten, starten, einrichten, loeschen (src/wgas.cpp: StopAndWait, CmdInstall, CmdUninstall)
+// =====================================================================================
+
+use windows_sys::Win32::System::Services::{
+    ChangeServiceConfig2W, ChangeServiceConfigW, CreateServiceW, DeleteService, SC_ACTION, SC_ACTION_RESTART,
+    SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
+    SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONFIG_SERVICE_SID_INFO,
+    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
+    SERVICE_NO_CHANGE, SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_SID_INFO, SERVICE_SID_TYPE_UNRESTRICTED,
+    SERVICE_WIN32_OWN_PROCESS,
+};
+
+/// BOOL-Ergebnis einer Windows-Funktion; direkt nach dem Aufruf auswerten.
+fn check(ok: i32) -> Result<(), u32> {
+    if ok != 0 { Ok(()) } else { Err(last_error()) }
+}
+
+/// `StopAndWait`: anhalten und auf STOPPED warten (auch wenn schon jemand anderes anhaelt).
+pub fn stop_and_wait(svc: &Scm, timeout_ms: u32) -> Result<(), u32> {
+    // SAFETY: mit Nullen gueltig.
+    let mut ss: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: ss beschreibbar.
+    match check(unsafe { ControlService(svc.raw(), SERVICE_CONTROL_STOP, &mut ss) }) {
+        Err(ERROR_SERVICE_NOT_ACTIVE) => return Ok(()),
+        Err(e) if e != ERROR_SERVICE_CANNOT_ACCEPT_CTRL => return Err(e),
+        _ => {}
+    }
+    let mut waited = 0u32;
+    loop {
+        let Some(ss) = service_status(svc) else { return Err(last_error()) };
+        if ss.dwCurrentState == SERVICE_STOPPED {
+            return Ok(());
+        }
+        if waited >= timeout_ms {
+            return Err(ERROR_TIMEOUT);
+        }
+        // SAFETY: einfacher Systemaufruf.
+        unsafe { Sleep(100) };
+        waited = waited.saturating_add(100);
+    }
+}
+
+pub fn start_service(svc: &Scm) -> Result<(), u32> {
+    // SAFETY: keine Argumente.
+    match check(unsafe { StartServiceW(svc.raw(), 0, std::ptr::null()) }) {
+        Err(ERROR_SERVICE_ALREADY_RUNNING) => Ok(()),
+        r => r,
+    }
+}
+
+/// Starten; Erfolg erst, wenn der Dienst wirklich laeuft, sonst sein Exitcode.
+pub fn start_and_wait(svc: &Scm, timeout_ms: u32) -> Result<(), u32> {
+    start_service(svc)?;
+    if !wait_while(svc, SERVICE_START_PENDING, timeout_ms) {
+        return Err(ERROR_SERVICE_REQUEST_TIMEOUT);
+    }
+    match service_status(svc) {
+        Some(ss) if ss.dwCurrentState == SERVICE_RUNNING => Ok(()),
+        Some(ss) if ss.dwWin32ExitCode != 0 => Err(ss.dwWin32ExitCode),
+        _ => Err(ERROR_SERVICE_REQUEST_TIMEOUT),
+    }
+}
+
+/// Neuer Dienst, der mit Windows startet, vorerst als LocalSystem und angehalten.
+pub fn create_auto_service(scm: &Scm, name: &str, display: &str, cmd: &str) -> Result<Scm, u32> {
+    let (name, display, cmd) = (wide(name), wide(display), wide(cmd));
+    let null = std::ptr::null();
+    // SAFETY: Texte nullterminiert, null = Standard.
+    let h = unsafe {
+        CreateServiceW(
+            scm.raw(),
+            name.as_ptr(),
+            display.as_ptr(),
+            SERVICE_ALL_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,
+            SERVICE_ERROR_NORMAL,
+            cmd.as_ptr(),
+            null,
+            std::ptr::null_mut(),
+            null,
+            null,
+            null,
+        )
+    };
+    if h.is_null() { Err(last_error()) } else { Ok(Scm(h)) }
+}
+
+/// Bestehenden Dienst auf Programm, Startart und Anzeigenamen bringen.
+pub fn update_auto_service(svc: &Scm, cmd: &str, display: &str) -> Result<(), u32> {
+    let (cmd, display) = (wide(cmd), wide(display));
+    let null = std::ptr::null();
+    // SAFETY: Texte nullterminiert, null = unveraendert.
+    check(unsafe {
+        ChangeServiceConfigW(
+            svc.raw(),
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,
+            SERVICE_ERROR_NORMAL,
+            cmd.as_ptr(),
+            null,
+            std::ptr::null_mut(),
+            null,
+            null,
+            null,
+            display.as_ptr(),
+        )
+    })
+}
+
+/// Virtuelles Dienstkonto (ohne Kennwort).
+pub fn set_account(svc: &Scm, account: &str) -> Result<(), u32> {
+    let account = wide(account);
+    let null = std::ptr::null();
+    let keep = SERVICE_NO_CHANGE;
+    // SAFETY: account nullterminiert, null = unveraendert.
+    check(unsafe {
+        ChangeServiceConfigW(
+            svc.raw(),
+            keep,
+            keep,
+            keep,
+            null,
+            null,
+            std::ptr::null_mut(),
+            null,
+            account.as_ptr(),
+            null,
+            null,
+        )
+    })
+}
+
+/// `ChangeServiceConfig2W` mit der zur Klasse `level` gehoerenden Struktur.
+///
+/// # Safety
+/// `T` ist die Struktur zu `level`; ihre Zeiger sind waehrend des Aufrufs gueltig.
+unsafe fn change2<T>(svc: &Scm, level: SERVICE_CONFIG, info: &T) -> Result<(), u32> {
+    // SAFETY: laut Vertrag; Windows liest info nur.
+    check(unsafe { ChangeServiceConfig2W(svc.raw(), level, std::ptr::from_ref(info).cast()) })
+}
+
+pub fn set_unrestricted_sid(svc: &Scm) -> Result<(), u32> {
+    let info = SERVICE_SID_INFO { dwServiceSidType: SERVICE_SID_TYPE_UNRESTRICTED };
+    // SAFETY: passende Struktur.
+    unsafe { change2(svc, SERVICE_CONFIG_SERVICE_SID_INFO, &info) }
+}
+
+pub fn set_description(svc: &Scm, text: &str) -> Result<(), u32> {
+    let mut text = wide(text);
+    let info = SERVICE_DESCRIPTIONW { lpDescription: text.as_mut_ptr() };
+    // SAFETY: passende Struktur; text lebt bis nach dem Aufruf.
+    unsafe { change2(svc, SERVICE_CONFIG_DESCRIPTION, &info) }
+}
+
+/// Nur diese Privilegien behaelt der Dienst.
+pub fn set_privileges(svc: &Scm, names: &[&str]) -> Result<(), u32> {
+    let mut list: Vec<u16> = names.iter().flat_map(|n| wide(n)).chain(Some(0)).collect();
+    let info = SERVICE_REQUIRED_PRIVILEGES_INFOW { pmszRequiredPrivileges: list.as_mut_ptr() };
+    // SAFETY: passende Struktur; list (doppelt nullterminiert) lebt bis nach dem Aufruf.
+    unsafe { change2(svc, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &info) }
+}
+
+/// Neustart nach 60 s, zweimal je Tag: nach Absturz und nach Beenden mit Fehlercode.
+pub fn set_restart_on_failure(svc: &Scm) -> Result<(), u32> {
+    let restart = SC_ACTION { Type: SC_ACTION_RESTART, Delay: 60_000 };
+    let mut actions = [restart, restart];
+    let info = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: 86_400,
+        lpRebootMsg: std::ptr::null_mut(),
+        lpCommand: std::ptr::null_mut(),
+        cActions: 2,
+        lpsaActions: actions.as_mut_ptr(),
+    };
+    let flag = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: 1 };
+    // SAFETY: passende Strukturen; actions lebt bis nach dem Aufruf.
+    unsafe {
+        change2(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &info)?;
+        change2(svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &flag)
+    }
+}
+
+pub fn delete_service(svc: &Scm) -> Result<(), u32> {
+    // SAFETY: gueltiges Handle mit DELETE.
+    check(unsafe { DeleteService(svc.raw()) })
 }
