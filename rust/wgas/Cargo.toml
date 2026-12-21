@@ -1,0 +1,25 @@
+[package]
+name = "wgas"
+version = "2.0.0"
+description = "WG-AutoSwitch: Dienst und Kommandozeile (wgas.exe)"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[lib]
+name = "wgas"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wgas"
+path = "src/main.rs"
+
+[dependencies]
+wgas-core = { path = "../wgas-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+] }

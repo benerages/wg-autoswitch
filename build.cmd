@@ -84,16 +84,63 @@ rem Oberflaeche
 set "GUI_SRCS=src\gui.cpp src\gui_theme.cpp src\gui_editor.cpp src\gui_eventlog.cpp src\gui_flyout.cpp src\update.cpp src\common.cpp src\i18n.cpp"
 cl %CFLAGS% /I %OUT% /Fo%OUT%\ /Fe%OUT%\wgas-gui.exe %GUI_SRCS% %OUT%\gui.res /link %LFLAGS% /SUBSYSTEM:WINDOWS %LIBS% gdi32.lib comctl32.lib comdlg32.lib shell32.lib winhttp.lib dwmapi.lib shcore.lib uxtheme.lib || goto :fail
 
+rem Dienst + CLI in Rust (Etappe 2, entsteht neben der C++-Version): build\<arch>\rust\wgas.exe
+call :rustexe %TRIPLE% "%OUT%" || goto :fail
+
 if defined WGAS_SIGN_THUMB (
   signtool sign /fd SHA256 /sha1 %WGAS_SIGN_THUMB% /tr http://timestamp.digicert.com /td SHA256 %OUT%\wgas.exe %OUT%\wgas-gui.exe || goto :fail
 )
 
 echo.
-for %%F in ("%OUT%\wgas.exe" "%OUT%\wgas-gui.exe") do echo OK: %%~fF - %%~zF Bytes
+for %%F in ("%OUT%\wgas.exe" "%OUT%\wgas-gui.exe" "%OUT%\rust\wgas.exe") do echo OK: %%~fF - %%~zF Bytes
+call :hardening "%OUT%\wgas.exe" || goto :fail
+call :hardening "%OUT%\wgas-gui.exe" || goto :fail
+call :hardening "%OUT%\rust\wgas.exe" static || goto :fail
 call :sizecheck "%OUT%\wgas.exe" %MAXWGAS% || goto :fail
 call :sizecheck "%OUT%\wgas-gui.exe" %MAXGUI% || goto :fail
 call :nopanic "%OUT%\wgas.exe" || goto :fail
 call :nopanic "%OUT%\wgas-gui.exe" || goto :fail
+exit /b 0
+
+rem --- Haertung im fertigen Programm pruefen (dumpbin): Control Flow Guard, ASLR, NX, auf x64 CET-Kompatibilitaet,
+rem keine vcruntime-DLL (statisch). %2 = static: auch die UCRT statisch (Rust mit +crt-static), keine api-ms-win-crt-DLL.
+:hardening
+set "HDR=%TEMP%\wgas-hdr-%RANDOM%.txt"
+dumpbin /nologo /headers /dependents "%~1" > "%HDR%" || (del "%HDR%" 2>nul & exit /b 1)
+set "HOK=1"
+findstr /c:"Control Flow Guard" "%HDR%" >nul || (echo %~1: ohne Control Flow Guard& set "HOK=")
+findstr /c:"Dynamic base" "%HDR%" >nul || (echo %~1: ohne ASLR ^(Dynamic base^)& set "HOK=")
+findstr /c:"NX compatible" "%HDR%" >nul || (echo %~1: ohne NX& set "HOK=")
+if /i "%ARCH%"=="x64" (
+  findstr /i /c:"CET compatible" "%HDR%" >nul || (echo %~1: ohne CET-Kompatibilitaet& set "HOK=")
+)
+findstr /i /c:"vcruntime" "%HDR%" >nul && (echo %~1: haengt von einer vcruntime-DLL ab& set "HOK=")
+if /i "%~2"=="static" (
+  findstr /i /c:"api-ms-win-crt" "%HDR%" >nul && (echo %~1: haengt von der UCRT-DLL ab& set "HOK=")
+)
+del "%HDR%" 2>nul
+if not defined HOK exit /b 1
+exit /b 0
+
+rem --- wgas.exe aus rust\wgas bauen: %1 = Ziel-Triple, %2 = Ausgabeordner (enthaelt wgas.res). Gleiche Haertung wie
+rem die C++-Programme: statische C-Laufzeit, Control Flow Guard, auf x64 CET; Ressourcen aus src\wgas.rc.
+:rustexe
+set "RUSTFLAGS=-C target-feature=+crt-static -C control-flow-guard"
+if /i "%~1"=="x86_64-pc-windows-msvc" set "RUSTFLAGS=%RUSTFLAGS% -C link-arg=/CETCOMPAT"
+set "WGAS_RES=%CD%\%~2\wgas.res"
+set "WGAS_REQUIRE_RES=1"
+set "CARGO_TARGET_DIR=target\static"
+pushd rust || exit /b 1
+cargo build --release --locked -p wgas --target %~1
+set "RUSTRC=%ERRORLEVEL%"
+popd
+set "RUSTFLAGS="
+set "WGAS_RES="
+set "WGAS_REQUIRE_RES="
+set "CARGO_TARGET_DIR="
+if not "%RUSTRC%"=="0" exit /b 1
+if not exist "%~2\rust" mkdir "%~2\rust"
+copy /y "rust\target\static\%~1\release\wgas.exe" "%~2\rust\wgas.exe" >nul || exit /b 1
 exit /b 0
 
 rem --- Kein Rust-Panic im Programm: Jeder erreichbare Panic (Indexierung, unwrap, Ueberlauf-Pruefung) bindet die
