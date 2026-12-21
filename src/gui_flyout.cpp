@@ -342,7 +342,7 @@ void DrawFlyButton(const DRAWITEMSTRUCT* d) {
         if ((pressed || hot) && !disabled) FillRound(dc, r, FS(6), fc::BlueSoft, fc::BlueSoft);
         tr.left += FS(8);
         tr.right -= FS(8);
-        DrawTextIn(dc, g_ffBold, fc::Blue, tr, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextIn(dc, g_ffBold, disabled ? fc::Text2 : fc::Blue, tr, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     } else if (id == IDF_MANAGE) {
         if (pressed || hot) FillRectColor(dc, r, fc::Pressed);
         tr.left += FS(8);
@@ -641,7 +641,18 @@ void BuildFlyState(FlyState& s) {
             // Fremdes Netz, in dem der Tunnel (bzw. die Sperre) den Browser vom Anmeldeportal fernhaelt: Anmeldung
             // immer anbieten - Windows erkennt ein Portal nicht zuverlaessig (z. B. nie bei strengem Leak-Schutz).
             // Nicht, wenn der Hauptknopf sie schon anbietet oder sie laeuft, und nicht in der Pause (Netz frei).
-            s.portalLink = !rule[0] && !paused && !PortalLoginActive() && !g_m.portal &&
+            // Alle verbundenen Netze pruefen: Der Tunnel kann wegen eines zweiten, fremden Netzes laufen (z. B.
+            // Dockingstation im vertrauten LAN plus Hotel-WLAN). Nur ein vertrautes Netz (Regel ohne Tunnel) braucht
+            // keine Anmeldung ueber diesen Weg; eine Regel, die ein Netz ueber einen Tunnel leitet, schon.
+            bool untrusted = false;
+            for (int k = 0; k < g_m.nIf && !untrusted; ++k) {
+                if (!g_m.ifRule[k][0]) { untrusted = true; break; }
+                for (int ri = 0; ri < g_m.cfg.ruleCount; ++ri) {
+                    const Rule& rr = g_m.cfg.rules[ri];
+                    if (StrIEq(rr.name, g_m.ifRule[k])) { untrusted = rr.tunnel != kNoTunnel; break; }
+                }
+            }
+            s.portalLink = untrusted && !paused && !PortalLoginActive() && !g_m.portal &&
                            (run || g_m.target[0] || blocked);
         }
         // Hoechstens kFlyMaxTun Zeilen: verbundene und schaltende Tunnel zuerst, der Rest als "+N weitere".
