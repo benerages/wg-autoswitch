@@ -3,6 +3,8 @@
 //
 // Keine Windows-Header, keine STL, keine Allokationen: Die Datei ist mit jedem
 // C++20-Compiler uebersetzbar und wird in tests/test_decide.cpp ohne Windows getestet.
+// Seit 1.10 steckt die Logik in Rust (rust/wgas-core, Schnittstelle wgas_core.h): Konstanten, Typen und
+// Funktionsnamen bleiben hier, die Funktionen leiten weiter. Nur kleine Text-/Speicherhelfer bleiben in C++.
 //
 // Modell
 //   * Jede aktive Netzschnittstelle (mit Standard-Gateway) liefert Merkmale (IfInfo).
@@ -11,6 +13,8 @@
 //   * Unbekannte Netze bekommen den Standardtunnel (default_tunnel).
 //   * Es laeuft hoechstens EIN Tunnel gleichzeitig (verhindert Routing-Konflikte
 //     bei AllowedIPs = 0.0.0.0/0).
+
+#include "wgas_core.h"
 
 namespace wgas {
 
@@ -76,6 +80,8 @@ struct Decision {
     bool failSafe;      // Zustand nicht bestimmbar -> Standardtunnel
     bool conflict;      // Schnittstellen verlangen verschiedene Tunnel -> Standardtunnel
 };
+extern "C" Decision wgas_decide(const Config* c, const IfInfo* ifs, int n, Connectivity conn, bool stateKnown,
+                               bool captiveExpired);   // wgas_core.h
 
 // ------------------------------------------------------------ kleine Helfer
 
@@ -128,28 +134,8 @@ inline bool StartsWithI(const wchar_t* s, const wchar_t* prefix) {
     return true;
 }
 
-inline int HexVal(wchar_t c) {
-    if (c >= L'0' && c <= L'9') return c - L'0';
-    if (c >= L'a' && c <= L'f') return c - L'a' + 10;
-    if (c >= L'A' && c <= L'F') return c - L'A' + 10;
-    return -1;
-}
-
 // "00:11:22:aa:bb:cc" oder "00-11-22-AA-BB-CC"
-inline bool ParseMac(const wchar_t* s, unsigned char out[6]) {
-    for (int i = 0; i < 6; ++i) {
-        const int hi = HexVal(s[0]);
-        const int lo = hi < 0 ? -1 : HexVal(s[1]);
-        if (hi < 0 || lo < 0) return false;
-        out[i] = static_cast<unsigned char>(hi * 16 + lo);
-        s += 2;
-        if (i < 5) {
-            if (*s != L':' && *s != L'-') return false;
-            ++s;
-        }
-    }
-    return *s == 0;
-}
+inline bool ParseMac(const wchar_t* s, unsigned char out[6]) { return wgas_parse_mac(s, out); }
 
 inline bool MacEq(const unsigned char* a, const unsigned char* b) {
     for (int i = 0; i < 6; ++i) if (a[i] != b[i]) return false;
@@ -162,39 +148,10 @@ inline bool MacIsZero(const unsigned char* m) {
 }
 
 // Nur Ziffern, max. 9 Stellen (kein Ueberlauf moeglich).
-inline bool ParseUInt(const wchar_t* s, unsigned& out) {
-    unsigned v = 0; int n = 0;
-    for (; s[n]; ++n) {
-        if (s[n] < L'0' || s[n] > L'9' || n >= 9) return false;
-        v = v * 10 + static_cast<unsigned>(s[n] - L'0');
-    }
-    if (n == 0) return false;
-    out = v;
-    return true;
-}
+inline bool ParseUInt(const wchar_t* s, unsigned& out) { return wgas_parse_uint(s, &out); }
 
 // "2,5", "2.5", "3" -> Millisekunden. Hoechstens drei Nachkommastellen, sonst false.
-inline bool ParseSeconds(const wchar_t* s, unsigned& ms) {
-    while (*s == L' ') ++s;
-    unsigned whole = 0, frac = 0, scale = 1000;
-    int digits = 0;
-    for (; *s >= L'0' && *s <= L'9'; ++s, ++digits) {
-        whole = whole * 10 + static_cast<unsigned>(*s - L'0');
-        if (whole > 100) return false;
-    }
-    if (*s == L',' || *s == L'.') {
-        ++s;
-        for (int n = 0; *s >= L'0' && *s <= L'9'; ++s, ++n, ++digits) {
-            if (n >= 3) return false;
-            scale /= 10;
-            frac += static_cast<unsigned>(*s - L'0') * scale;
-        }
-    }
-    while (*s == L' ') ++s;
-    if (*s || digits == 0) return false;
-    ms = whole * 1000 + frac;
-    return true;
-}
+inline bool ParseSeconds(const wchar_t* s, unsigned& ms) { return wgas_parse_seconds(s, &ms); }
 
 inline bool ContainsI(const wchar_t* s, const wchar_t* needle) {
     if (!s || !needle) return false;
@@ -204,85 +161,23 @@ inline bool ContainsI(const wchar_t* s, const wchar_t* needle) {
     return false;
 }
 
-inline bool IsReservedDosName(const wchar_t* s) {
-    // Basisname vor dem ersten Punkt (z. B. "NUL" oder "CON.txt")
-    wchar_t base[8];
-    int n = 0;
-    while (s[n] && s[n] != L'.') {
-        if (n >= 5) return false;
-        base[n] = AsciiLower(s[n]);
-        ++n;
-    }
-    base[n] = 0;
-    if (n == 3)
-        return StrEq(base, L"con") || StrEq(base, L"prn") || StrEq(base, L"aux") || StrEq(base, L"nul");
-    if (n == 4 && base[3] >= L'1' && base[3] <= L'9')
-        return (base[0] == L'c' && base[1] == L'o' && base[2] == L'm') ||
-               (base[0] == L'l' && base[1] == L'p' && base[2] == L't');
-    return false;
-}
+// Basisname vor dem ersten Punkt ist ein Windows-Geraetename (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
+inline bool IsReservedDosName(const wchar_t* s) { return wgas_is_reserved_dos_name(s); }
 
 // Erlaubte Zeichen fuer Tunnelnamen von WireGuard fuer Windows: [A-Za-z0-9_=+.-], 1..32
 // Ohne ".", "..", abschliessenden Punkt und reservierte Windows-Geraetenamen (CON, NUL, ...).
-inline bool IsValidTunnelName(const wchar_t* s) {
-    int n = 0;
-    for (; s[n]; ++n) {
-        const wchar_t c = s[n];
-        const bool ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
-                        (c >= L'0' && c <= L'9') || c == L'_' || c == L'=' ||
-                        c == L'+' || c == L'.' || c == L'-';
-        if (!ok || n >= kNameLen - 1) return false;
-    }
-    if (n == 0 || StrIEq(s, L"none")) return false;
-    if (s[n - 1] == L'.') return false;   // schliesst ".", ".." und "foo." aus
-    if (IsReservedDosName(s)) return false;
-    return true;
-}
+inline bool IsValidTunnelName(const wchar_t* s) { return wgas_is_valid_tunnel_name(s); }
 
-inline bool IsValidRuleName(const wchar_t* s) {
-    int n = 0;
-    for (; s[n]; ++n) {
-        const wchar_t c = s[n];
-        const bool ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
-                        (c >= L'0' && c <= L'9') || c == L'_' || c == L'.' || c == L'-';
-        if (!ok || n >= kRuleLen - 1) return false;
-    }
-    return n > 0;
-}
+// [A-Za-z0-9_.-], 1..kRuleLen-1
+inline bool IsValidRuleName(const wchar_t* s) { return wgas_is_valid_rule_name(s); }
 
-inline bool IsValidDnsSuffix(const wchar_t* s) {
-    int n = 0;
-    for (; s[n]; ++n) {
-        const wchar_t c = s[n];
-        const bool ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
-                        (c >= L'0' && c <= L'9') || c == L'.' || c == L'-';
-        if (!ok || n >= kDnsLen - 1) return false;
-    }
-    return n > 0;
-}
+// [A-Za-z0-9.-], 1..kDnsLen-1
+inline bool IsValidDnsSuffix(const wchar_t* s) { return wgas_is_valid_dns_suffix(s); }
 
 // ------------------------------------------------------------ Versionen
 
 // "1.2.3" oder "v1.2.3" -> {1,2,3}. Genau drei Zahlen, jeweils hoechstens 5 Stellen.
-inline bool ParseVersion(const wchar_t* s, unsigned out[3]) {
-    if (*s == L'v' || *s == L'V') ++s;
-    for (int i = 0; i < 3; ++i) {
-        unsigned v = 0;
-        int digits = 0;
-        while (*s >= L'0' && *s <= L'9') {
-            if (++digits > 5) return false;
-            v = v * 10 + static_cast<unsigned>(*s - L'0');
-            ++s;
-        }
-        if (!digits) return false;
-        out[i] = v;
-        if (i < 2) {
-            if (*s != L'.') return false;
-            ++s;
-        }
-    }
-    return *s == 0;
-}
+inline bool ParseVersion(const wchar_t* s, unsigned out[3]) { return wgas_parse_version(s, out); }
 
 // <0: a aelter, 0: gleich, >0: a neuer
 inline int CompareVersion(const unsigned a[3], const unsigned b[3]) {
@@ -295,58 +190,21 @@ inline int CompareVersion(const unsigned a[3], const unsigned b[3]) {
 
 // Alle in der Regel angegebenen Merkmale muessen passen. Eine Regel ohne
 // Merkmal passt nie (wird beim Laden ohnehin abgelehnt).
-inline bool RuleMatches(const Rule& r, const IfInfo& f) {
-    int criteria = 0;
-    if (r.hasKind) { ++criteria; if (r.kind != f.kind) return false; }
-    if (r.hasMac)  { ++criteria; if (!f.hasMac || !MacEq(r.gwMac, f.gwMac)) return false; }
-    if (r.hasDns)  { ++criteria; if (!StrIEq(r.dnsSuffix, f.dnsSuffix)) return false; }
-    if (r.hasSsid) { ++criteria; if (!f.hasSsid || !StrEq(r.ssid, f.ssid)) return false; }
-    if (r.hasBssid) { ++criteria; if (!f.hasBssid || !MacEq(r.bssid, f.bssid)) return false; }
-    return criteria > 0;
-}
+inline bool RuleMatches(const Rule& r, const IfInfo& f) { return wgas_rule_matches(&r, &f); }
 
 // Sicherheitsregel: Eine Regel, die den Tunnel AUSSCHALTET (tunnel = none),
 // braucht die Gateway-MAC plus mindestens ein weiteres Merkmal (DNS-Suffix, SSID
 // oder BSSID). Eine SSID allein kann jeder faelschen. Regeln, die einen Tunnel
 // EINSCHALTEN, sind unkritisch und duerfen ein einzelnes Merkmal haben.
-inline bool RuleStrongEnough(const Rule& r) {
-    if (!(r.hasKind || r.hasMac || r.hasDns || r.hasSsid || r.hasBssid)) return false;
-    if (r.tunnel != kNoTunnel) return true;
-    return r.hasMac && (r.hasDns || r.hasSsid || r.hasBssid);
-}
+inline bool RuleStrongEnough(const Rule& r) { return wgas_rule_strong_enough(&r); }
 
-inline int MatchRule(const Config& c, const IfInfo& f) {
-    for (int i = 0; i < c.ruleCount; ++i)
-        if (RuleMatches(c.rules[i], f)) return i;
-    return -1;
-}
+// Index der ersten passenden Regel, sonst -1.
+inline int MatchRule(const Config& c, const IfInfo& f) { return wgas_match_rule(&c, &f); }
 
 // Fingerabdruck der verbundenen Netze (FNV-1a, 64 Bit, reihenfolgeunabhaengig).
 // Manuelles Schalten gilt, bis sich dieser Wert aendert. Die BSSID fliesst bewusst NICHT
 // ein: WLAN-Roaming zwischen Access Points ist kein Netzwechsel.
-inline unsigned long long NetFingerprint(const IfInfo* ifs, int n) {
-    unsigned long long acc = 14695981039346656037ull ^ (static_cast<unsigned long long>(n) * 0x9e3779b97f4a7c15ull);
-    for (int i = 0; i < n; ++i) {
-        const IfInfo& f = ifs[i];
-        unsigned long long h = 14695981039346656037ull;
-        auto mix = [&h](unsigned v) { h ^= v; h *= 1099511628211ull; };
-        mix(static_cast<unsigned>(f.kind) + 1u);
-        mix(f.hasMac ? 1u : 0u);
-        if (f.hasMac) for (int k = 0; k < 6; ++k) mix(f.gwMac[k]);
-        mix(0xFDu);
-        for (const wchar_t* p = f.dnsSuffix; *p; ++p) mix(static_cast<unsigned>(AsciiLower(*p)));
-        mix(0xFFu);
-        mix(f.hasSsid ? 1u : 0u);
-        if (f.hasSsid) for (const wchar_t* p = f.ssid; *p; ++p) mix(static_cast<unsigned>(*p));
-        mix(0xFEu);
-        // Kommutative Kombination ohne XOR-Ausloeschung identischer Schnittstellen
-        h ^= h >> 33;
-        h *= 0xff51afd7ed558ccdull;
-        h ^= h >> 33;
-        acc += h;
-    }
-    return acc;
-}
+inline unsigned long long NetFingerprint(const IfInfo* ifs, int n) { return wgas_net_fingerprint(ifs, n); }
 
 // Kernentscheid (Regeln, Fail-safe, mehrere Schnittstellen, Captive Portal).
 //   stateKnown = false  -> Netzwerk- oder Konfigurationszustand unklar -> Fail-safe
@@ -357,36 +215,10 @@ inline unsigned long long NetFingerprint(const IfInfo* ifs, int n) {
 //     Episode abgelaufen (siehe CaptiveEpisode): Tunnel wird nicht mehr zurueckgehalten.
 inline Decision Decide(const Config& c, const IfInfo* ifs, int n, Connectivity conn, bool stateKnown,
                        bool captiveExpired = false) {
-    Decision d{ kNoTunnel, false, false, false };
-    if (!stateKnown || n < 0) {
-        d.tunnel = c.defaultTunnel;
-        d.failSafe = true;
-        return d;
-    }
-    if (n == 0) {
-        d.tunnel = c.noNetworkOn ? c.defaultTunnel : kNoTunnel;
-        return d;
-    }
-    int chosen = kNoTunnel;
-    bool conflict = false;
-    for (int i = 0; i < n; ++i) {
-        const int r = MatchRule(c, ifs[i]);
-        const int want = (r >= 0) ? c.rules[r].tunnel : c.defaultTunnel;
-        if (want == kNoTunnel) continue;
-        if (chosen == kNoTunnel) chosen = want;
-        else if (chosen != want) conflict = true;
-    }
-    d.conflict = conflict;
-    d.tunnel = conflict ? c.defaultTunnel : chosen;
-
     // Captive Portal (Hotel, Zug), nur mit captive_portal = wait: Anmeldung ist nur ohne Tunnel
     // moeglich. Die Meldung "eingeschraenkt" kann ein fremdes Netz faelschen, deshalb ist das
     // Warten zeitlich begrenzt (captiveExpired) und standardmaessig aus.
-    if (d.tunnel != kNoTunnel && conn == Connectivity::Constrained && c.captiveWait && !captiveExpired) {
-        d.tunnel = kNoTunnel;
-        d.captiveHold = true;
-    }
-    return d;
+    return wgas_decide(&c, ifs, n, conn, stateKnown, captiveExpired);
 }
 
 // Captive-Portal-Episode: begrenzt das Zurueckhalten des Tunnels auf timeoutMs je Netz.
@@ -403,26 +235,14 @@ struct CaptiveEpisode {
 // gerade eben abgelaufen ist (fuer Protokoll/Benachrichtigung).
 inline bool CaptiveUpdate(CaptiveEpisode& e, unsigned long long fp, Connectivity conn,
                           unsigned long long nowMs, unsigned long long timeoutMs) {
-    if (fp != e.fp || conn == Connectivity::Internet) {
-        e.fp = fp;
-        e.sinceMs = 0;
-        e.expired = false;
-    }
-    if (e.sinceMs && !e.expired && nowMs - e.sinceMs >= timeoutMs) {
-        e.expired = true;
-        return true;
-    }
-    return false;
+    return wgas_captive_update(&e, fp, conn, nowMs, timeoutMs);
 }
 
 // Nach Decide aufrufen: merkt den Beginn des Zurueckhaltens und liefert die verbleibende
 // Wartezeit in ms (0 = kein Zurueckhalten, kein Zeitgeber noetig).
 inline unsigned long long CaptiveRemaining(CaptiveEpisode& e, bool hold, unsigned long long nowMs,
                                            unsigned long long timeoutMs) {
-    if (!hold) return 0;
-    if (!e.sinceMs) e.sinceMs = nowMs ? nowMs : 1;
-    const unsigned long long elapsed = nowMs >= e.sinceMs ? nowMs - e.sinceMs : 0;
-    return elapsed >= timeoutMs ? 1 : timeoutMs - elapsed;
+    return wgas_captive_remaining(&e, hold, nowMs, timeoutMs);
 }
 
 // ------------------------------------------------------------ Toter Tunnel
@@ -470,75 +290,23 @@ struct TunnelHealth {
     bool               unreachable; // letztes "tot" nur wegen verworfener Pakete (kein Handshake)
 };
 
-inline void HealthReset(TunnelHealth& h, unsigned long long nowMs) {
-    ZeroBytes(&h, sizeof h);
-    h.startMs = nowMs;
-}
+inline void HealthReset(TunnelHealth& h, unsigned long long nowMs) { wgas_health_reset(&h, nowMs); }
 
+// Erste Messung, kleiner gewordene Zaehler (Adapter neu angelegt) und grosse Messluecken (Standby) ergeben eine
+// neue Basis ohne Urteil; eine Verwerfung zaehlt erst nach kHealthDiscardWaitMs (siehe oben).
 inline HealthVerdict HealthUpdate(TunnelHealth& h, unsigned long long nowMs, unsigned long long rx,
                                   unsigned long long tx, unsigned long long disc = 0) {
-    // Erste Messung oder Zaehler kleiner geworden (Adapter neu angelegt): neue Basis, kein Urteil.
-    // Grosse Messluecke (Standby: GetTickCount64 laeuft weiter, Netz kommt erst wieder): neue Basis
-    // samt neuer Anlaufzeit, sonst wuerde die Schlafenszeit als "nichts empfangen" gezaehlt.
-    const bool gap = h.have && (nowMs < h.lastMs || nowMs - h.lastMs > kHealthGapMs);
-    if (gap) h.startMs = nowMs;
-    h.lastMs = nowMs;
-    if (!h.have || gap || rx < h.lastRx || tx < h.lastTx || disc < h.lastDisc) {
-        h.have = true;
-        h.rxSinceMs = nowMs;
-        h.lastRx = rx;
-        h.lastTx = tx;
-        h.lastDisc = disc;
-        h.txAtRx = tx;
-        h.discAtRx = disc;
-        h.discSeen = false;
-        h.unreachable = false;
-        return HealthVerdict::Wait;
-    }
-    const bool rxGrew = rx > h.lastRx;
-    const bool discGrew = disc > h.lastDisc;
-    h.lastRx = rx;
-    h.lastTx = tx;
-    h.lastDisc = disc;
-    if (rxGrew) {
-        h.rxSinceMs = nowMs;
-        h.txAtRx = tx;
-        h.discAtRx = disc;
-        h.discSeen = false;
-        h.unreachable = false;
-        return HealthVerdict::Alive;   // Lebenszeichen zaehlt auch in der Anlaufzeit
-    }
-    // Ein Schwall beginnt neu, wenn vorher laenger als kHealthDeadMs nichts verworfen wurde: Alte, vereinzelte
-    // Verwerfungen duerfen die Wartezeit fuer einen spaeteren Schwall nicht verkuerzen.
-    if (discGrew) {
-        if (!h.discSeen || nowMs - h.discLastMs > kHealthDeadMs) h.discSinceMs = nowMs;
-        h.discSeen = true;
-        h.discLastMs = nowMs;
-    }
-    if (nowMs - h.startMs < kHealthGraceMs) return HealthVerdict::Wait;
-    if (nowMs - h.rxSinceMs < kHealthDeadMs) return HealthVerdict::Quiet;
-    const bool sent = tx - h.txAtRx >= kHealthTxBytes;
-    const bool dropped = disc - h.discAtRx >= kHealthDiscardPkts && h.discSeen &&
-                         nowMs - h.discSinceMs >= kHealthDiscardWaitMs;
-    if (!sent && !dropped) return HealthVerdict::Quiet;
-    h.unreachable = !sent;
-    return HealthVerdict::Dead;
+    return wgas_health_update(&h, nowMs, rx, tx, disc);
 }
 
 // Was tun nach dem fails-ten Ausfall in Folge (1, 2, ...)? Die ersten kHealthRestarts Ausfaelle: Neustart.
 // Danach einmal auf den Ersatztunnel (wenn moeglich), sonst Neustart mit Wartezeit (HealthBackoffMs).
 enum class HealthAction : unsigned char { Restart, Fallback, Backoff };
 
-inline HealthAction HealthOnDead(int fails, bool canFallback) {
-    if (fails <= kHealthRestarts) return HealthAction::Restart;
-    return canFallback ? HealthAction::Fallback : HealthAction::Backoff;
-}
+inline HealthAction HealthOnDead(int fails, bool canFallback) { return wgas_health_on_dead(fails, canFallback); }
 
 // Wartezeit vor dem naechsten Neustart im Backoff: 1 min, 5 min, danach alle 15 min.
-inline unsigned long long HealthBackoffMs(int fails) {
-    const int stage = fails - kHealthRestarts;   // 1, 2, 3, ...
-    return stage <= 1 ? 60000ull : stage == 2 ? 300000ull : 900000ull;
-}
+inline unsigned long long HealthBackoffMs(int fails) { return wgas_health_backoff_ms(fails); }
 
 // ------------------------------------------------------------ Schutz vor Datenlecks
 //
@@ -568,27 +336,17 @@ struct GuardWant {
     bool on;             // Filtersatz aktiv
     bool tunnelPermit;   // Tunnel-Adapter (LUID) freigeben
 };
+extern "C" GuardWant wgas_guard_decide(const GuardInput* in);   // wgas_core.h
 
-inline GuardWant GuardDecide(const GuardInput& in) {
-    GuardWant w{ false, false };
-    if (in.mode == LeakMode::Off || in.paused || in.portal || in.manualOff || !in.wantTunnel || !in.untrusted)
-        return w;
-    if (in.mode == LeakMode::Strict) {
-        w.on = true;
-        w.tunnelPermit = in.tunnelUp;
-        return w;
-    }
-    // switching: nur bis der Tunnel laeuft, hoechstens bis zur Zeitgrenze
-    w.on = in.switching && !in.capExpired && !in.tunnelUp;
-    return w;
-}
+// switching: nur bis der Tunnel laeuft, hoechstens bis zur Zeitgrenze; strict: immer, Adapter frei wenn er laeuft.
+inline GuardWant GuardDecide(const GuardInput& in) { return wgas_guard_decide(&in); }
 
 // Beginnt eine Umschaltung (nur switching)? cappedHere: in diesem Netz ist die Zeitgrenze schon einmal
 // abgelaufen, ohne dass der Tunnel lief - dann keine neue Sperre bis zum naechsten Netzwechsel (sonst
 // sperrte jede Startwiederholung erneut bis zu 30 s).
 inline bool GuardBeginSwitch(LeakMode mode, bool wantTunnel, bool untrusted, bool tunnelUp, bool paused, bool portal,
                              bool cappedHere) {
-    return mode == LeakMode::Switching && wantTunnel && untrusted && !tunnelUp && !paused && !portal && !cappedHere;
+    return wgas_guard_begin_switch(mode, wantTunnel, untrusted, tunnelUp, paused, portal, cappedHere);
 }
 
 // ------------------------------------------------------------ Hinweis bei Tunnelwechsel (nur Oberflaeche)
@@ -624,42 +382,12 @@ struct SwitchNotifier {
 // Neuer Statusstand. true = Zeitgeber auf dueMs stellen (neu wartende Aenderung). Ist danach pending == false,
 // kann ein laufender Zeitgeber entfallen.
 inline bool SwitchNoteOnStatus(SwitchNotifier& n, const SwitchView& v, unsigned long long nowMs) {
-    if (!v.connected) {   // Dienst weg: beim Wiederverbinden neuer Ausgangsstand
-        n.have = n.pending = false;
-        return false;
-    }
-    const bool restarted = n.have && v.seq < n.seq;
-    const bool intoFallback = v.fallback && !(n.have && n.prevFallback);
-    const bool rebase = !n.have || restarted || !v.automatic || !n.prevAutomatic || intoFallback;
-    n.seq = v.seq;
-    n.prevAutomatic = v.automatic;
-    n.prevFallback = v.fallback;
-    if (rebase) {
-        n.have = true;
-        n.pending = false;
-        StrCopy(n.base, kNameLen, v.target);
-        return false;
-    }
-    if (StrIEq(v.target, n.base)) {   // zurueck beim gemeldeten Stand: nichts melden
-        n.pending = false;
-        return false;
-    }
-    if (n.pending) return false;      // Zeitgeber laeuft schon; gemeldet wird der Stand bei Ablauf
-    n.pending = true;
-    n.dueMs = nowMs + kSwitchNoteSettleMs;
-    if (n.shownAny && n.lastShownMs + kSwitchNoteGapMs > n.dueMs) n.dueMs = n.lastShownMs + kSwitchNoteGapMs;
-    return true;
+    return wgas_switch_note_on_status(&n, &v, nowMs);
 }
 
 // Zeitgeber abgelaufen (v = aktueller Stand). true = Hinweis fuer v.target zeigen.
 inline bool SwitchNoteOnTimer(SwitchNotifier& n, const SwitchView& v, unsigned long long nowMs) {
-    if (!n.pending) return false;
-    n.pending = false;
-    if (!n.have || !v.connected || !v.automatic || StrIEq(v.target, n.base)) return false;
-    StrCopy(n.base, kNameLen, v.target);
-    n.shownAny = true;
-    n.lastShownMs = nowMs;
-    return true;
+    return wgas_switch_note_on_timer(&n, &v, nowMs);
 }
 
 enum class SwitchReason : unsigned char {
@@ -673,22 +401,7 @@ enum class SwitchReason : unsigned char {
 // dem Soll entspricht bzw. die "none" verlangt. ifIdx = -1, wenn keine Regel ihn erklaert.
 inline SwitchReason SwitchNoteReason(const Config& c, const wchar_t (*ifRule)[kRuleLen], int nIf, const wchar_t* target,
                                      int& ifIdx) {
-    ifIdx = -1;
-    const bool on = target[0] != 0;
-    if (!on && nIf <= 0) return SwitchReason::OffNoNetwork;
-    for (int k = 0; k < nIf && ifIdx < 0; ++k) {
-        if (!ifRule[k][0]) continue;
-        for (int ri = 0; ri < c.ruleCount; ++ri) {
-            const Rule& r = c.rules[ri];
-            if (!StrIEq(r.name, ifRule[k])) continue;
-            const bool match = on ? (r.tunnel >= 0 && r.tunnel < c.tunnelCount && StrIEq(c.tunnels[r.tunnel], target))
-                                  : r.tunnel == kNoTunnel;
-            if (match) ifIdx = k;
-            break;
-        }
-    }
-    if (on) return SwitchReason::TunnelOn;
-    return ifIdx >= 0 ? SwitchReason::OffTrusted : SwitchReason::OffUnknown;
+    return wgas_switch_note_reason(&c, ifRule ? ifRule[0] : nullptr, nIf, target, &ifIdx);
 }
 
 // ------------------------------------------------------------ Standorthinweis (nur Oberflaeche)
@@ -700,11 +413,7 @@ inline SwitchReason SwitchNoteReason(const Config& c, const wchar_t (*ifRule)[kR
 
 constexpr unsigned long long kLocationHintMs = 10000;
 
-inline bool WifiNameMissing(const IfInfo* ifs, int n) {
-    for (int i = 0; i < n; ++i)
-        if (ifs[i].kind == IfKind::Wifi && !ifs[i].hasSsid && !ifs[i].hasBssid) return true;
-    return false;
-}
+inline bool WifiNameMissing(const IfInfo* ifs, int n) { return wgas_wifi_name_missing(ifs, n); }
 
 struct LocationHint {
     bool               seen;       // Anzeichen im letzten Stand
@@ -713,15 +422,7 @@ struct LocationHint {
 
 // valid = Dienst erreichbar. true = Hinweis zeigen.
 inline bool LocationHintUpdate(LocationHint& h, bool valid, bool missing, unsigned long long nowMs) {
-    if (!valid || !missing) {
-        h.seen = false;
-        return false;
-    }
-    if (!h.seen) {
-        h.seen = true;
-        h.sinceMs = nowMs;
-    }
-    return nowMs - h.sinceMs >= kLocationHintMs;
+    return wgas_location_hint_update(&h, valid, missing, nowMs);
 }
 
 } // namespace wgas
