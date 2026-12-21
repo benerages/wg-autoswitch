@@ -115,7 +115,7 @@ pub fn clean_dir(dir: &str, overwrite: bool) -> bool {
 
 /// `PurgeData`: alle Tunnel ueber denselben Weg wie "remove", Schluesseldateien ueberschrieben, dann Konfiguration und
 /// Ordner. `false`, wenn etwas zurueckbleibt.
-fn purge_data(p: &Paths, scm: &Scm) -> bool {
+pub fn purge_data(p: &Paths, scm: &Scm) -> bool {
     let mut ok = true;
     match file_names(&p.tun_dir) {
         Err(e) => {

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use wgas::cli::install::{EXAMPLE_CONFIG, SVC_DESCRIPTION, utf16_with_bom};
-use wgas::cli::uninstall::{Flags, clean_dir};
+use wgas::cli::uninstall::{Flags, clean_dir, purge_data};
 use wgas::i18n::{Lang, set_lang, t, t_dyn};
 use wgas::tunnels::tunnel_stem_from_file;
 
@@ -98,5 +98,34 @@ fn clean_dir_never_follows_junctions() {
     assert!(!dir.join("a.conf").exists());
     assert_eq!(std::fs::read(other.join("keep.txt")).unwrap(), b"wichtig");
     std::fs::remove_dir(dir.join("sub")).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn purge_removes_everything_and_accepts_missing_folders() {
+    let root = temp("purge");
+    let p = wgas::store::paths::Paths::from_dirs(root.to_str().unwrap(), root.to_str().unwrap()).unwrap();
+    let scm = wgas::scm::Scm::open_connect().unwrap();
+    // 1.10 meldete ohne Datenordner einen Fehler, obwohl nichts zu entfernen war
+    assert!(purge_data(&p, &scm));
+    std::fs::create_dir_all(format!(r"{}\edit", p.tun_dir)).unwrap();
+    std::fs::create_dir_all(format!(r"{}\update", p.data_dir)).unwrap();
+    for f in [
+        format!(r"{}\wgas-rs-test-gibt-es-nicht.conf.dpapi", p.tun_dir),
+        format!(r"{}\notiz.txt", p.tun_dir),
+        format!(r"{}\edit\x.conf", p.tun_dir),
+        format!(r"{}\update\paket.msi", p.data_dir),
+        format!("{}.bak", p.cfg),
+        p.cfg.clone(),
+    ] {
+        std::fs::write(f, b"x").unwrap();
+    }
+    assert!(purge_data(&p, &scm));
+    assert!(!std::path::Path::new(&p.data_dir).exists());
+    // Fremdes im Datenordner bleibt stehen und wird gemeldet
+    std::fs::create_dir_all(&p.data_dir).unwrap();
+    std::fs::write(format!(r"{}\fremd.txt", p.data_dir), b"x").unwrap();
+    assert!(!purge_data(&p, &scm));
+    assert!(std::path::Path::new(&p.data_dir).join("fremd.txt").exists());
     let _ = std::fs::remove_dir_all(&root);
 }

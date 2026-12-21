@@ -249,9 +249,10 @@ try {
     Remove-NetIPAddress -IPAddress 127.0.0.9 -Confirm:$false -ErrorAction SilentlyContinue
     Stop-Service WgAutoSwitch -ErrorAction SilentlyContinue
     $r = Wgas $Cpp @('uninstall', '/purge')
-    if ($r.Code -ne 0) { $script:failed++; Write-Host "FEHLER  uninstall /purge: $($r.Out)" }
+    # 1.10 meldet auch dann einen Fehler, wenn der Datenordner schon weg ist
+    if ($r.Code -ne 0 -and (Test-Path $dataDir)) { $script:failed++; Write-Host "FEHLER  uninstall /purge: $($r.Out)" }
     # Eine liegengebliebene Rust-Datei gleicher Version ersetzte das MSI im naechsten Schritt nicht
-    Check 'Programmdatei und Dienst entfernt' (-not (Test-Path $svcExe) -and -not (Get-Service WgAutoSwitch -ErrorAction SilentlyContinue))
+    Check 'Programmdatei, Daten und Dienst entfernt' (-not (Test-Path $svcExe) -and -not (Test-Path $dataDir) -and -not (Get-Service WgAutoSwitch -ErrorAction SilentlyContinue))
 }
 if ($script:failed) { throw "$($script:failed) Pruefungen fehlgeschlagen" }
 Write-Host 'Alle Pruefungen ok'

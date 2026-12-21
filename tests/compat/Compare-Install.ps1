@@ -140,6 +140,8 @@ function Invoke-InstallRun([string] $label, [string] $exe, [string] $ini) {
     & icacls.exe $dataDir /setowner '*S-1-5-32-545' | Out-Null
     & $step 'install in fremden Datenordner' 1 @('install')
     Remove-Item $dataDir -Recurse -Force
+    # leerer Ordner statt keinem: 1.10 meldet ohne Datenordner faelschlich einen Fehler, Rust nicht (deploy_parts.rs)
+    New-Item -ItemType Directory $dataDir | Out-Null
     & $step 'uninstall /purge nach Abbruch' 0 @('uninstall', '/purge')
     $log
 }
