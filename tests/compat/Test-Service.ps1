@@ -147,12 +147,12 @@ try {
     $set = @($ev | ForEach-Object { $_.WaitOne(0) })
     Check 'Zustandssignal passt zum Zaehler' ($set[$seq % 2] -and -not $set[($seq + 1) % 2]) "seq=$seq gesetzt=$($set -join ',')"
 
-    # Netzereignis: neue Adresse auf dem Adapter des Runners -> Entprellung -> neue Bewertung ohne Wechsel
+    # Netzereignis: neue Adresse -> Entprellung -> neue Bewertung ohne Wechsel. Nur auf der Loopback-Schnittstelle:
+    # eine feste Adresse auf der Netzwerkkarte schaltet dort DHCP ab, und der Runner verliert seine Verbindung.
     $before = [uint64](Field (Raw-Status) 'SEQ' 1)
-    $if = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } | Select-Object -First 1
-    $null = New-NetIPAddress -InterfaceIndex $if.InterfaceIndex -IPAddress 10.214.0.9 -PrefixLength 32 -SkipAsSource $true
+    $null = New-NetIPAddress -InterfaceIndex 1 -IPAddress 127.0.0.9 -PrefixLength 32 -PolicyStore ActiveStore
     Check 'Netzereignis loest eine Bewertung aus' (Wait-Until { [uint64](Field (Raw-Status) 'SEQ' 1) -gt $before })
-    Remove-NetIPAddress -IPAddress 10.214.0.9 -Confirm:$false
+    Remove-NetIPAddress -IPAddress 127.0.0.9 -Confirm:$false
 
     # Viele Verbindungen nacheinander: der Server bleibt bedienbar
     $bad = 0
@@ -188,7 +188,7 @@ try {
     Write-Host '--- Ereignisprotokoll'
     Events | ForEach-Object { Write-Host "$($_.TimeCreated.ToString('HH:mm:ss.fff')) $($_.LevelDisplayName): $($_.Properties[0].Value)" }
     # Aufraeumen mit der C++-Referenz: spaetere Schritte erwarten einen Rechner ohne WG-AutoSwitch
-    Remove-NetIPAddress -IPAddress 10.214.0.9 -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-NetIPAddress -IPAddress 127.0.0.9 -Confirm:$false -ErrorAction SilentlyContinue
     Stop-Service WgAutoSwitch -ErrorAction SilentlyContinue
     Remove-Item $rustExe -ErrorAction SilentlyContinue
     $r = Wgas $Cpp @('uninstall', '/purge')
