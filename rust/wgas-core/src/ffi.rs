@@ -422,3 +422,92 @@ pub unsafe extern "C" fn wgas_location_hint_update(
 ) -> bool {
     unsafe { notify::location_hint_update(&mut *h, valid, missing, now_ms) }
 }
+
+/// Spiegel von `WgasSection` in src/wgas_core.h: eine Sektion von config.ini.
+#[repr(C)]
+pub struct Section {
+    /// Name (ohne Klammern), `name_len` Zeichen; ein Nullzeichen darin beendet ihn.
+    pub name: *const WChar,
+    pub name_len: usize,
+    /// Text wie von `GetPrivateProfileSectionW` (Zeilen nullgetrennt); nullptr = nicht gelesen (leer).
+    pub body: *const WChar,
+    pub body_len: usize,
+    /// Text passte nicht in den Puffer der Profile-API.
+    pub too_large: bool,
+}
+
+/// Spiegel von `WgasConfigError` in src/wgas_core.h.
+#[repr(C)]
+pub struct ConfigError {
+    pub code: u32,
+    /// Index in `sections` oder -1 fuer [general].
+    pub section: i32,
+    pub key: [WChar; crate::config::K_KEY_LEN],
+    pub number: i32,
+}
+
+// Layout wie in src/wgas_core.h (dort dieselben Pruefungen)
+const _: () = assert!(size_of::<Section>() == 5 * size_of::<usize>());
+const _: () = assert!(size_of::<ConfigError>() == 12 + 64 * size_of::<WChar>());
+
+/// # Safety
+/// `s` gueltig; `name`/`body` zeigen auf `name_len`/`body_len` lesbare Zeichen (oder sind nullptr).
+unsafe fn section_text(s: &Section) -> crate::config::SectionText<'_> {
+    let len = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+    crate::config::SectionText {
+        name: unsafe { slice(s.name, len(s.name_len)) },
+        body: if s.body.is_null() { None } else { Some(unsafe { slice(s.body, len(s.body_len)) }) },
+        too_large: s.too_large,
+    }
+}
+
+/// Wertet config.ini aus (siehe `crate::config::parse_config`). `out` wird immer neu geschrieben, `err` bei
+/// Erfolg mit Code 0. Hoechstens 8192 Sektionen (mehr passen nicht in die Namensliste von C++).
+///
+/// # Safety
+/// `general` gueltig; `sections` zeigt auf `n` Eintraege (oder nullptr bei `n == 0`), jeder wie in
+/// [`section_text`]; `out` und `err` beschreibbar.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_config_parse(
+    general: *const Section,
+    sections: *const Section,
+    n: usize,
+    too_many_sections: bool,
+    out: *mut Config,
+    err: *mut ConfigError,
+) -> bool {
+    if general.is_null() || out.is_null() || err.is_null() {
+        return false;
+    }
+    let secs = unsafe { slice(sections, i32::try_from(n.min(8192)).unwrap_or(0)) };
+    // Sektionen ohne Allokation durchreichen: Iterator ueber die C-Eintraege.
+    let general = unsafe { section_text(&*general) };
+    // SAFETY: Config besteht nur aus Zahlen/Feldern davon; Nullbytes sind gueltig.
+    unsafe { core::ptr::write_bytes(out, 0, 1) };
+    let c = unsafe { &mut *out };
+    let result = crate::config::parse_config_iter(
+        &general,
+        secs.iter().map(|s| unsafe { section_text(s) }),
+        too_many_sections,
+        c,
+    );
+    let e = match result {
+        Ok(()) => ConfigError { code: 0, section: 0, key: [0; crate::config::K_KEY_LEN], number: 0 },
+        Err(e) => ConfigError { code: e.code, section: e.section, key: e.key, number: e.number },
+    };
+    unsafe { err.write(e) };
+    result.is_ok()
+}
+
+/// Schreibt den Text fuer config.ini (siehe `crate::config::write_config`).
+///
+/// # Safety
+/// `c` gueltig; `out` zeigt auf `cap` beschreibbare Zeichen (oder ist nullptr bei `cap == 0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_config_write(c: *const Config, out: *mut WChar, cap: usize) -> bool {
+    if c.is_null() || out.is_null() || cap == 0 {
+        return false;
+    }
+    let buf = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    crate::config::write_config(unsafe { &*c }, buf)
+}

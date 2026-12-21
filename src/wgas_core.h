@@ -26,6 +26,8 @@ struct SwitchNotifier;
 struct LocationHint;
 }  // namespace wgas
 
+using SizeT_wgas = decltype(sizeof 0);   // size_t ohne Header (= usize in Rust)
+
 extern "C" {
 
 // Version dieser Schnittstelle; erhoeht sich bei jeder inkompatiblen Aenderung.
@@ -82,5 +84,65 @@ wgas::SwitchReason wgas_switch_note_reason(const wgas::Config* c, const wchar_t*
                                            int* ifIdx);
 bool wgas_wifi_name_missing(const wgas::IfInfo* ifs, int n);
 bool wgas_location_hint_update(wgas::LocationHint* h, bool valid, bool missing, unsigned long long nowMs);
+
+// config.ini (rust/wgas-core/src/config.rs). Datei und Profile-API bleiben in C++ (LoadConfig in common.cpp).
+// Eine Sektion: Name und Text wie von GetPrivateProfileSectionW (Zeilen nullgetrennt); body = nullptr: leer.
+struct WgasSection {
+    const wchar_t* name;
+    SizeT_wgas     nameLen;
+    const wchar_t* body;
+    SizeT_wgas     bodyLen;
+    bool           tooLarge;   // Text passte nicht in den Puffer (gemeldet an der Stelle, an der er gelesen wuerde)
+};
+// Erster Fehler. section: Index in sections oder -1 fuer [general]; key: Schluessel; number: Grenze (Anzahl).
+struct WgasConfigError {
+    unsigned code;
+    int      section;
+    wchar_t  key[64];
+    int      number;
+};
+enum : unsigned {
+    WGAS_CFG_OK = 0,
+    WGAS_CFG_INVALID_LINE = 1,
+    WGAS_CFG_UNKNOWN_KEY = 2,
+    WGAS_CFG_DUPLICATE_KEY = 3,
+    WGAS_CFG_DEFAULT_TUNNEL = 4,
+    WGAS_CFG_DEBOUNCE = 5,
+    WGAS_CFG_NO_NETWORK = 6,
+    WGAS_CFG_CAPTIVE_PORTAL = 7,
+    WGAS_CFG_HEALTH_CHECK = 8,
+    WGAS_CFG_FALLBACK_TUNNEL = 9,
+    WGAS_CFG_LEAK_PROTECTION = 10,
+    WGAS_CFG_TOO_MANY_TUNNELS = 11,
+    WGAS_CFG_DUPLICATE_SECTION = 12,
+    WGAS_CFG_UNKNOWN_SECTION = 13,
+    WGAS_CFG_INVALID_RULE_NAME = 14,
+    WGAS_CFG_TOO_MANY_RULES = 15,
+    WGAS_CFG_RULE_TYPE = 16,
+    WGAS_CFG_RULE_GATEWAY_MAC = 17,
+    WGAS_CFG_RULE_BSSID = 18,
+    WGAS_CFG_RULE_DNS_SUFFIX = 19,
+    WGAS_CFG_RULE_SSID = 20,
+    WGAS_CFG_RULE_TUNNEL_MISSING = 21,
+    WGAS_CFG_RULE_TUNNEL_NAME = 22,
+    WGAS_CFG_RULE_NONE_TOO_WEAK = 23,
+    WGAS_CFG_RULE_NO_FEATURE = 24,
+    WGAS_CFG_SECTION_TOO_LARGE = 25,
+    WGAS_CFG_TOO_MANY_SECTIONS = 26,
+};
+// sections: alle Sektionsnamen in Dateireihenfolge (auch [general]); tooManySections: Namensliste zu gross.
+// out wird immer neu geschrieben (bei Fehler teilweise gefuellt), err auch bei Erfolg (code 0).
+bool wgas_config_parse(const WgasSection* general, const WgasSection* sections, SizeT_wgas n, bool tooManySections,
+                       wgas::Config* out, WgasConfigError* err);
+// Text fuer config.ini; true nur, wenn alles gueltig ist und Text + 2 Zeichen in cap passen (sonst out leer).
+bool wgas_config_write(const wgas::Config* c, wchar_t* out, SizeT_wgas cap);
+
+}  // extern "C"
+
+// Layout wie in rust/wgas-core/src/ffi.rs (dort dieselben Pruefungen)
+static_assert(sizeof(WgasSection) == 5 * sizeof(void*), "WgasSection");
+static_assert(sizeof(WgasConfigError) == 12 + 64 * sizeof(wchar_t), "WgasConfigError");
+
+extern "C" {
 
 }  // extern "C"

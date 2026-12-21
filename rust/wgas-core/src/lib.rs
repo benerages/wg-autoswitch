@@ -11,6 +11,7 @@ pub type WChar = u16;
 #[cfg(not(windows))]
 pub type WChar = u32;
 
+pub mod config;
 pub mod decide;
 pub mod ffi;
 pub mod guard;

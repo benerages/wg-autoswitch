@@ -92,6 +92,19 @@ echo.
 for %%F in ("%OUT%\wgas.exe" "%OUT%\wgas-gui.exe") do echo OK: %%~fF - %%~zF Bytes
 call :sizecheck "%OUT%\wgas.exe" %MAXWGAS% || goto :fail
 call :sizecheck "%OUT%\wgas-gui.exe" %MAXGUI% || goto :fail
+call :nopanic "%OUT%\wgas.exe" || goto :fail
+call :nopanic "%OUT%\wgas-gui.exe" || goto :fail
+exit /b 0
+
+rem --- Kein Rust-Panic im Programm: Jeder erreichbare Panic (Indexierung, unwrap, Ueberlauf-Pruefung) bindet die
+rem Panic-Laufzeit samt Text "panicked at" ein; ein Panic wuerde den Dienst beenden (panic = "abort"). wgas-core
+rem muss feindliche Eingaben ohne Panic verarbeiten (get statt [i], split_at_checked, try_from statt as, ...).
+:nopanic
+findstr /m /c:"panicked at" "%~1" >nul && (
+  echo %~nx1 enthaelt die Rust-Panic-Laufzeit: Ein Code-Pfad in rust\wgas-core kann einen Panic ausloesen.
+  echo Suche: dumpbin -relocations rust\target\^<Ziel^>\release\wgas_core.lib ^| findstr panic
+  exit /b 1
+)
 exit /b 0
 
 :sizecheck

@@ -52,6 +52,18 @@ static void TestConfigRoundTrip() {
 
     wchar_t text[16384];
     CHECK(WriteConfigText(c, text, _countof(text)));
+    // Genauer Text (seit 1.9.1 unveraendert; derselbe Text steht in rust/wgas-core/tests/config.rs)
+    CHECK(StrEq(text,
+                L"; WG-AutoSwitch configuration (written by WG-AutoSwitch)\r\n"
+                L"; Features of the current network: wgas check   Apply: wgas reload\r\n\r\n"
+                L"[general]\r\ndefault_tunnel = wg-home\r\ndebounce_ms = 3250\r\nno_network = on\r\ncaptive_portal = wait\r\n"
+                L"\r\n[network.home-wifi]\r\ntype = wifi\r\nssid = \" Café #1; Gast \"\r\nbssid = aa:bb:cc:dd:ee:ff\r\n"
+                L"gateway_mac = 00:11:22:33:44:55\r\ndns_suffix = home.lan\r\ntunnel = none\r\n"
+                L"\r\n[network.office]\r\ntype = ethernet\r\ndns_suffix = corp.example\r\ntunnel = wg-office\r\n"));
+    // Genau passender Puffer: Text + 2 Zeichen Reserve muessen hineinpassen, sonst false
+    const int need = StrLen(text);
+    CHECK(!WriteConfigText(c, text, static_cast<size_t>(need) + 2));
+    CHECK(WriteConfigText(c, text, static_cast<size_t>(need) + 3));
 
     wchar_t path[MAX_PATH];
     MakeTempIni(path, _countof(path), L"roundtrip");
@@ -101,6 +113,30 @@ static void TestConfigErrors() {
     MakeTempIni(path, _countof(path), L"dupkey");
     CHECK(WriteUtf16File(path, L"[general]\r\ndefault_tunnel = wg-home\r\ndefault_tunnel = wg-other\r\n", false));
     CHECK(!LoadConfig(path, c, err, _countof(err)));
+    CHECK(ContainsI(err, L"default_tunnel") && ContainsI(err, L"[general]"));
+    DeleteFileW(path);
+
+    // 4. Meldungen nennen Sektion und Schluessel wie in der Datei
+    MakeTempIni(path, _countof(path), L"unkkey");
+    CHECK(WriteUtf16File(path, L"[general]\r\ndefault_tunnel = wg-home\r\n\r\n[network.Office]\r\ntypo = 1\r\ntunnel = wg-home\r\n", false));
+    CHECK(!LoadConfig(path, c, err, _countof(err)));
+    CHECK(ContainsI(err, L"typo") && ContainsI(err, L"[network.Office]"));
+    DeleteFileW(path);
+    MakeTempIni(path, _countof(path), L"unksec");
+    CHECK(WriteUtf16File(path, L"[general]\r\ndefault_tunnel = wg-home\r\n\r\n[wifi.home]\r\ntype = wifi\r\n", false));
+    CHECK(!LoadConfig(path, c, err, _countof(err)));
+    CHECK(ContainsI(err, L"[wifi.home]"));
+    DeleteFileW(path);
+
+    // 5. Zu grosse Sektion: gemeldet mit ihrem Namen (erst nach der Pruefung des Namens)
+    static wchar_t big[40000];
+    StrCopy(big, _countof(big), L"[general]\r\ndefault_tunnel = wg-home\r\n\r\n[network.big]\r\n");
+    for (int i = 0; i < 1200; ++i) Appendf(big, _countof(big), L"k%04d = 0123456789\r\n", i);   // Kommentare laesst die Profile-API weg
+    Appendf(big, _countof(big), L"type = wifi\r\ntunnel = wg-home\r\n");
+    MakeTempIni(path, _countof(path), L"bigsec");
+    CHECK(WriteUtf16File(path, big, false));
+    CHECK(!LoadConfig(path, c, err, _countof(err)));
+    CHECK(ContainsI(err, L"[network.big]"));
     DeleteFileW(path);
 }
 
