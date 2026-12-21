@@ -1,5 +1,4 @@
-//! `engine::Platform` fuer den Dienst: Tunneldienste ueber den SCM, Zeitgeber der Pause. Die Firewall (WFP) entsteht
-//! in Task 12; bis dahin melden Sperre und Portal-Anmeldung "nicht verfuegbar" (Sperre: ohne sie weiter schalten).
+//! `engine::Platform` fuer den Dienst: Tunneldienste ueber den SCM, Zeitgeber der Hauptschleife, Firewall (WFP).
 #![deny(
     clippy::indexing_slicing,
     clippy::unwrap_used,
@@ -12,13 +11,16 @@ use super::host::Waits;
 use super::timers;
 use crate::engine::{Platform, Timer};
 use crate::scm::{Scm, TState, query_tunnel};
+use crate::wfp::Firewall;
 use std::rc::Rc;
-use windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED;
 use windows_sys::Win32::System::Services::SC_MANAGER_CONNECT;
 
 pub struct WinPlatform {
     /// Zeitgeber der Hauptschleife
     pub waits: Rc<Waits>,
+    /// Filter der Portal-Anmeldung und des Leckschutzes
+    pub firewall: Firewall,
+    pub wg_exe: String,
 }
 
 impl Platform for WinPlatform {
@@ -37,24 +39,28 @@ impl Platform for WinPlatform {
     fn tunnel_luid(&mut self, alias: &str) -> Option<u64> {
         crate::net::tunnel_luid(alias)
     }
-    fn guard_apply(&mut self, _luid: u64) -> u32 {
-        ERROR_NOT_SUPPORTED
+    fn guard_apply(&mut self, luid: u64) -> u32 {
+        self.firewall.guard_apply(&self.wg_exe, luid)
     }
-    fn guard_stop(&mut self) {}
+    fn guard_stop(&mut self) {
+        self.firewall.guard_stop();
+    }
     fn guard_active(&self) -> bool {
-        false
+        self.firewall.guard_active()
     }
-    fn resolve_browser(&mut self, _requested: &str) -> Option<String> {
-        None
+    fn resolve_browser(&mut self, requested: &str) -> Option<String> {
+        crate::browser::resolve(requested)
     }
-    fn portal_fw_start(&mut self, _browser: &str) -> u32 {
-        ERROR_NOT_SUPPORTED
+    fn portal_fw_start(&mut self, browser: &str) -> u32 {
+        self.firewall.portal_start(browser, &self.wg_exe)
     }
-    fn portal_fw_stop(&mut self) {}
+    fn portal_fw_stop(&mut self) {
+        self.firewall.portal_stop();
+    }
     fn portal_fw_active(&self) -> bool {
-        false
+        self.firewall.portal_active()
     }
     fn probe_internet(&mut self) -> bool {
-        false
+        crate::wfp::probe::internet_probe()
     }
 }

@@ -155,30 +155,86 @@ impl Drop for WlanHandle {
     }
 }
 
-/// `CollectInterfaces`: aktive Schnittstellen mit Gateway (hoechstens 16). `cfg`: verwaltete Tunnel auslassen.
-pub fn collect_interfaces(cfg: Option<&Config>, resolve_mac: bool) -> Snapshot {
+/// Adapterliste (GetAdaptersAddresses) in einem 8-Byte-ausgerichteten Puffer; Fehler: Win32-Code.
+fn adapters() -> Result<Vec<u64>, u32> {
     // Kein GAA_FLAG_SKIP_DNS_SERVER: sonst bliebe DnsSuffix bei DNSSL (IPv6-RA) leer.
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     let mut size: u32 = 24 * 1024;
-    let mut buf: Vec<u64> = Vec::new();
-    let mut rc = 111; // ERROR_BUFFER_OVERFLOW
+    let mut rc = 0;
     for _ in 0..3 {
-        if rc != 111 {
-            break;
-        }
-        buf = vec![0u64; (size as usize).div_ceil(8)];
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
         // SAFETY: buf fasst size Bytes, 8-Byte-ausgerichtet.
         rc = unsafe {
             GetAdaptersAddresses(u32::from(AF_UNSPEC), flags, std::ptr::null(), buf.as_mut_ptr().cast(), &mut size)
         };
+        match rc {
+            0 => return Ok(buf),
+            111 => {} // ERROR_BUFFER_OVERFLOW: size ist jetzt die noetige Groesse
+            _ => break,
+        }
     }
-    if rc == 232 {
-        // ERROR_NO_DATA
-        return Snapshot { ok: true, ifs: Vec::new() };
+    Err(rc)
+}
+
+/// `CollectDnsServers`: DNS-Server der aktiven physischen Adapter (Auswahl wie bei den Netzen: verbunden, mit
+/// Gateway, kein Loopback/Tunnel/WireGuard), hoechstens 8 je Familie. Nicht lesbar = keine bekannt.
+pub fn dns_servers() -> crate::wfp::filters::DnsServers {
+    const MAX_DNS: usize = 8;
+    let mut d = crate::wfp::filters::DnsServers::default();
+    let Ok(buf) = adapters() else { return d };
+    let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !a.is_null() {
+        // SAFETY: verkettete Liste in buf.
+        let ad = unsafe { &*a };
+        a = ad.Next;
+        if ad.OperStatus != IfOperStatusUp
+            || ad.IfType == IF_TYPE_SOFTWARE_LOOPBACK
+            || ad.IfType == IF_TYPE_TUNNEL
+            || ad.FirstGatewayAddress.is_null()
+        {
+            continue;
+        }
+        // SAFETY: Text nullterminiert oder nullptr.
+        let desc = unsafe { from_wide_ptr(ad.Description) };
+        if contains_i(&desc.encode_utf16().collect::<Vec<u16>>(), &wide("WireGuard")) {
+            continue;
+        }
+        let mut s = ad.FirstDnsServerAddress;
+        while !s.is_null() {
+            // SAFETY: verkettete Liste in buf.
+            let srv = unsafe { &*s };
+            s = srv.Next;
+            let sa = srv.Address.lpSockaddr;
+            if sa.is_null() {
+                continue;
+            }
+            // SAFETY: sa zeigt auf eine Adresse in buf; Laenge laut Familie.
+            unsafe {
+                match (*sa).sa_family {
+                    AF_INET if d.v4.len() < MAX_DNS => {
+                        let v = std::ptr::read_unaligned(sa.cast::<SOCKADDR_IN>()).sin_addr.S_un.S_addr;
+                        if v != 0 {
+                            d.v4.push(u32::from_be(v)); // Host-Reihenfolge
+                        }
+                    }
+                    AF_INET6 if d.v6.len() < MAX_DNS => {
+                        d.v6.push(std::ptr::read_unaligned(sa.cast::<SOCKADDR_IN6>()).sin6_addr.u.Byte);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
-    if rc != 0 {
-        return Snapshot { ok: false, ifs: Vec::new() };
-    }
+    d
+}
+
+/// `CollectInterfaces`: aktive Schnittstellen mit Gateway (hoechstens 16). `cfg`: verwaltete Tunnel auslassen.
+pub fn collect_interfaces(cfg: Option<&Config>, resolve_mac: bool) -> Snapshot {
+    let buf = match adapters() {
+        Ok(b) => b,
+        Err(232) => return Snapshot { ok: true, ifs: Vec::new() }, // ERROR_NO_DATA
+        Err(_) => return Snapshot { ok: false, ifs: Vec::new() },
+    };
     let mut ifs = Vec::new();
     let mut wlan: Option<WlanHandle> = None;
     let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;

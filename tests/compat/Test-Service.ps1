@@ -15,7 +15,7 @@ if (Get-Service -Name WgAutoSwitch -ErrorAction SilentlyContinue) { throw 'Diens
 $Cpp = (Resolve-Path $Cpp).Path
 $Rust = (Resolve-Path $Rust).Path
 $progDir = Join-Path $env:ProgramFiles 'WgAutoSwitch'
-$rustExe = Join-Path $progDir 'wgas-rust.exe'
+$svcExe = Join-Path $progDir 'wgas.exe'
 $wgDir = Join-Path $env:ProgramFiles 'WireGuard'
 $a = 'wgas-ci-a'
 $b = 'wgas-ci-b'
@@ -51,15 +51,16 @@ Add-Type -Namespace Wgas -Name Pipe -MemberDefinition @'
 [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 public static extern bool CallNamedPipe(string name, byte[] req, int reqLen, byte[] rsp, int rspLen, out int got, int timeoutMs);
 '@
-function Raw-Status {
-    $q = [Text.Encoding]::Unicode.GetBytes('status')
+function Raw-Request([string] $text) {
+    $q = [Text.Encoding]::Unicode.GetBytes($text)
     $buf = [byte[]]::new(65536)
     $n = 0
     if (-not [Wgas.Pipe]::CallNamedPipe('\\.\pipe\WgAutoSwitch', $q, $q.Length, $buf, $buf.Length, [ref]$n, 10000)) {
-        throw "Statusabfrage: Fehler $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+        throw "Anfrage '$text': Fehler $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
     }
     [Text.Encoding]::Unicode.GetString($buf, 0, $n)
 }
+function Raw-Status { Raw-Request 'status' }
 function Field([string] $text, [string] $key, [int] $index) {
     $line = $text -split "`n" | Where-Object { $_.StartsWith("$key`t") } | Select-Object -First 1
     if ($line) { ($line -split "`t")[$index] }
@@ -67,6 +68,8 @@ function Field([string] $text, [string] $key, [int] $index) {
 
 function Events { Get-WinEvent -LogName Application -MaxEvents 400 -ErrorAction SilentlyContinue |
     Where-Object { $_.ProviderName -eq 'WgAutoSwitch' -and $_.TimeCreated -ge $began } | Sort-Object RecordId }
+
+. (Join-Path $PSScriptRoot 'Compare-Wfp.ps1')
 
 try {
     # --- Einrichten mit der C++-Referenz
@@ -82,6 +85,10 @@ try {
     # Beispielkonfiguration frueherer Schritte ersetzen: Standardtunnel a, kein Tunnel noetig ausser a und b
     $ini = "[general]`r`ndefault_tunnel = $a`r`ndebounce_ms = 500`r`n`r`n[network.ci]`r`ndns_suffix = wgas-ci.invalid`r`ntunnel = $b`r`n"
     [IO.File]::WriteAllText("$dir\ci.ini", $ini, [Text.Encoding]::Unicode)
+    $strict = $ini.Replace('debounce_ms = 500', "debounce_ms = 500`r`nleak_protection = strict")
+    [IO.File]::WriteAllText("$dir\strict.ini", $strict, [Text.Encoding]::Unicode)
+    # Adresse ausserhalb des Tunnels, vorab aufgeloest
+    $outside = ([Net.Dns]::GetHostAddresses('github.com') | Where-Object AddressFamily -eq 'InterNetwork' | Select-Object -First 1).ToString()
     $null = Wgas $Cpp @('import', "$dir\$a.conf", "$dir\$b.conf")
     $r = Wgas $Cpp @('setconfig', "$dir\ci.ini", '/force')
     Check 'Konfiguration (C++)' ($r.Code -eq 0) $r.Out
@@ -89,25 +96,31 @@ try {
     Check 'Dienst installiert (C++)' ($r.Code -eq 0) $r.Out
     Check 'C++-Dienst schaltet den Standardtunnel ein' (Wait-Until { (Tunnel $a) -eq 'Running' })
     $cppStatus = Raw-Status
+    $cppFw = Invoke-FirewallCheck 'C++' "$dir\strict.ini" "$dir\ci.ini" $outside
 
-    # --- Umstellen auf die Rust-Programmdatei (gleiches Konto, gleiche Rechte)
+    # --- Umstellen auf die Rust-Programmdatei: gleicher Pfad, gleiches Konto, gleiche Rechte
     Stop-Service WgAutoSwitch
-    Copy-Item $Rust $rustExe
-    & sc.exe config WgAutoSwitch binPath= "`"$rustExe`" service" | Out-Null
-    Check 'binPath umgestellt' ($LASTEXITCODE -eq 0)
+    Copy-Item $Rust $svcExe -Force
     Start-Service WgAutoSwitch
     (Get-Service WgAutoSwitch).WaitForStatus('Running', '00:00:30')
     $svcPid = (Get-CimInstance Win32_Service -Filter "Name='WgAutoSwitch'").ProcessId
-    Check 'Dienstprozess ist die Rust-Programmdatei' ((Get-Process -Id $svcPid).Path -eq $rustExe)
+    $running = (Get-Process -Id $svcPid).Path
+    Check 'Dienstprozess ist die Rust-Programmdatei' ($running -eq $svcExe -and (Get-FileHash $running).Hash -eq (Get-FileHash $Rust).Hash)
     Check 'Konto bleibt NT SERVICE\WgAutoSwitch' ((Get-CimInstance Win32_Service -Filter "Name='WgAutoSwitch'").StartName -eq 'NT SERVICE\WgAutoSwitch')
     Check 'Standardtunnel laeuft nach dem Start' (Wait-Until { (Tunnel $a) -eq 'Running' })
 
-    # Gleicher Zustand -> gleicher Statusblock (ohne Zaehler, Version, Begruendung und Sperre: WFP folgt in Task 12)
-    $norm = { param($t) ($t -split "`n" | Where-Object { $_ -and $_ -notmatch '^(SEQ|VER|GUARD|HEALTH)\t' } |
+    # Gleicher Zustand -> gleicher Statusblock (ohne Zaehler und Version)
+    $norm = { param($t) ($t -split "`n" | Where-Object { $_ -and $_ -notmatch '^(SEQ|VER|HEALTH)\t' } |
         ForEach-Object { if ($_ -match '^TUN\t') { ($_ -split "`t")[0..2] -join "`t" } else { $_ } }) -join "`n" }
     $rustStatus = Raw-Status
     $same = (& $norm $cppStatus) -ceq (& $norm $rustStatus)
     Check 'Statusblock wie C++' $same "`n--- C++:`n$cppStatus`n--- Rust:`n$rustStatus"
+
+    # --- Firewall: dieselben Filter, dieselbe Wirkung
+    $rustFw = Invoke-FirewallCheck 'Rust' "$dir\strict.ini" "$dir\ci.ini" $outside
+    Compare-Filters 'Filter des Leckschutzes' $cppFw.Guard $rustFw.Guard 20
+    Compare-Filters 'Filter der Portal-Anmeldung' $cppFw.Portal $rustFw.Portal 20
+    Check 'gleicher Browser gewaehlt' ($cppFw.Browser -eq $rustFw.Browser) "$($cppFw.Browser) / $($rustFw.Browser)"
 
     # --- Schalten mit beiden Clients
     foreach ($c in @(@('C++-Client', $Cpp), @('Rust-Client', $Rust))) {
@@ -178,7 +191,17 @@ try {
     Check 'Neustarts: Dienst und Pipe wieder da' (Wait-Until { try { (Raw-Status).StartsWith("V`t2") } catch { $false } })
     Check 'Neustart: genau der Standardtunnel laeuft' (Wait-Until { (Tunnel $a) -eq 'Running' -and (Tunnel $b) -eq 'Stopped' }) "a=$(Tunnel $a) b=$(Tunnel $b)"
 
-    # Protokoll: keine Fehler (Warnungen zur Sperre sind bis Task 12 erwartet)
+    $leak = @(Events | Where-Object { $_.Level -eq 3 -and $_.Properties[0].Value -match 'Leak protection|Datenlecks' })
+    Check 'Sperre nie ausgefallen' ($leak.Count -eq 0) (($leak | ForEach-Object { $_.Properties[0].Value }) -join ' | ')
+    Check 'keine Filter uebrig' ((Get-OurFilters (@($PortalLayer) + $GuardLayers)).Count -eq 0)
+
+    # Harter Abbruch waehrend der Sperre: die dynamische Sitzung nimmt alle Filter mit
+    $null = Wgas $Rust @('setconfig', "$dir\strict.ini")
+    $locked = Wait-Until { (Get-OurFilters $GuardLayers).Count -gt 0 }
+    Stop-Process -Id (Get-CimInstance Win32_Service -Filter "Name='WgAutoSwitch'").ProcessId -Force
+    Check 'Absturz waehrend der Sperre: Filter weg, Netz wieder da' ($locked -and (Wait-Until { (Get-OurFilters $GuardLayers).Count -eq 0 }) -and (Wait-Until { Test-Reachable $outside 443 }))
+
+    # Protokoll: keine Fehler
     $errors = @(Events | Where-Object { $_.Level -eq 2 })
     Check 'keine Fehler im Ereignisprotokoll' ($errors.Count -eq 0) (($errors | ForEach-Object { $_.Properties[0].Value }) -join ' | ')
 } catch {
@@ -190,7 +213,6 @@ try {
     # Aufraeumen mit der C++-Referenz: spaetere Schritte erwarten einen Rechner ohne WG-AutoSwitch
     Remove-NetIPAddress -IPAddress 127.0.0.9 -Confirm:$false -ErrorAction SilentlyContinue
     Stop-Service WgAutoSwitch -ErrorAction SilentlyContinue
-    Remove-Item $rustExe -ErrorAction SilentlyContinue
     $r = Wgas $Cpp @('uninstall', '/purge')
     if ($r.Code -ne 0) { $script:failed++; Write-Host "FEHLER  uninstall /purge: $($r.Out)" }
 }

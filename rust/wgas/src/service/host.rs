@@ -24,6 +24,7 @@ use crate::pipe::status::{StatusInputs, TunStatus, build_status};
 use crate::scm::{Scm, TState, TUNNEL_WAIT_MS, enum_tunnels, query_tunnel, start_tunnel, stop_tunnel};
 use crate::store::eventlog::{self, Level};
 use crate::store::paths::Paths;
+use crate::wfp::Firewall;
 use crate::win::{Handle, Local, last_error, wide};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -689,7 +690,11 @@ pub(super) fn service_main() {
 
     let signal = StateSignal::create();
     let (cfg, valid, err) = Host::load_config(&paths);
-    let engine = Engine::with_platform(Box::new(WinPlatform { waits: Rc::clone(&waits) }));
+    let engine = Engine::with_platform(Box::new(WinPlatform {
+        waits: Rc::clone(&waits),
+        firewall: Firewall::default(),
+        wg_exe: paths.wg_exe.clone(),
+    }));
     let mut host = Host {
         engine,
         pipe,

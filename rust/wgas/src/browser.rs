@@ -124,3 +124,76 @@ pub fn launch(path: &str) -> Result<(), u32> {
     drop(Handle::new(pi.hProcess));
     Ok(())
 }
+
+/// Liegt `path` in `dir` (ohne Gross/klein, ganze Ordnernamen)? Ein leerer Ordner erlaubt nichts.
+pub fn under_dir(path: &str, dir: &str) -> bool {
+    let dir = dir.trim_end_matches('\\');
+    let (p, d): (Vec<u16>, Vec<u16>) = (path.encode_utf16().collect(), dir.encode_utf16().collect());
+    !d.is_empty() && wgas_core::validate::starts_with_i(&p, &d) && p.get(d.len()) == Some(&u16::from(b'\\'))
+}
+
+/// `ValidSystemBrowser`: bekannter Browser, fuer alle Benutzer unter Program Files installiert (dort schreiben nur
+/// Administratoren), vorhandene Datei ohne Reparse-Point. Sonst koennte jedes Programm eine Datei mit Browsernamen
+/// ablegen und bekaeme waehrend der Portal-Anmeldung Netz. Ergebnis: voller Pfad.
+pub fn valid_system_browser(path: &str) -> Option<String> {
+    if path.is_empty() || kind(path) == Kind::Unknown {
+        return None;
+    }
+    let full = crate::config::full_path(path).ok()?;
+    if kind(&full) == Kind::Unknown {
+        return None;
+    }
+    let allowed =
+        ["ProgramFiles", "ProgramFiles(x86)"].iter().any(|v| std::env::var(v).is_ok_and(|dir| under_dir(&full, &dir)));
+    if !allowed {
+        return None;
+    }
+    let w = wide(&full);
+    // SAFETY: w nullterminiert.
+    let attr = unsafe { GetFileAttributesW(w.as_ptr()) };
+    if attr == INVALID_FILE_ATTRIBUTES || attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return None;
+    }
+    Some(full)
+}
+
+/// `ResolveEdgePath`: Edge aus HKLM, App Paths (erst die native, dann die 32-Bit-Sicht), mit denselben Pruefungen.
+fn edge_path() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RegGetValueW,
+    };
+    let key = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe");
+    for flags in [RRF_RT_REG_SZ, RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY] {
+        let mut buf = [0u16; MAX_PATH as usize];
+        let mut cb = u32::try_from(std::mem::size_of_val(&buf)).unwrap_or(0);
+        // SAFETY: buf fasst cb Bytes; das Ergebnis ist nullterminiert.
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                std::ptr::null(),
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut cb,
+            )
+        };
+        if rc != 0 {
+            continue;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let raw = String::from_utf16_lossy(buf.get(..n).unwrap_or(&[]));
+        // Anfuehrungszeichen entfernen
+        let p = match raw.strip_prefix('"') {
+            Some(r) => r.split('"').next().unwrap_or(""),
+            None => raw.as_str(),
+        };
+        return if kind(p) == Kind::Edge { valid_system_browser(p) } else { None };
+    }
+    None
+}
+
+/// `ResolvePortalBrowser`: der gewuenschte (Standardbrowser des Benutzers), sonst Microsoft Edge.
+pub fn resolve(requested: &str) -> Option<String> {
+    valid_system_browser(requested).or_else(edge_path)
+}

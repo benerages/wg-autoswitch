@@ -88,3 +88,12 @@ fn snapshot_smoke() {
     assert!(known.len() <= 32);
     assert_eq!(wgas::scm::query_tunnel(&scm, "wgas-rs-gibt-es-nicht"), wgas::scm::TState::Missing);
 }
+
+#[test]
+fn dns_servers_smoke() {
+    // Leckschutz und Portal-Anmeldung geben Port 53 nur zu diesen Servern frei
+    let d = wgas::net::dns_servers();
+    eprintln!("DNS: {:?} {}", d.v4.iter().map(|&a| std::net::Ipv4Addr::from(a)).collect::<Vec<_>>(), d.v6.len());
+    assert!(d.v4.len() <= 8 && d.v6.len() <= 8);
+    assert!(!d.v4.contains(&0));
+}

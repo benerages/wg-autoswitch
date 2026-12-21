@@ -144,6 +144,9 @@ pub fn build_failsafe_config() -> Option<Box<Config>> {
 }
 
 #[cfg(windows)]
+pub use sys::full_path;
+
+#[cfg(windows)]
 mod sys {
     use super::{NAMES_BUF_CHARS, SEC_BUF_CHARS};
     use crate::win::{Handle, last_error, wide};
