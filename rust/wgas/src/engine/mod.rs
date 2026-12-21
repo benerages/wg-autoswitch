@@ -67,6 +67,8 @@ pub enum Event {
         ok: bool,
         err: u32,
     },
+    /// Zeitgeber liess sich nicht stellen: nie eine Sperre oder Portal-Filter ohne absehbares Ende
+    TimerFailed(Timer),
     /// Ergebnis einer `Action::Restart` (0 = laeuft wieder); `World.traffic`: Zaehler danach.
     Restarted {
         err: u32,
@@ -93,6 +95,10 @@ pub struct World {
 /// Synchrone Abfragen und Firewall-Aufrufe, deren Ergebnis den Ablauf sofort steuert (fail-open der Sperre,
 /// Meldungen je Fehlerphase, "Tunnel laeuft?"). Im Dienst Windows (SCM, WFP), in Tests nachgebildet.
 pub trait Platform {
+    /// Zeitgeber fuer das Ende der Pause stellen (absolute Zeit, FILETIME UTC); 0 oder Win32-Fehler
+    fn arm_pause(&mut self, _until_ft: u64) -> u32 {
+        0
+    }
     /// Tunneldienst laeuft (`TunnelRunning`)
     fn tunnel_running(&mut self, name: &str) -> bool;
     /// LUID des Tunnel-Adapters (`ConvertInterfaceAliasToLuid`)
@@ -164,8 +170,6 @@ pub enum Action {
     /// Tunnel stoppen und neu starten (Ueberwachung); Antwort `Event::Restarted`
     Restart(String),
     SetTimer(Timer, u64),
-    /// absolute Zeit (FILETIME, UTC)
-    SetTimerAbs(Timer, u64),
     Cancel(Timer),
     Log(Level, String),
     /// Zustandssignal fuer die Oberflaeche
@@ -322,11 +326,39 @@ impl Engine {
             Event::Request(r) => self.request(r, w, &mut a),
             Event::PortalTick => self.portal_tick(w, &mut a),
             Event::GuardTimer => self.guard_timer(w, &mut a),
+            Event::TimerFailed(timer) => match timer {
+                Timer::Debounce if !paused => self.evaluate(false, None, w, &mut a),
+                Timer::Guard => self.guard_timer_failed(w, &mut a),
+                Timer::Health => self.health_stop(&mut a),
+                Timer::Portal => self.end_portal(portal::PORTAL_END_TIMEOUT, None, w, &mut a),
+                _ => {} // Wiederholung und Wartezeit: naechstes Netzereignis bewertet neu
+            },
             Event::Applied { ok, err } => self.applied(ok, err, w, &mut a),
             Event::Restarted { err } => self.restarted(err, w, &mut a),
             Event::HealthTick => self.health_tick(w, &mut a),
         }
         a
+    }
+
+    /// Dienst endet: Filter ausdruecklich entfernen (die dynamischen Sitzungen raeumten sie ohnehin ab).
+    pub fn shutdown(&mut self, a: &mut Vec<Action>) {
+        if self.platform.portal_fw_active() {
+            self.platform.portal_fw_stop();
+            self.st.portal_active = false;
+            log(
+                a,
+                Level::Info,
+                t("Portal-Anmeldung beendet, weil der Dienst beendet wird. Firewall-Regeln entfernt.").to_string(),
+            );
+        }
+        if self.platform.guard_active() {
+            self.platform.guard_stop();
+            log(
+                a,
+                Level::Info,
+                t("Schutz vor Datenlecks: Sperre aufgehoben, weil der Dienst beendet wird.").to_string(),
+            );
+        }
     }
 
     /// Netzabfrage der letzten Auswertung.
@@ -475,7 +507,17 @@ impl Engine {
             return;
         }
         let until = w.now_ft.saturating_add(u64::from(minutes).saturating_mul(60 * 10_000_000));
-        a.push(Action::SetTimerAbs(Timer::Pause, until));
+        // Zuerst der Zeitgeber: ohne ihn keine Pause (sie endete nie)
+        let e = self.platform.arm_pause(until);
+        if e != 0 {
+            log(a, Level::Error, cfmt(t("Pause konnte nicht gesetzt werden (Fehler %lu)."), &[Arg::U(e.into())]));
+            let sys = crate::cli::common::sys_message(e);
+            a.push(Action::Reply(cfmt(
+                t("ERR	Pause konnte nicht gesetzt werden: %ls (Fehler %lu). Bitte erneut versuchen."),
+                &[Arg::S(if sys.is_empty() { "-" } else { &sys }), Arg::U(e.into())],
+            )));
+            return;
+        }
         self.st.paused_until = until;
         a.push(Action::Cancel(Timer::Debounce));
         a.push(Action::Cancel(Timer::Retry));

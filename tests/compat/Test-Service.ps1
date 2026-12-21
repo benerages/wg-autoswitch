@@ -1,0 +1,195 @@
+# Test-Service.ps1 - Rust-wgas.exe als echter Dienst (nur CI): Die C++-Version richtet Dienst, Rechte und zwei
+# Test-Tunnel ein, danach laeuft derselbe Dienst mit der Rust-Programmdatei. Bedient wird er mit dem C++- und dem
+# Rust-Client ueber die Pipe; geprueft werden die Tunneldienste von WireGuard selbst.
+# Braucht Adminrechte und die WireGuard-App. Installiert und entfernt den Dienst WgAutoSwitch: nie auf einem
+# Arbeitsrechner ausfuehren.
+param(
+    [Parameter(Mandatory)] [string] $Cpp,
+    [Parameter(Mandatory)] [string] $Rust
+)
+$ErrorActionPreference = 'Stop'
+
+if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Nur in GitHub Actions: installiert und entfernt den Dienst WgAutoSwitch.' }
+if (Get-Service -Name WgAutoSwitch -ErrorAction SilentlyContinue) { throw 'Dienst WgAutoSwitch ist schon installiert.' }
+
+$Cpp = (Resolve-Path $Cpp).Path
+$Rust = (Resolve-Path $Rust).Path
+$progDir = Join-Path $env:ProgramFiles 'WgAutoSwitch'
+$rustExe = Join-Path $progDir 'wgas-rust.exe'
+$wgDir = Join-Path $env:ProgramFiles 'WireGuard'
+$a = 'wgas-ci-a'
+$b = 'wgas-ci-b'
+$script:failed = 0
+$began = Get-Date
+
+function Check([string] $what, [bool] $ok, [string] $detail = '') {
+    if ($ok) { Write-Host "ok      $what" }
+    else { $script:failed++; Write-Host "FEHLER  $what  $detail" }
+}
+
+# Ruft einen Client auf; die Ausgabe ist englisch oder deutsch, geprueft werden Exitcode und sprachneutrale Teile.
+function Wgas([string] $exe, [string[]] $argv) {
+    $out = & $exe --silent @argv 2>&1 | Out-String
+    [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out }
+}
+
+function Tunnel([string] $name) { "$((Get-Service -Name "WireGuardTunnel`$$name" -ErrorAction SilentlyContinue).Status)" }
+
+function Wait-Until([scriptblock] $cond, [int] $seconds = 20) {
+    $end = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $end) {
+        if (& $cond) { return $true }
+        Start-Sleep -Milliseconds 250
+    }
+    [bool](& $cond)
+}
+
+# Rohe Statusantwort des Dienstes (Zeilen, Tab-getrennt)
+function Raw-Status {
+    $p = [System.IO.Pipes.NamedPipeClientStream]::new('.', 'WgAutoSwitch', 'InOut')
+    try {
+        $p.Connect(5000)
+        $p.ReadMode = 'Message'
+        $q = [Text.Encoding]::Unicode.GetBytes('status')
+        $p.Write($q, 0, $q.Length)
+        $ms = [IO.MemoryStream]::new()
+        $buf = [byte[]]::new(65536)
+        do { $n = $p.Read($buf, 0, $buf.Length); $ms.Write($buf, 0, $n) } while ($n -gt 0 -and -not $p.IsMessageComplete)
+        [Text.Encoding]::Unicode.GetString($ms.ToArray())
+    } finally { $p.Dispose() }
+}
+function Field([string] $text, [string] $key, [int] $index) {
+    $line = $text -split "`n" | Where-Object { $_.StartsWith("$key`t") } | Select-Object -First 1
+    if ($line) { ($line -split "`t")[$index] }
+}
+
+function Events { Get-WinEvent -LogName Application -MaxEvents 400 -ErrorAction SilentlyContinue |
+    Where-Object { $_.ProviderName -eq 'WgAutoSwitch' -and $_.TimeCreated -ge $began } | Sort-Object RecordId }
+
+try {
+    # --- Einrichten mit der C++-Referenz
+    $dir = Join-Path $env:RUNNER_TEMP 'wgas-service'
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $peer = & "$wgDir\wg.exe" genkey | & "$wgDir\wg.exe" pubkey
+    foreach ($t in @(@($a, 1), @($b, 2))) {
+        # Endpunkt aus dem Dokumentationsnetz, nur ein privates Testnetz im Tunnel: der Runner behaelt sein Netz.
+        $key = & "$wgDir\wg.exe" genkey
+        @('[Interface]', "PrivateKey = $key", "Address = 10.213.$($t[1]).2/32", '', '[Peer]', "PublicKey = $peer",
+            'Endpoint = 192.0.2.1:51820', "AllowedIPs = 10.213.$($t[1]).0/24") | Set-Content -Encoding ascii "$dir\$($t[0]).conf"
+    }
+    # Beispielkonfiguration frueherer Schritte ersetzen: Standardtunnel a, kein Tunnel noetig ausser a und b
+    $ini = "[general]`r`ndefault_tunnel = $a`r`ndebounce_ms = 500`r`n`r`n[network.ci]`r`ndns_suffix = wgas-ci.invalid`r`ntunnel = $b`r`n"
+    [IO.File]::WriteAllText("$dir\ci.ini", $ini, [Text.Encoding]::Unicode)
+    $null = Wgas $Cpp @('import', "$dir\$a.conf", "$dir\$b.conf")
+    $r = Wgas $Cpp @('setconfig', "$dir\ci.ini", '/force')
+    Check 'Konfiguration (C++)' ($r.Code -eq 0) $r.Out
+    $r = Wgas $Cpp @('install')
+    Check 'Dienst installiert (C++)' ($r.Code -eq 0) $r.Out
+    Check 'C++-Dienst schaltet den Standardtunnel ein' (Wait-Until { (Tunnel $a) -eq 'Running' })
+    $cppStatus = Raw-Status
+
+    # --- Umstellen auf die Rust-Programmdatei (gleiches Konto, gleiche Rechte)
+    Stop-Service WgAutoSwitch
+    Copy-Item $Rust $rustExe
+    & sc.exe config WgAutoSwitch binPath= "`"$rustExe`" service" | Out-Null
+    Check 'binPath umgestellt' ($LASTEXITCODE -eq 0)
+    Start-Service WgAutoSwitch
+    (Get-Service WgAutoSwitch).WaitForStatus('Running', '00:00:30')
+    $svcPid = (Get-CimInstance Win32_Service -Filter "Name='WgAutoSwitch'").ProcessId
+    Check 'Dienstprozess ist die Rust-Programmdatei' ((Get-Process -Id $svcPid).Path -eq $rustExe)
+    Check 'Konto bleibt NT SERVICE\WgAutoSwitch' ((Get-CimInstance Win32_Service -Filter "Name='WgAutoSwitch'").StartName -eq 'NT SERVICE\WgAutoSwitch')
+    Check 'Standardtunnel laeuft nach dem Start' (Wait-Until { (Tunnel $a) -eq 'Running' })
+
+    # Gleicher Zustand -> gleicher Statusblock (ohne Zaehler, Version, Begruendung und Sperre: WFP folgt in Task 12)
+    $norm = { param($t) ($t -split "`n" | Where-Object { $_ -and $_ -notmatch '^(SEQ|VER|GUARD|HEALTH)\t' } |
+        ForEach-Object { if ($_ -match '^TUN\t') { ($_ -split "`t")[0..2] -join "`t" } else { $_ } }) -join "`n" }
+    $rustStatus = Raw-Status
+    $same = (& $norm $cppStatus) -ceq (& $norm $rustStatus)
+    Check 'Statusblock wie C++' $same "`n--- C++:`n$cppStatus`n--- Rust:`n$rustStatus"
+
+    # --- Schalten mit beiden Clients
+    foreach ($c in @(@('C++-Client', $Cpp), @('Rust-Client', $Rust))) {
+        $n, $exe = $c
+        $r = Wgas $exe @('status')
+        Check "${n}: status" ($r.Code -eq 0 -and $r.Out.Contains($a) -and $r.Out.Contains($b)) $r.Out
+        $r = Wgas $exe @('connect', $b)
+        Check "${n}: connect b" ($r.Code -eq 0 -and (Tunnel $b) -eq 'Running' -and (Tunnel $a) -eq 'Stopped') "$($r.Out) a=$(Tunnel $a) b=$(Tunnel $b)"
+        $r = Wgas $exe @('connect', $a)
+        Check "${n}: connect a" ($r.Code -eq 0 -and (Tunnel $a) -eq 'Running' -and (Tunnel $b) -eq 'Stopped') "$($r.Out) a=$(Tunnel $a) b=$(Tunnel $b)"
+        $r = Wgas $exe @('connect', 'gibt-es-nicht')
+        Check "${n}: unbekannter Tunnel abgelehnt" ($r.Code -eq 1) $r.Out
+        $r = Wgas $exe @('disconnect')
+        Check "${n}: disconnect" ($r.Code -eq 0 -and (Tunnel $a) -eq 'Stopped' -and (Tunnel $b) -eq 'Stopped') $r.Out
+        Check "${n}: Modus manuell" ((Field (Raw-Status) 'SVC' 1) -eq 'manual')
+        $r = Wgas $exe @('pause', '1')
+        Check "${n}: pause" ($r.Code -eq 0 -and (Field (Raw-Status) 'SVC' 1) -eq 'paused') $r.Out
+        $r = Wgas $exe @('pause', '1441')
+        Check "${n}: pause ausserhalb des Bereichs" ($r.Code -eq 1) $r.Out
+        $r = Wgas $exe @('resume')
+        Check "${n}: resume schaltet den Standardtunnel" ($r.Code -eq 0 -and (Tunnel $a) -eq 'Running') $r.Out
+        $null = Wgas $exe @('disconnect')
+        $r = Wgas $exe @('auto')
+        Check "${n}: auto" ($r.Code -eq 0 -and (Tunnel $a) -eq 'Running' -and (Field (Raw-Status) 'SVC' 1) -eq 'auto') $r.Out
+        $r = Wgas $exe @('reload')
+        Check "${n}: reload" ($r.Code -eq 0) $r.Out
+    }
+
+    # Pause laeuft von selbst ab (absoluter Zeitgeber)
+    $null = Wgas $Rust @('disconnect')
+    $null = Wgas $Rust @('pause', '1')
+    Check 'Pause endet nach 1 Minute, Automatik schaltet' (Wait-Until { (Field (Raw-Status) 'SVC' 1) -eq 'auto' -and (Tunnel $a) -eq 'Running' } 80)
+
+    # Zustandssignal: genau eines der beiden Ereignisse ist gesetzt, passend zum Zaehler
+    $seq = [uint64](Field (Raw-Status) 'SEQ' 1)
+    $ev = foreach ($s in '', '1') { [Threading.EventWaitHandle]::OpenExisting("Global\WgAutoSwitchState$s", 'Synchronize') }
+    $set = @($ev | ForEach-Object { $_.WaitOne(0) })
+    Check 'Zustandssignal passt zum Zaehler' ($set[$seq % 2] -and -not $set[($seq + 1) % 2]) "seq=$seq gesetzt=$($set -join ',')"
+
+    # Netzereignis: neue Adresse auf dem Adapter des Runners -> Entprellung -> neue Bewertung ohne Wechsel
+    $before = [uint64](Field (Raw-Status) 'SEQ' 1)
+    $if = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } | Select-Object -First 1
+    $null = New-NetIPAddress -InterfaceIndex $if.InterfaceIndex -IPAddress 10.214.0.9 -PrefixLength 32 -SkipAsSource $true
+    Check 'Netzereignis loest eine Bewertung aus' (Wait-Until { [uint64](Field (Raw-Status) 'SEQ' 1) -gt $before })
+    Remove-NetIPAddress -IPAddress 10.214.0.9 -Confirm:$false
+
+    # Viele Verbindungen nacheinander: der Server bleibt bedienbar
+    $bad = 0
+    foreach ($i in 1..100) { if (-not (Raw-Status).StartsWith("V`t2")) { $bad++ } }
+    Check '100 Statusabfragen' ($bad -eq 0) "$bad fehlerhaft"
+    # Client verbindet und schweigt: nach 5 s ist die Pipe wieder frei
+    $mute = [System.IO.Pipes.NamedPipeClientStream]::new('.', 'WgAutoSwitch', 'InOut')
+    $mute.Connect(5000)
+    Check 'stummer Client blockiert die Pipe nicht' (Wait-Until { try { (Raw-Status).StartsWith("V`t2") } catch { $false } } 15)
+    $mute.Dispose()
+
+    # --- Stopp waehrend eines Schaltvorgangs
+    $job = Start-Process -FilePath $Rust -ArgumentList '--silent', 'connect', $b -PassThru -NoNewWindow
+    Start-Sleep -Milliseconds 100
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Stop-Service WgAutoSwitch
+    Check 'Stopp waehrend connect unter 60 s' ((Get-Service WgAutoSwitch).Status -eq 'Stopped' -and $sw.Elapsed.TotalSeconds -lt 60) "$($sw.Elapsed)"
+    $null = $job.WaitForExit(95000)
+    Check 'kein Tunneldienst haengt' (Wait-Until { (Tunnel $a) -in 'Running', 'Stopped' -and (Tunnel $b) -in 'Running', 'Stopped' })
+    Check 'Dienst endete ohne Fehler' ((Get-CimInstance Win32_Service -Filter "Name='WgAutoSwitch'").ExitCode -eq 0)
+    foreach ($i in 1..3) { Start-Service WgAutoSwitch; Stop-Service WgAutoSwitch }
+    Start-Service WgAutoSwitch
+    Check 'Neustarts: Dienst und Pipe wieder da' (Wait-Until { try { (Raw-Status).StartsWith("V`t2") } catch { $false } })
+    Check 'Neustart: genau der Standardtunnel laeuft' (Wait-Until { (Tunnel $a) -eq 'Running' -and (Tunnel $b) -eq 'Stopped' }) "a=$(Tunnel $a) b=$(Tunnel $b)"
+
+    # Protokoll: keine Fehler (Warnungen zur Sperre sind bis Task 12 erwartet)
+    $errors = @(Events | Where-Object { $_.Level -eq 2 })
+    Check 'keine Fehler im Ereignisprotokoll' ($errors.Count -eq 0) (($errors | ForEach-Object { $_.Properties[0].Value }) -join ' | ')
+} catch {
+    $script:failed++
+    Write-Host "FEHLER  Abbruch: $_ $($_.ScriptStackTrace)"
+} finally {
+    Write-Host '--- Ereignisprotokoll'
+    Events | ForEach-Object { Write-Host "$($_.TimeCreated.ToString('HH:mm:ss.fff')) $($_.LevelDisplayName): $($_.Properties[0].Value)" }
+    # Aufraeumen mit der C++-Referenz: spaetere Schritte erwarten einen Rechner ohne WG-AutoSwitch
+    Stop-Service WgAutoSwitch -ErrorAction SilentlyContinue
+    Remove-Item $rustExe -ErrorAction SilentlyContinue
+    $r = Wgas $Cpp @('uninstall', '/purge')
+    if ($r.Code -ne 0) { $script:failed++; Write-Host "FEHLER  uninstall /purge: $($r.Out)" }
+}
+if ($script:failed) { throw "$($script:failed) Pruefungen fehlgeschlagen" }
+Write-Host 'Alle Pruefungen ok'

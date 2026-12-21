@@ -155,6 +155,12 @@ jobs:
         shell: pwsh
         run: tests/compat/Compare-Cli.ps1 -Cpp build/x64/wgas.exe -Rust build/x64/rust/wgas.exe -Cases tests/compat/cli-basic.txt, tests/compat/cli-admin.txt
 
+      # Rust-wgas.exe als echter Dienst: Tunnel schalten, Pause, Neustarts, Stopp waehrend des Schaltens.
+      - name: Test service (Rust)
+        shell: pwsh
+        timeout-minutes: 10
+        run: tests/compat/Test-Service.ps1 -Cpp build/x64/wgas.exe -Rust build/x64/rust/wgas.exe
+
       - name: Install WiX Toolset
         shell: pwsh
         run: |

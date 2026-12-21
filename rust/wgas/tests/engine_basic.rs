@@ -154,7 +154,7 @@ fn pause_until_and_resume() {
     let w = untrusted(1000);
     let (mut e, _) = started(cfg("pause", ""), &w);
     let a = e.handle(req(ReqKind::Pause("5".into())), &w);
-    assert!(a.contains(&Action::SetTimerAbs(Timer::Pause, w.now_ft + 5 * 60 * 10_000_000)));
+    assert_eq!(e.st.paused_until, w.now_ft + 5 * 60 * 10_000_000);
     assert!(a.contains(&Action::Cancel(Timer::Debounce)) && a.contains(&Action::Cancel(Timer::Retry)));
     assert_eq!(replies(&a), vec!["OK".to_string()]);
     assert!(logs(&a).iter().any(|(_, s)| s.contains("tester")));

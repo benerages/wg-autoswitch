@@ -22,6 +22,8 @@ pub mod pipe;
 pub mod process;
 #[cfg(windows)]
 pub mod scm;
+#[cfg(windows)]
+pub mod service;
 pub mod store;
 pub mod tunnelconf;
 #[cfg(windows)]

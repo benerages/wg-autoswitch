@@ -238,6 +238,12 @@ impl Engine {
         a.push(Action::Pulse);
     }
 
+    /// Zeitgeber der Sperre nicht stellbar: Zeitgrenze bzw. Suche gelten sofort als abgelaufen.
+    pub(super) fn guard_timer_failed(&mut self, w: &World, a: &mut Vec<Action>) {
+        self.st.guard_luid_tries = GUARD_LUID_TRIES;
+        self.guard_timer(w, a);
+    }
+
     /// `GuardPreCheck`: bei jedem Netzereignis VOR der Entprellung sperren, wenn das Netz einen Tunnel verlangt,
     /// der noch nicht laeuft. Verschaerft nur; aufheben entscheidet die Auswertung nach der Entprellung.
     pub(super) fn guard_pre_check(&mut self, w: &World, a: &mut Vec<Action>) {

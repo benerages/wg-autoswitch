@@ -100,6 +100,11 @@ impl PipeServer {
         self.ev.raw()
     }
 
+    /// Lauschen ist gescheitert: spaeter `reset` (Leerlauf-Zeitgeber) statt dauerhaft tot.
+    pub fn needs_retry(&self) -> bool {
+        self.h.is_some() && self.state == State::Off
+    }
+
     pub fn is_created(&self) -> bool {
         self.h.is_some()
     }
@@ -313,6 +318,20 @@ impl PipeServer {
             return unsafe { crate::win::from_wide_ptr(s) };
         }
         "?".to_string()
+    }
+}
+
+impl Drop for PipeServer {
+    fn drop(&mut self) {
+        // Laufende I/O schreibt in `ov` und die Puffer: abbrechen und abwarten, bevor sie freigegeben werden.
+        if self.h.is_some() && self.state != State::Off {
+            let mut n = 0u32;
+            // SAFETY: gueltiges Handle; ov lebt noch.
+            unsafe {
+                CancelIo(self.raw());
+                GetOverlappedResult(self.raw(), &*self.ov, &mut n, 1);
+            }
+        }
     }
 }
 

@@ -20,7 +20,8 @@ const SEC_BUF_CHARS: usize = 16384;
 const NAMES_BUF_CHARS: usize = 8192;
 const MAX_SECTIONS: usize = NAMES_BUF_CHARS / 2;
 
-fn empty_config() -> Box<Config> {
+/// Leere Konfiguration (keine Tunnel, Voreinstellungen).
+pub fn empty_config() -> Box<Config> {
     let mut c = Box::new(Config::zeroed());
     reset_config(&mut c);
     c

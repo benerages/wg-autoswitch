@@ -37,6 +37,10 @@ pub struct Ctx {
 /// Fuehrt die Kommandozeile aus (`args` ohne Programmname) und liefert den Exitcode.
 pub fn run(args: &[String]) -> i32 {
     #[cfg(windows)]
+    if args.first().is_some_and(|a| is(a, "service")) {
+        return crate::service::run();
+    }
+    #[cfg(windows)]
     crate::i18n::set_lang(crate::i18n::lang_for_cli());
     let mut rest: &[String] = args;
     match args.first().map(String::as_str) {

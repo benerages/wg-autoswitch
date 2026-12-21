@@ -22,11 +22,20 @@ struct Mock {
     portal_on: bool,
     portal_err: u32,
     internet: bool,
+    pause_err: u32,
+    pause_until: u64,
 }
 
 struct P(Rc<RefCell<Mock>>);
 
 impl Platform for P {
+    fn arm_pause(&mut self, until_ft: u64) -> u32 {
+        let mut m = self.0.borrow_mut();
+        if m.pause_err == 0 {
+            m.pause_until = until_ft;
+        }
+        m.pause_err
+    }
     fn tunnel_running(&mut self, name: &str) -> bool {
         self.0.borrow().running.contains(&name.to_ascii_lowercase())
     }
@@ -310,4 +319,80 @@ fn guard_apply_error_fails_open_logs_once() {
     assert!(logs(&a).iter().all(|(_, s)| !s.contains("wgas install")), "nur einmal je Fehlerphase");
     assert_eq!(e.guard_event().0, seq);
     assert!(!m.borrow().guard_on);
+}
+
+#[test]
+fn pause_timer_failure_leaves_automation_running() {
+    let (mut e, m) = engine(
+        "leak_protection = strict
+",
+        "pt",
+        "hotel",
+        true,
+    );
+    m.borrow_mut().pause_err = 1450;
+    let a = e.handle(req(ReqKind::Pause("5".into())), &w(1_000, "hotel"));
+    let r = replies(&a);
+    assert!(r.len() == 1 && r[0].starts_with("ERR	") && r[0].contains("1450"), "{r:?}");
+    assert_eq!(e.st.paused_until, 0, "keine Pause ohne Zeitgeber");
+    assert!(m.borrow().guard_on, "Sperre bleibt");
+    assert!(logs(&a).iter().any(|(l, s)| *l == Level::Error && s.contains("1450")));
+    m.borrow_mut().pause_err = 0;
+    let _ = e.handle(req(ReqKind::Pause("5".into())), &w(1_000, "hotel"));
+    assert_eq!(m.borrow().pause_until, e.st.paused_until);
+    assert_ne!(e.st.paused_until, 0);
+}
+
+#[test]
+fn failed_timers_never_leave_filters_without_end() {
+    // Entprellung nicht stellbar: sofort bewerten
+    let (mut e, m) = engine("", "tf1", "office", false);
+    let _ = e.handle(Event::NetChanged, &w(100, "hotel"));
+    assert!(m.borrow().guard_on);
+    // Zeitgrenze der Sperre nicht stellbar: Sperre sofort aufheben
+    let _ = e.handle(Event::TimerFailed(Timer::Guard), &w(110, "hotel"));
+    assert!(!m.borrow().guard_on);
+    let a = e.handle(Event::TimerFailed(Timer::Debounce), &w(120, "hotel"));
+    assert_eq!(applies(&a), vec![Some("wg-home".into())]);
+    // strict, Adapter nicht gefunden und kein Zeitgeber fuer die naechste Suche: ohne Sperre weiter
+    let (mut e, m) = engine(
+        "leak_protection = strict
+",
+        "tf2",
+        "hotel",
+        true,
+    );
+    m.borrow_mut().luid = None;
+    let _ = e.handle(Event::Debounce, &w(5_000, "hotel"));
+    let _ = e.handle(Event::Applied { ok: true, err: 0 }, &w(5_000, "hotel"));
+    let _ = e.handle(Event::TimerFailed(Timer::Guard), &w(5_000, "hotel"));
+    assert!(!m.borrow().guard_on);
+    // Portal-Anmeldung ohne Zeitgeber: beenden
+    let (mut e, m) = engine("", "tf3", "hotel", true);
+    let _ = e.handle(req(ReqKind::PortalStart(String::new())), &w(1_000, "hotel"));
+    let _ = e.handle(Event::Applied { ok: true, err: 0 }, &w(1_000, "hotel"));
+    let _ = e.handle(Event::TimerFailed(Timer::Portal), &w(6_000, "hotel"));
+    let _ = e.handle(Event::Applied { ok: true, err: 0 }, &w(6_000, "hotel"));
+    assert!(!m.borrow().portal_on && !e.portal_active());
+}
+
+#[test]
+fn shutdown_removes_filters_and_logs() {
+    let (mut e, m) = engine(
+        "leak_protection = strict
+",
+        "sd",
+        "hotel",
+        true,
+    );
+    assert!(m.borrow().guard_on);
+    let mut a = Vec::new();
+    e.shutdown(&mut a);
+    assert!(!m.borrow().guard_on);
+    assert_eq!(logs(&a).len(), 1);
+    let _ = e.handle(req(ReqKind::PortalStart(String::new())), &w(1_000, "hotel"));
+    let mut a = Vec::new();
+    e.shutdown(&mut a);
+    assert!(!m.borrow().portal_on && !e.portal_active());
+    assert_eq!(logs(&a).len(), 1);
 }
