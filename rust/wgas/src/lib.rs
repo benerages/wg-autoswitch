@@ -18,8 +18,11 @@ pub mod net;
 #[cfg(windows)]
 pub mod pipe;
 #[cfg(windows)]
+pub mod process;
+#[cfg(windows)]
 pub mod scm;
 pub mod store;
+pub mod tunnelconf;
 #[cfg(windows)]
 pub mod tunnels;
 #[cfg(windows)]

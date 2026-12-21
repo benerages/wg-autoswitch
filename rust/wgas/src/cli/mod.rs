@@ -12,6 +12,8 @@
 mod check;
 #[cfg(windows)]
 pub mod common;
+#[cfg(windows)]
+mod import;
 pub mod out;
 #[cfg(windows)]
 mod pipecmd;
@@ -184,7 +186,9 @@ fn run_admin(ctx: &Ctx, c: &AdminCmdInfo, args: &[String]) -> i32 {
     let rc = match c.id {
         AdminCmd::Reload => check::reload(ctx),
         AdminCmd::SetConfig => setconfig::run(ctx, rest.first().map_or("", String::as_str), rest.len() == 2),
-        AdminCmd::Import | AdminCmd::Remove | AdminCmd::Install | AdminCmd::Uninstall | AdminCmd::Update => {
+        AdminCmd::Import => import::import(ctx, rest),
+        AdminCmd::Remove => import::remove(ctx, rest.first().map_or("", String::as_str), rest.len() == 2),
+        AdminCmd::Install | AdminCmd::Uninstall | AdminCmd::Update => {
             err(t("Ungültiges Argument.\n"));
             2
         }

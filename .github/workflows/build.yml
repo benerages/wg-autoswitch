@@ -132,7 +132,7 @@ jobs:
       # Etappe 2: Rust-wgas.exe gegen die C++-wgas.exe - gleiche Ausgabe und gleicher Exitcode je Aufruf.
       - name: Compare CLI (C++ vs Rust)
         shell: pwsh
-        run: tests/compat/Compare-Cli.ps1 -Cpp build/x64/wgas.exe -Rust build/x64/rust/wgas.exe -Cases tests/compat/cli-basic.txt
+        run: tests/compat/Compare-Cli.ps1 -Cpp build/x64/wgas.exe -Rust build/x64/rust/wgas.exe -Cases tests/compat/cli-basic.txt, tests/compat/cli-admin.txt
 
       - name: Install WiX Toolset
         shell: pwsh
