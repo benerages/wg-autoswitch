@@ -44,19 +44,21 @@ function Wait-Until([scriptblock] $cond, [int] $seconds = 20) {
     [bool](& $cond)
 }
 
-# Rohe Statusantwort des Dienstes (Zeilen, Tab-getrennt)
+# Rohe Statusantwort des Dienstes (Zeilen, Tab-getrennt). CallNamedPipe wie die echten Clients (TransactNamedPipe):
+# Anfrage und Lesen in einem Schritt. Der Dienst trennt gleich nach der Antwort und verwirft dabei Ungelesenes -
+# getrenntes Schreiben und Lesen verloere sie gelegentlich.
+Add-Type -Namespace Wgas -Name Pipe -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern bool CallNamedPipe(string name, byte[] req, int reqLen, byte[] rsp, int rspLen, out int got, int timeoutMs);
+'@
 function Raw-Status {
-    $p = [System.IO.Pipes.NamedPipeClientStream]::new('.', 'WgAutoSwitch', 'InOut')
-    try {
-        $p.Connect(5000)
-        $p.ReadMode = 'Message'
-        $q = [Text.Encoding]::Unicode.GetBytes('status')
-        $p.Write($q, 0, $q.Length)
-        $ms = [IO.MemoryStream]::new()
-        $buf = [byte[]]::new(65536)
-        do { $n = $p.Read($buf, 0, $buf.Length); $ms.Write($buf, 0, $n) } while ($n -gt 0 -and -not $p.IsMessageComplete)
-        [Text.Encoding]::Unicode.GetString($ms.ToArray())
-    } finally { $p.Dispose() }
+    $q = [Text.Encoding]::Unicode.GetBytes('status')
+    $buf = [byte[]]::new(65536)
+    $n = 0
+    if (-not [Wgas.Pipe]::CallNamedPipe('\\.\pipe\WgAutoSwitch', $q, $q.Length, $buf, $buf.Length, [ref]$n, 10000)) {
+        throw "Statusabfrage: Fehler $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+    }
+    [Text.Encoding]::Unicode.GetString($buf, 0, $n)
 }
 function Field([string] $text, [string] $key, [int] $index) {
     $line = $text -split "`n" | Where-Object { $_.StartsWith("$key`t") } | Select-Object -First 1
@@ -141,7 +143,7 @@ try {
 
     # Zustandssignal: genau eines der beiden Ereignisse ist gesetzt, passend zum Zaehler
     $seq = [uint64](Field (Raw-Status) 'SEQ' 1)
-    $ev = foreach ($s in '', '1') { [Threading.EventWaitHandle]::OpenExisting("Global\WgAutoSwitchState$s", 'Synchronize') }
+    $ev = foreach ($s in '', '1') { [Threading.EventWaitHandleAcl]::OpenExisting("Global\WgAutoSwitchState$s", 'Synchronize') }
     $set = @($ev | ForEach-Object { $_.WaitOne(0) })
     Check 'Zustandssignal passt zum Zaehler' ($set[$seq % 2] -and -not $set[($seq + 1) % 2]) "seq=$seq gesetzt=$($set -join ',')"
 
@@ -154,7 +156,7 @@ try {
 
     # Viele Verbindungen nacheinander: der Server bleibt bedienbar
     $bad = 0
-    foreach ($i in 1..100) { if (-not (Raw-Status).StartsWith("V`t2")) { $bad++ } }
+    foreach ($i in 1..100) { try { if (-not (Raw-Status).StartsWith("V`t2")) { $bad++ } } catch { $bad++ } }
     Check '100 Statusabfragen' ($bad -eq 0) "$bad fehlerhaft"
     # Client verbindet und schweigt: nach 5 s ist die Pipe wieder frei
     $mute = [System.IO.Pipes.NamedPipeClientStream]::new('.', 'WgAutoSwitch', 'InOut')
