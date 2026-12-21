@@ -30,3 +30,6 @@ __pycache__/
 # CI-Testpakete und -Protokolle (.github/workflows/build.yml, packaging/msi/Test-Msi.ps1)
 test-msi/
 msi-logs/
+
+# Rust-Build (build.cmd: rust\target\static, rust\target\dynamic)
+rust/target/

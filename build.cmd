@@ -19,7 +19,14 @@ cd /d "%~dp0"
 set "HOSTARCH=x64"
 rem Systembibliotheken fuer wgas.exe/common.cpp - auch fuer die Tests, damit beide Listen nicht auseinanderlaufen.
 set "SYSLIBS=iphlpapi.lib wlanapi.lib advapi32.lib user32.lib crypt32.lib bcrypt.lib shlwapi.lib"
+rem Rust-Bibliothek wgas-core (rust\): Systembibliotheken laut "cargo rustc -- --print native-static-libs".
+set "RUSTLIBS=kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib"
 if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "HOSTARCH=arm64"
+set "HOSTTRIPLE=x86_64-pc-windows-msvc"
+if /i "%HOSTARCH%"=="arm64" set "HOSTTRIPLE=aarch64-pc-windows-msvc"
+rem Groessenbudget (+50 %% gegenueber 1.9.1, siehe docs\superpowers\specs\2026-12-21-rust-migration-design.md)
+set "MAXWGAS=506000"
+set "MAXGUI=572000"
 
 rem --- Gemeinsame Compileroptionen fuer Release, Tests, Analyse und Fuzzing: Sprache, Warnungen, Haertung und
 rem Defines sind ueberall gleich, damit die Tests den Code so pruefen, wie er ausgeliefert wird (z. B. ohne
@@ -37,6 +44,9 @@ set "ARCH=arm64"
 if /i "%~1"=="x64" set "ARCH=x64"
 
 call :vsenv %ARCH% || exit /b 1
+set "TRIPLE=aarch64-pc-windows-msvc"
+if /i "%ARCH%"=="x64" set "TRIPLE=x86_64-pc-windows-msvc"
+call :rustlib %TRIPLE% static || goto :fail
 
 set "OUT=build\%ARCH%"
 if defined WGAS_TEST_KEY_DIR (
@@ -63,7 +73,9 @@ rem /Qspectre nur auf Wunsch: braucht keine Spectre-Bibliotheken, ist fuer ARM64
 if defined WGAS_SPECTRE set "CFLAGS=%CFLAGS% /Qspectre"
 if defined WGAS_TEST_KEY_DIR set "CFLAGS=%CFLAGS% /DWGAS_TEST_RELEASE_KEY /I "%WGAS_TEST_KEY_DIR%""
 set "LFLAGS=/LTCG /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /guard:cf /MANIFEST:EMBED"
-set "LIBS=/NODEFAULTLIB:libucrt.lib ucrt.lib %SYSLIBS%"
+rem Linkerwarnungen sind Fehler (z. B. LNK4098: Rust und C++ mit verschiedener C-Laufzeit).
+if not defined WGAS_NOWX set "LFLAGS=%LFLAGS% /WX"
+set "LIBS=/NODEFAULTLIB:libucrt.lib ucrt.lib %SYSLIBS% "%RUSTLIB%" %RUSTLIBS%"
 if /i "%ARCH%"=="x64" set "LFLAGS=%LFLAGS% /CETCOMPAT"
 
 rem Dienst + CLI
@@ -78,6 +90,36 @@ if defined WGAS_SIGN_THUMB (
 
 echo.
 for %%F in ("%OUT%\wgas.exe" "%OUT%\wgas-gui.exe") do echo OK: %%~fF - %%~zF Bytes
+call :sizecheck "%OUT%\wgas.exe" %MAXWGAS% || goto :fail
+call :sizecheck "%OUT%\wgas-gui.exe" %MAXGUI% || goto :fail
+exit /b 0
+
+:sizecheck
+if %~z1 GTR %~2 (
+  echo %~nx1 ist %~z1 Bytes gross, erlaubt sind hoechstens %~2 Bytes ^(Groessenbudget, siehe build.cmd^).
+  exit /b 1
+)
+exit /b 0
+
+rem --- Rust-Bibliothek wgas-core bauen: %1 = Ziel-Triple, %2 = static (C-Laufzeit statisch wie /MT, Release
+rem und Tests) oder dynamic (wie /MD: AddressSanitizer, Fuzzing). Ergebnis: RUSTLIB = Pfad der .lib.
+rem Jede Variante hat ihren eigenen Zielordner, damit sich die Builds nicht gegenseitig verdraengen.
+:rustlib
+where cargo >nul 2>nul || if exist "%USERPROFILE%\.cargo\bin\cargo.exe" set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+where cargo >nul 2>nul || (
+  echo cargo nicht gefunden. Bitte Rust installieren: https://rustup.rs ^(Version siehe rust\rust-toolchain.toml^).
+  exit /b 1
+)
+if /i "%~2"=="static" (set "RUSTFLAGS=-C target-feature=+crt-static") else (set "RUSTFLAGS=-C target-feature=-crt-static")
+set "CARGO_TARGET_DIR=target\%~2"
+pushd rust || exit /b 1
+cargo build --release --locked -p wgas-core --target %~1
+set "RUSTRC=%ERRORLEVEL%"
+popd
+set "RUSTFLAGS="
+set "CARGO_TARGET_DIR="
+if not "%RUSTRC%"=="0" exit /b 1
+set "RUSTLIB=rust\target\%~2\%~1\release\wgas_core.lib"
 exit /b 0
 
 :test
@@ -87,6 +129,10 @@ rem Release-Optionen (BASEFLAGS) plus /O1 wie im Release: manche Fehler (z. B. u
 rem das der Optimierer ausnutzt) zeigen sich erst optimiert. Laufzeit /MT ist die Voreinstellung von cl.
 set "TFLAGS=%BASEFLAGS% /O1"
 set "TLINK=/NOLOGO"
+set "RUSTCRT=static"
+if /i "%~2"=="asan" set "RUSTCRT=dynamic"
+call :rustlib %HOSTTRIPLE% %RUSTCRT% || goto :fail
+set "TRUST="%RUSTLIB%" %RUSTLIBS%"
 if /i not "%~2"=="asan" goto :test_build
 rem AddressSanitizer (MSVC: nur x64/x86). Laufzeit-DLL clang_rt.asan_dynamic-x86_64.dll liegt neben cl.exe;
 rem der Ordner wird ausdruecklich vorn in PATH gesetzt, damit die Tests sie sicher finden.
@@ -106,9 +152,9 @@ if not exist "%TOUT%" mkdir "%TOUT%"
 rem Alle Quelldateien fuer die Pruefung, ob jeder T(L"...")-Schluessel in src\i18n_table.h steht
 set "I18N_SRCS="
 for %%F in (src\*.cpp src\*.h) do call :addsrc "%%F"
-cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_decide.exe tests\test_decide.cpp /link %TLINK% || goto :fail
+cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_decide.exe tests\test_decide.cpp /link %TLINK% %TRUST% || goto :fail
 cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_i18n.exe tests\test_i18n.cpp /link %TLINK% || goto :fail
-cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_parsers.exe tests\test_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link %TLINK% %SYSLIBS% winhttp.lib shell32.lib ole32.lib || goto :fail
+cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_parsers.exe tests\test_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link %TLINK% %SYSLIBS% winhttp.lib shell32.lib ole32.lib %TRUST% || goto :fail
 %TOUT%\test_decide.exe || goto :fail
 %TOUT%\test_i18n.exe %I18N_SRCS% || goto :fail
 %TOUT%\test_parsers.exe || goto :fail
@@ -162,12 +208,13 @@ if /i not "%HOSTARCH%"=="x64" (
   exit /b 1
 )
 call :vsenv x64 || exit /b 1
+call :rustlib x86_64-pc-windows-msvc dynamic || goto :fail
 set "FOUT=build\fuzz"
 if not exist "%FOUT%\corpus" mkdir "%FOUT%\corpus"
 set "FUZZSECS=60"
 if not "%~2"=="" set "FUZZSECS=%~2"
 set "PATH=%VCToolsInstallDir%bin\Hostx64\x64;%PATH%"
-cl %BASEFLAGS% /fsanitize=address /fsanitize=fuzzer /Zi /Od /MD /Fd%FOUT%\ /Fo%FOUT%\ /Fe%FOUT%\fuzz_parsers.exe tests\fuzz_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link /NOLOGO /INCREMENTAL:NO %SYSLIBS% winhttp.lib shell32.lib ole32.lib || goto :fail
+cl %BASEFLAGS% /fsanitize=address /fsanitize=fuzzer /Zi /Od /MD /Fd%FOUT%\ /Fo%FOUT%\ /Fe%FOUT%\fuzz_parsers.exe tests\fuzz_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link /NOLOGO /INCREMENTAL:NO %SYSLIBS% winhttp.lib shell32.lib ole32.lib "%RUSTLIB%" %RUSTLIBS% || goto :fail
 set "ASAN_OPTIONS=windows_hook_rtl_allocators=true"
 %FOUT%\fuzz_parsers.exe -max_total_time=%FUZZSECS% -timeout=10 -artifact_prefix=%FOUT%\ %FOUT%\corpus tests\fuzz_corpus || goto :fail
 exit /b 0

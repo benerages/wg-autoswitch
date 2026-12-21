@@ -59,6 +59,28 @@ jobs:
           }
           "version=$v" >> $env:GITHUB_OUTPUT
 
+      # Rust (wgas-core): Version und Zielplattformen stehen in rust/rust-toolchain.toml.
+      - name: Set up Rust
+        shell: pwsh
+        working-directory: rust
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - name: Rust tests and lint
+        shell: pwsh
+        working-directory: rust
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { throw 'cargo fmt --check' }
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'cargo clippy' }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test' }
+
       # Enthaelt die Pruefung, dass jeder T(L"...")-Schluessel aus src/ in src/i18n_table.h steht.
       - name: Unit tests
         shell: cmd
@@ -259,6 +281,30 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # Rust (wgas-core); falls das Runner-Image kein rustup hat: offizieller Installer, Pruefsumme verglichen.
+      - name: Set up Rust
+        shell: pwsh
+        working-directory: rust
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $url = 'https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe'
+            $exe = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest $url -OutFile $exe
+            Invoke-WebRequest "$url.sha256" -OutFile "$exe.sha256"
+            $want = ((Get-Content -Raw "$exe.sha256").Trim() -split '\s+')[0].ToLower()
+            $have = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+            if ($want -ne $have) { throw "rustup-init: Pruefsumme passt nicht ($have, erwartet $want)" }
+            & $exe -y --default-toolchain none --no-modify-path
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init fehlgeschlagen ($LASTEXITCODE)" }
+            "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          }
+          rustup toolchain install
+          rustc --version
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test' }
+
       # Unit-Tests auch nativ auf ARM64 (Release-Programme fuer ARM64 laufen sonst nirgends ungeprueft).
       - name: Unit tests (ARM64)
         shell: cmd
@@ -295,13 +341,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # wgas-core fuer Linux (wchar_t = 32 Bit; die Rust-Seite rechnet dann ebenfalls mit 32-Bit-Zeichen).
+      - name: Rust (wgas-core) tests and library
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          cargo test --locked
+          cargo build --locked --release -p wgas-core
+
       - name: Unit tests (GCC, ASan + UBSan)
         run: |
           set -euo pipefail
           flags="-std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror"
           out="$RUNNER_TEMP/tests"
           mkdir -p "$out"
-          g++ $flags -o "$out/test_decide" tests/test_decide.cpp
+          g++ $flags -o "$out/test_decide" tests/test_decide.cpp rust/target/release/libwgas_core.a -lpthread -ldl -lm
           g++ $flags -o "$out/test_i18n" tests/test_i18n.cpp
           "$out/test_decide"
           "$out/test_i18n" src/*.cpp src/*.h
