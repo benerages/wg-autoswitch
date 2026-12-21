@@ -296,16 +296,19 @@ fn check(ok: i32) -> Result<(), u32> {
     if ok != 0 { Ok(()) } else { Err(last_error()) }
 }
 
-/// `StopAndWait`: anhalten und auf STOPPED warten (auch wenn schon jemand anderes anhaelt).
-pub fn stop_and_wait(svc: &Scm, timeout_ms: u32) -> Result<(), u32> {
+/// Stopp anfordern. `Ok`: angenommen, schon im Gang oder der Dienst steht bereits.
+pub fn request_stop(svc: &Scm) -> Result<(), u32> {
     // SAFETY: mit Nullen gueltig.
     let mut ss: SERVICE_STATUS = unsafe { std::mem::zeroed() };
     // SAFETY: ss beschreibbar.
     match check(unsafe { ControlService(svc.raw(), SERVICE_CONTROL_STOP, &mut ss) }) {
-        Err(ERROR_SERVICE_NOT_ACTIVE) => return Ok(()),
-        Err(e) if e != ERROR_SERVICE_CANNOT_ACCEPT_CTRL => return Err(e),
-        _ => {}
+        Err(ERROR_SERVICE_NOT_ACTIVE | ERROR_SERVICE_CANNOT_ACCEPT_CTRL) => Ok(()),
+        r => r,
     }
+}
+
+/// `WaitStopped`: bis `timeout_ms` auf STOPPED warten.
+pub fn wait_stopped(svc: &Scm, timeout_ms: u32) -> Result<(), u32> {
     let mut waited = 0u32;
     loop {
         let Some(ss) = service_status(svc) else { return Err(last_error()) };
@@ -319,6 +322,12 @@ pub fn stop_and_wait(svc: &Scm, timeout_ms: u32) -> Result<(), u32> {
         unsafe { Sleep(100) };
         waited = waited.saturating_add(100);
     }
+}
+
+/// `StopAndWait`: anhalten und auf STOPPED warten (auch wenn schon jemand anderes anhaelt).
+pub fn stop_and_wait(svc: &Scm, timeout_ms: u32) -> Result<(), u32> {
+    request_stop(svc)?;
+    wait_stopped(svc, timeout_ms)
 }
 
 pub fn start_service(svc: &Scm) -> Result<(), u32> {

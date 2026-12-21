@@ -230,10 +230,6 @@ fn find_admin_cmd(args: &[String]) -> Option<&'static AdminCmdInfo> {
     {
         return None;
     }
-    // update entsteht in Task 15; bis dahin Hilfetext wie ein unbekannter Befehl.
-    if c.id == AdminCmd::Update {
-        return None;
-    }
     Some(c)
 }
 
@@ -256,10 +252,7 @@ fn run_admin(ctx: &Ctx, c: &AdminCmdInfo, args: &[String]) -> i32 {
         AdminCmd::Remove => import::remove(ctx, rest.first().map_or("", String::as_str), rest.len() == 2),
         AdminCmd::Install => install::run(ctx),
         AdminCmd::Uninstall => uninstall::run(ctx, uninstall::Flags::parse(rest)),
-        AdminCmd::Update => {
-            err(t("Ungültiges Argument.\n"));
-            2
-        }
+        AdminCmd::Update => crate::update::run(ctx, rest.first().map_or("", String::as_str)),
     };
     drop(lock);
     if c.audit {

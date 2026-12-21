@@ -1,4 +1,4 @@
-//! Duenne Huelle um Windows CNG (bcrypt.dll): Zufall, PBKDF2, AES-256-GCM, AES-256-ECB, HMAC-SHA1. Eigene Kryptografie
+//! Duenne Huelle um Windows CNG (bcrypt.dll): Zufall, PBKDF2, AES-256-GCM, AES-256-ECB, HMAC-SHA1, SHA-256, ECDSA P-256. Eigene Kryptografie
 //! gibt es hier nicht.
 #![deny(
     clippy::indexing_slicing,
@@ -11,9 +11,12 @@
 use windows_sys::Win32::Foundation::{NTSTATUS, STATUS_AUTH_TAG_MISMATCH, STATUS_UNSUCCESSFUL};
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_AES_ECB_ALG_HANDLE, BCRYPT_AES_GCM_ALG_HANDLE, BCRYPT_ALG_HANDLE, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
-    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_HMAC_SHA1_ALG_HANDLE, BCRYPT_HMAC_SHA256_ALG_HANDLE,
-    BCRYPT_KEY_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptDecrypt, BCryptDeriveKeyPBKDF2, BCryptDestroyKey,
-    BCryptEncrypt, BCryptGenRandom, BCryptGenerateSymmetricKey, BCryptHash,
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_ECCKEY_BLOB, BCRYPT_ECCPUBLIC_BLOB,
+    BCRYPT_ECDSA_P256_ALG_HANDLE, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, BCRYPT_HASH_HANDLE, BCRYPT_HMAC_SHA1_ALG_HANDLE,
+    BCRYPT_HMAC_SHA256_ALG_HANDLE, BCRYPT_KEY_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    BCryptCreateHash, BCryptDecrypt, BCryptDeriveKeyPBKDF2, BCryptDestroyHash, BCryptDestroyKey, BCryptEncrypt,
+    BCryptFinishHash, BCryptGenRandom, BCryptGenerateSymmetricKey, BCryptHash, BCryptHashData, BCryptImportKeyPair,
+    BCryptVerifySignature,
 };
 
 /// Fehler eines CNG-Aufrufs.
@@ -145,4 +148,87 @@ pub fn hmac_sha1(key: &[u8], data: &[u8]) -> Result<[u8; 20], CngError> {
         BCryptHash(BCRYPT_HMAC_SHA1_ALG_HANDLE, key.as_ptr(), kn, data.as_ptr(), dn, out.as_mut_ptr(), 20)
     })?;
     Ok(out)
+}
+
+/// Laufende SHA-256-Berechnung.
+struct Sha256(BCRYPT_HASH_HANDLE);
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        // SAFETY: eigenes Handle.
+        unsafe { BCryptDestroyHash(self.0) };
+    }
+}
+
+impl Sha256 {
+    fn new() -> Result<Sha256, CngError> {
+        let mut h: BCRYPT_HASH_HANDLE = std::ptr::null_mut();
+        // SAFETY: Hash-Objekt verwaltet Windows; kein Schluessel.
+        check(unsafe {
+            BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut h, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0)
+        })?;
+        Ok(Sha256(h))
+    }
+
+    fn update(&mut self, data: &[u8]) -> Result<(), CngError> {
+        let n = len32(data.len())?;
+        // SAFETY: data fasst n Bytes.
+        check(unsafe { BCryptHashData(self.0, data.as_ptr(), n, 0) })
+    }
+
+    fn finish(self) -> Result<[u8; 32], CngError> {
+        let mut out = [0u8; 32];
+        // SAFETY: out fasst 32 Bytes (SHA-256).
+        check(unsafe { BCryptFinishHash(self.0, out.as_mut_ptr(), 32, 0) })?;
+        Ok(out)
+    }
+}
+
+/// `Sha256File`: Pruefsumme einer Datei, 64 Hex-Zeichen klein; `None`, wenn sie nicht ganz lesbar ist.
+pub fn sha256_file(path: &str) -> Option<String> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    // nur Lesen freigeben: waehrend der Pruefung schreibt niemand
+    let mut f = std::fs::OpenOptions::new().read(true).share_mode(1).open(path).ok()?;
+    let mut hash = Sha256::new().ok()?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf).ok()? {
+            0 => break,
+            n => hash.update(buf.get(..n)?).ok()?,
+        }
+    }
+    Some(hash.finish().ok()?.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// `VerifyEcdsaP256`: ECDSA P-256 mit SHA-256. `key`: X||Y, `sig`: r||s (je 32 Byte, big endian). Jeder Fehler
+/// zaehlt als ungueltig.
+pub fn verify_ecdsa_p256(key: &[u8; 64], data: &[u8], sig: &[u8]) -> bool {
+    let verify = || -> Result<(), CngError> {
+        let sig: &[u8; 64] = sig.try_into().map_err(|_| CngError::Failed(STATUS_UNSUCCESSFUL))?;
+        let mut hash = Sha256::new()?;
+        hash.update(data)?;
+        let digest = hash.finish()?;
+        // BCRYPT_ECCKEY_BLOB, dahinter X und Y
+        let head = BCRYPT_ECCKEY_BLOB { dwMagic: BCRYPT_ECDSA_PUBLIC_P256_MAGIC, cbKey: 32 };
+        let blob = [&head.dwMagic.to_le_bytes()[..], &head.cbKey.to_le_bytes(), key].concat();
+        let n = len32(blob.len())?;
+        let mut h: BCRYPT_KEY_HANDLE = std::ptr::null_mut();
+        // SAFETY: blob fasst n Bytes und beginnt mit dem Kopf (zwei u32).
+        check(unsafe {
+            BCryptImportKeyPair(
+                BCRYPT_ECDSA_P256_ALG_HANDLE,
+                std::ptr::null_mut(),
+                BCRYPT_ECCPUBLIC_BLOB,
+                &mut h,
+                blob.as_ptr(),
+                n,
+                0,
+            )
+        })?;
+        let k = Key(h);
+        // SAFETY: digest fasst 32, sig 64 Bytes; keine Polsterung bei ECDSA.
+        check(unsafe { BCryptVerifySignature(k.0, std::ptr::null(), digest.as_ptr(), 32, sig.as_ptr(), 64, 0) })
+    };
+    verify().is_ok()
 }

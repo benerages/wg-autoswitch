@@ -31,6 +31,8 @@ pub mod tunnelconf;
 #[cfg(windows)]
 pub mod tunnels;
 #[cfg(windows)]
+pub mod update;
+#[cfg(windows)]
 pub mod wfp;
 #[cfg(windows)]
 pub mod win;

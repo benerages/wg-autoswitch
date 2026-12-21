@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "build_rs/i18n_parse.rs"]
 mod i18n_parse;
+#[path = "build_rs/keys.rs"]
+mod keys;
 #[path = "build_rs/res.rs"]
 mod res;
 
@@ -27,6 +29,31 @@ fn generate_translations() {
     fs::write(dest, out).expect("i18n_gen.rs schreiben");
 }
 
+/// Release-Schluessel aus src/release_key.h (einzige Quelle). Nur fuer den CI-Test des In-App-Updates: mit
+/// WGAS_TEST_KEY_DIR ersetzt release_key_test.h (Wegwerfschluessel) sie, wie bei der C++-Version (build.cmd). Solche
+/// Programme werden nie ausgeliefert.
+fn generate_keys() {
+    println!("cargo:rerun-if-env-changed=WGAS_TEST_KEY_DIR");
+    println!("cargo:rerun-if-changed=build_rs/keys.rs");
+    let path = match env::var("WGAS_TEST_KEY_DIR").ok().filter(|d| !d.is_empty()) {
+        Some(dir) => {
+            assert!(Path::new(&dir).is_absolute(), "WGAS_TEST_KEY_DIR: voller Pfad noetig");
+            println!("cargo:warning=Testbuild mit Wegwerf-Release-Schluessel aus {dir}");
+            Path::new(&dir).join("release_key_test.h")
+        }
+        None => PathBuf::from("../../src/release_key.h"),
+    };
+    println!("cargo:rerun-if-changed={}", path.display());
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let keys = keys::parse_keys(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let out = format!(
+        "/// Oeffentliche Release-Schluessel (X||Y), erzeugt von build.rs.\npub static RELEASE_KEYS: [[u8; 64]; {}] = {keys:?};\n",
+        keys.len()
+    );
+    let dest = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("keys_gen.rs");
+    fs::write(dest, out).expect("keys_gen.rs schreiben");
+}
+
 fn main() {
     let version_h = Path::new("../../src/version.h");
     println!("cargo:rerun-if-changed={}", version_h.display());
@@ -39,6 +66,7 @@ fn main() {
     println!("cargo:rustc-env=WGAS_VERSION={version}");
 
     generate_translations();
+    generate_keys();
 
     // Ressourcen: build.cmd setzt WGAS_RES (Pfad der .res) und WGAS_REQUIRE_RES=1; cargo test/clippy laufen ohne.
     println!("cargo:rerun-if-env-changed=WGAS_RES");
