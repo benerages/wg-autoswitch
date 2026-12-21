@@ -41,9 +41,13 @@ $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIde
 # Einfuegetexte der Eintraege der Quelle WgAutoSwitch im Zeitfenster [from, to) (aelteste zuerst).
 function Get-AuditTexts([datetime] $from, [datetime] $to) {
     if (-not $elevated) { return @() }
-    $ev = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'WgAutoSwitch'; StartTime = $from } `
-        -ErrorAction SilentlyContinue
-    @($ev | Where-Object { $_.TimeCreated -lt $to } | Sort-Object RecordId | ForEach-Object { $_.Properties[0].Value })
+    # Nicht ueber ProviderName filtern: ist die Quelle nicht registriert (Dienst nie installiert), bricht
+    # Get-WinEvent mit "The parameter is incorrect" ab. Keine Eintraege im Fenster ist ebenfalls ein Fehler.
+    $ev = try {
+        Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $from } -ErrorAction Stop
+    } catch { @() }
+    @($ev | Where-Object { $_.ProviderName -eq 'WgAutoSwitch' -and $_.TimeCreated -lt $to } | Sort-Object RecordId |
+        ForEach-Object { $_.Properties[0].Value })
 }
 
 $diffs = 0
