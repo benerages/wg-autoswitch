@@ -1825,9 +1825,10 @@ constexpr DWORD kZipExtraBytes  = 11;                                // AES-Extr
 constexpr int   kZipMaxName     = 255;
 constexpr unsigned kZipMethodAes = 99, kZipVersion = 51, kZipFlagEncrypted = 1;
 
-// Name: druckbares ASCII ohne Pfad- und Laufwerksteile, nicht mit "." beginnend.
+// Name: druckbares ASCII ohne Pfad- und Laufwerksteile, nicht "." oder "..". Ein Punkt am Anfang ist erlaubt
+// (WireGuard-Tunnelnamen duerfen so beginnen); ohne "/", "\" und ":" fuehrt kein Name aus dem Zielordner.
 bool ZipNameOk(const wchar_t* s) {
-    if (!s || !s[0] || s[0] == L'.') return false;
+    if (!s || !s[0] || StrEq(s, L".") || StrEq(s, L"..")) return false;
     int n = 0;
     for (; s[n]; ++n) {
         const wchar_t c = s[n];
@@ -1937,6 +1938,11 @@ bool ZipAesBuild(const ZipFileIn* files, int n, const BYTE* pw, DWORD pwLen, BYT
             SetLastError(ERROR_INVALID_PARAMETER);
             return false;
         }
+        for (int j = 0; j < i; ++j)   // doppelte Namen (Windows unterscheidet Gross/Klein nicht)
+            if (StrIEq(files[i].name, files[j].name)) {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return false;
+            }
         const ULONGLONG nl = static_cast<ULONGLONG>(StrLen(files[i].name));
         total += kZipLocalHead + kZipCentralHead + 2 * (nl + kZipExtraBytes) + kZipOverhead + files[i].len;
     }
@@ -2014,16 +2020,20 @@ bool ZipAesBuild(const ZipFileIn* files, int n, const BYTE* pw, DWORD pwLen, BYT
 
 bool ZipAesVerify(const BYTE* zip, DWORD zipLen, const ZipFileIn* files, int n, const BYTE* pw, DWORD pwLen) {
     auto bad = [](DWORD e) { SetLastError(e); return false; };
-    if (!zip || !files || n <= 0 || n > static_cast<int>(kZipAesMaxFiles)) return bad(ERROR_INVALID_DATA);
+    if (!zip || !files || n <= 0 || n > static_cast<int>(kZipAesMaxFiles) || !ZipAesPasswordOk(pw, pwLen))
+        return bad(ERROR_INVALID_DATA);
+    DWORD offsets[kZipAesMaxFiles];
     DWORD p = 0;
     for (int i = 0; i < n; ++i) {
         const ZipFileIn& f = files[i];
-        const DWORD nl = f.name ? static_cast<DWORD>(StrLen(f.name)) : 0;
-        if (!f.data || zipLen - p < kZipLocalHead || p > zipLen) return bad(ERROR_INVALID_DATA);
+        if (!ZipNameOk(f.name) || !f.data || f.len == 0 || f.len > kMaxTunnelBytes) return bad(ERROR_INVALID_DATA);
+        const DWORD nl = static_cast<DWORD>(StrLen(f.name));
+        if (p > zipLen || zipLen - p < kZipLocalHead) return bad(ERROR_INVALID_DATA);
+        offsets[i] = p;
         const BYTE* h = zip + p;
-        if (GetU32(h) != 0x04034b50 || GetU16(h + 8) != kZipMethodAes || (GetU16(h + 6) & kZipFlagEncrypted) == 0 ||
-            GetU32(h + 18) != f.len + kZipOverhead || GetU32(h + 22) != f.len || GetU16(h + 26) != nl ||
-            GetU16(h + 28) != kZipExtraBytes)
+        if (GetU32(h) != 0x04034b50 || GetU16(h + 4) != kZipVersion || GetU16(h + 8) != kZipMethodAes ||
+            (GetU16(h + 6) & kZipFlagEncrypted) == 0 || GetU32(h + 14) != 0 || GetU32(h + 18) != f.len + kZipOverhead ||
+            GetU32(h + 22) != f.len || GetU16(h + 26) != nl || GetU16(h + 28) != kZipExtraBytes)
             return bad(ERROR_INVALID_DATA);
         const ULONGLONG need = static_cast<ULONGLONG>(kZipLocalHead) + nl + kZipExtraBytes + kZipOverhead + f.len;
         if (need > zipLen - p) return bad(ERROR_INVALID_DATA);
@@ -2036,7 +2046,10 @@ bool ZipAesVerify(const BYTE* zip, DWORD zipLen, const ZipFileIn* files, int n, 
         const BYTE* salt = ex + kZipExtraBytes;
         const BYTE* enc = salt + kZipAesSaltBytes + 2;
         BYTE keys[kZipDerivBytes], mac[kZipMacBytes];
-        if (!ZipDerive(pw, pwLen, salt, keys)) return bad(ERROR_INVALID_DATA);
+        if (!ZipDerive(pw, pwLen, salt, keys)) {
+            SecureZeroMemory(keys, sizeof keys);
+            return bad(ERROR_INVALID_DATA);
+        }
         DWORD err = NO_ERROR;
         if (memcmp(keys + 2 * kZipKeyBytes, salt + kZipAesSaltBytes, 2) != 0) err = ERROR_INVALID_PASSWORD;
         else if (!ZipMac(keys + kZipKeyBytes, enc, f.len, mac) || memcmp(mac, enc + f.len, kZipMacBytes) != 0) err = ERROR_INVALID_DATA;
@@ -2049,10 +2062,25 @@ bool ZipAesVerify(const BYTE* zip, DWORD zipLen, const ZipFileIn* files, int n, 
         if (err != NO_ERROR) return bad(err);
         p += static_cast<DWORD>(need);
     }
-    // Zentrales Verzeichnis und Ende: Anzahl und Lage muessen stimmen.
-    if (zipLen - p < kZipEndRecord || p > zipLen) return bad(ERROR_INVALID_DATA);
+    // Zentrales Verzeichnis: je Eintrag dieselben Angaben, derselbe Name und dasselbe Extrafeld wie im lokalen Kopf,
+    // keine Kommentare/Attribute, Offset auf den lokalen Kopf. Entpackprogramme lesen zuerst dieses Verzeichnis.
+    const DWORD central = p;
+    for (int i = 0; i < n; ++i) {
+        const DWORD nl = static_cast<DWORD>(StrLen(files[i].name));
+        if (p > zipLen || zipLen - p < kZipCentralHead + nl + kZipExtraBytes) return bad(ERROR_INVALID_DATA);
+        const BYTE* c = zip + p;
+        const BYTE* h = zip + offsets[i];
+        static const BYTE kZero[10] = {};
+        if (GetU32(c) != 0x02014b50 || memcmp(c + 6, h + 4, 26) != 0 || memcmp(c + 32, kZero, sizeof kZero) != 0 ||
+            GetU32(c + 42) != offsets[i] || memcmp(c + kZipCentralHead, h + kZipLocalHead, nl + kZipExtraBytes) != 0)
+            return bad(ERROR_INVALID_DATA);
+        p += kZipCentralHead + nl + kZipExtraBytes;
+    }
+    // Ende: Anzahl und Lage muessen stimmen, kein Kommentar, ein Datentraeger.
+    if (p > zipLen || zipLen - p != kZipEndRecord) return bad(ERROR_INVALID_DATA);
+    p = central;
     const BYTE* end = zip + zipLen - kZipEndRecord;
-    if (GetU32(end) != 0x06054b50 || GetU16(end + 8) != static_cast<unsigned>(n) || GetU16(end + 10) != static_cast<unsigned>(n) ||
+    if (GetU32(end) != 0x06054b50 || GetU16(end + 4) != 0 || GetU16(end + 6) != 0 || GetU16(end + 8) != static_cast<unsigned>(n) || GetU16(end + 10) != static_cast<unsigned>(n) ||
         GetU32(end + 16) != p || static_cast<ULONGLONG>(p) + GetU32(end + 12) + kZipEndRecord != zipLen || GetU16(end + 20) != 0)
         return bad(ERROR_INVALID_DATA);
     return true;

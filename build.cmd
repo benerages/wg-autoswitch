@@ -134,6 +134,7 @@ if exist build\zip-interop\out rmdir /s /q build\zip-interop\out
 )
 fc /b build\zip-interop\out\wg-home.conf build\zip-interop\expected-wg-home.conf >nul || exit /b 1
 fc /b build\zip-interop\out\wg-office.conf build\zip-interop\expected-wg-office.conf >nul || exit /b 1
+fc /b build\zip-interop\out\wg-big.conf build\zip-interop\expected-wg-big.conf >nul || exit /b 1
 "%SEVENZIP%" t -pfalsch build\zip-interop\tunnels.zip >nul 2>nul && (
   echo 7-Zip hat den ZIP-Export mit falschem Passwort angenommen.
   exit /b 1

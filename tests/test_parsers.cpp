@@ -1446,6 +1446,18 @@ static void TestZipAes() {
     SetLastError(0);
     CHECK(!ZipAesVerify(z, zl, files, 2, Bytes(kPw), PwLen(kPw)) && GetLastError() == ERROR_INVALID_PASSWORD);
     CHECK(!ZipAesVerify(z, zl, files, 1, Bytes(kZipPw), PwLen(kZipPw)));   // Anzahl stimmt nicht
+    CHECK(!ZipAesVerify(z, zl, files, 2, nullptr, 8));                     // kein Passwort
+    // Zentrales Verzeichnis wird mitgeprueft: Name, Offset und Extrafeld je Eintrag
+    const DWORD cd = U32At(z + zl - 6);
+    CHECK(cd < zl && U32At(z + cd) == 0x02014b50u);
+    const DWORD cdChecks[] = { cd + 46, cd + 42, cd + 46 + 12, cd + 16 };   // Name, Offset, Extrafeld, CRC
+    for (DWORD off : cdChecks) {
+        z[off] ^= 1;
+        SetLastError(0);
+        CHECK(!ZipAesVerify(z, zl, files, 2, Bytes(kZipPw), PwLen(kZipPw)) && GetLastError() == ERROR_INVALID_DATA);
+        z[off] ^= 1;
+    }
+    CHECK(ZipAesVerify(z, zl, files, 2, Bytes(kZipPw), PwLen(kZipPw)));
     z[53 + kZipAesSaltBytes + 2 + 5] ^= 1;
     SetLastError(0);
     CHECK(!ZipAesVerify(z, zl, files, 2, Bytes(kZipPw), PwLen(kZipPw)) && GetLastError() == ERROR_INVALID_DATA);
@@ -1473,9 +1485,24 @@ static void TestZipAes() {
     CHECK(!ZipAesBuild(noData, 1, Bytes(kZipPw), PwLen(kZipPw), a, al) && !a);
     CHECK(!ZipAesBuild(files, 2, Bytes(kZipPw), 0, a, al) && !a);
     CHECK(!ZipAesBuild(files, 0, Bytes(kZipPw), PwLen(kZipPw), a, al) && !a);
+    // Tunnelnamen duerfen mit "." beginnen (WireGuard erlaubt das); "." und ".." und doppelte Namen nicht.
+    const ZipFileIn dotName[] = { { L".home.conf", Bytes(kTun1), l1 } };
+    const ZipFileIn dot1[] = { { L".", Bytes(kTun1), l1 } };
+    const ZipFileIn dot2[] = { { L"..", Bytes(kTun1), l1 } };
+    const ZipFileIn dup[] = { { L"wg-home.conf", Bytes(kTun1), l1 }, { L"WG-Home.conf", Bytes(kTun2), l2 } };
+    CHECK(ZipAesBuild(dotName, 1, Bytes(kZipPw), PwLen(kZipPw), a, al) && ZipAesVerify(a, al, dotName, 1, Bytes(kZipPw), PwLen(kZipPw)));
+    BackupFreeBytes(a, al);
+    CHECK(!ZipAesBuild(dot1, 1, Bytes(kZipPw), PwLen(kZipPw), a, al) && !a);
+    CHECK(!ZipAesBuild(dot2, 1, Bytes(kZipPw), PwLen(kZipPw), a, al) && !a);
+    CHECK(!ZipAesBuild(dup, 2, Bytes(kZipPw), PwLen(kZipPw), a, al) && !a);
     // Gegenprobe mit 7-Zip (build.cmd test): Archiv plus erwartete Inhalte nach build\zip-interop\.
+    // Die dritte Datei ist laenger als 4096 Byte: der AES-Zaehler laeuft ueber das erste Byte hinaus.
+    static BYTE big[5000];
+    for (DWORD i = 0; i < sizeof big; ++i) big[i] = static_cast<BYTE>(i % 61 == 60 ? '\n' : 'A' + i % 26);
+    const ZipFileIn interop[] = { files[0], files[1], { L"wg-big.conf", big, static_cast<DWORD>(sizeof big) } };
     CreateDirectoryW(L"build\\zip-interop", nullptr);
-    CHECK(ZipAesBuild(files, 2, Bytes(kZipPw), PwLen(kZipPw), a, al));
+    CHECK(ZipAesBuild(interop, 3, Bytes(kZipPw), PwLen(kZipPw), a, al) && ZipAesVerify(a, al, interop, 3, Bytes(kZipPw), PwLen(kZipPw)));
+    CHECK(WriteBytes(L"build\\zip-interop\\expected-wg-big.conf", big, static_cast<DWORD>(sizeof big)));
     CHECK(WriteBytes(L"build\\zip-interop\\tunnels.zip", a, al));
     BackupFreeBytes(a, al);
     // Passwort nur druckbares ASCII: 7-Zip kodiert es in der Windows-Codepage des Rechners (geprueft: CP1252), andere

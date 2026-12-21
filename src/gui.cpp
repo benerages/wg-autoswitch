@@ -1136,12 +1136,11 @@ void ShowPage(int page) {
     const bool detail = page == 1 && g_ruleSel >= 0 && g_ruleSel < g_edit.ruleCount;
     for (int id : kDetailIds) ShowWindow(Item(id), detail ? SW_SHOW : SW_HIDE);
     ShowWindow(Item(IDC_F_HINT), page == 1 ? SW_SHOW : SW_HIDE);
-    // Seite Verhalten: Seitenwechsel beginnt oben; Sichtbarkeit haengt dort auch vom Bildlauf ab
-    if (g_optScroll) {
-        g_optScroll = 0;
-        g_wheelRem = 0;
-        Layout();
-    }
+    // Seite Verhalten: Seitenwechsel beginnt oben; Sichtbarkeit haengt dort auch vom Bildlauf ab.
+    // Layout immer: die Breite der Ueberschrift haengt von der Seite ab.
+    g_optScroll = 0;
+    g_wheelRem = 0;
+    Layout();
     ShowOptControls();
     for (int id : kLogIds) ShowWindow(Item(id), page == 3 ? SW_SHOW : SW_HIDE);
     const wchar_t* heads[] = { T(L"Tunnel"), T(L"Regeln"), T(L"Verhalten"), T(L"Protokoll") };
@@ -1881,7 +1880,6 @@ void Layout() {
 
     const int x = nav + S(16), w = W - x - S(28), top = S(8);
     g_rcHead = { x, top, x + w, top + S(48) };
-    Move(IDC_HEAD, x, top, w / 2, S(48));
     const int y0 = g_rcHead.bottom + S(10);
     const int bh = g_mm.btnH, gap = S(8), fh = g_mm.fieldH;
     const int barH = BarHeight(w);
@@ -1895,7 +1893,13 @@ void Layout() {
     Move(IDC_IMPORT, x + w - importW, top + S(8), importW, bh);
     Move(IDC_CLIP, x + w - importW - gap - clipW, top + S(8), clipW, bh);
     const int exportW = FitWidth(S(170), g_font, T(L"Als ZIP exportieren …"), S(24));
-    Move(IDC_EXPORT, x + w - importW - gap - clipW - gap - exportW, top + S(8), exportW, bh);
+    const int exportX = x + w - importW - gap - clipW - gap - exportW;
+    Move(IDC_EXPORT, exportX, top + S(8), exportW, bh);
+    // Ueberschrift: auf der Tunnelseite nur bis vor die Schaltflaechen - sie fuellt ihr Rechteck beim Zeichnen
+    // und wuerde sonst "Als ZIP exportieren" teilweise uebermalen.
+    int headW = w / 2;
+    if (g_page == 0 && exportX - gap - x < headW) headW = exportX - gap - x > 0 ? exportX - gap - x : 0;
+    Move(IDC_HEAD, x, top, headW, S(48));
     {
         const int ih = TextHeight(g_font, w, TunIntro());
         g_rcIntro = { x, y0, x + w, y0 + (ih > S(40) ? ih : S(40)) };

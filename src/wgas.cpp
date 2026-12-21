@@ -3215,8 +3215,19 @@ bool ReadPasswordFile(const wchar_t* path, Password& pw) {
 }
 
 // Passwort aus /pwfile oder von der Konsole (Sicherung: zweimal, mindestens kMinBackupPasswordChars Zeichen).
-// prompt: Text der ersten Abfrage (nullptr = Sicherung bzw. Wiederherstellung).
-bool GetBackupPassword(const wchar_t* pwfile, bool forBackup, Password& pw, const wchar_t* prompt = nullptr) {
+// prompt: Text der ersten Abfrage (nullptr = Sicherung bzw. Wiederherstellung). asciiOnly: nur druckbares ASCII
+// (ZIP-Export), geprueft vor der zweiten Abfrage.
+bool PasswordAsciiOk(const wchar_t* s, int n) {
+    for (int i = 0; i < n; ++i)
+        if (s[i] < 0x20 || s[i] > 0x7E) return false;
+    return true;
+}
+
+void ErrZipPasswordAscii() {
+    Err(T(L"Fehler: Für das ZIP-Archiv nur Buchstaben ohne Umlaute, Ziffern, Leer- und Satzzeichen verwenden (ASCII). Andere Zeichen kodieren ZIP-Programme unterschiedlich; das Archiv liesse sich dann nicht überall öffnen.\n"));
+}
+
+bool GetBackupPassword(const wchar_t* pwfile, bool forBackup, Password& pw, const wchar_t* prompt = nullptr, bool asciiOnly = false) {
     ZeroMemory(&pw, sizeof pw);
     if (pwfile) {
         if (!ReadPasswordFile(pwfile, pw)) return false;
@@ -3226,6 +3237,11 @@ bool GetBackupPassword(const wchar_t* pwfile, bool forBackup, Password& pw, cons
         if (forBackup && chars < kMinBackupPasswordChars) {
             SecureZeroMemory(&pw, sizeof pw);
             Err(T(L"Fehler: Das Passwort muss mindestens %d Zeichen lang sein.\n"), kMinBackupPasswordChars);
+            return false;
+        }
+        if (asciiOnly && !ZipAesPasswordOk(reinterpret_cast<const BYTE*>(pw.utf8), pw.len)) {
+            SecureZeroMemory(&pw, sizeof pw);
+            ErrZipPasswordAscii();
             return false;
         }
         return true;
@@ -3242,6 +3258,9 @@ bool GetBackupPassword(const wchar_t* pwfile, bool forBackup, Password& pw, cons
         ok = false;
     } else if (ok && forBackup && CountChars(a, an) < kMinBackupPasswordChars) {
         Err(T(L"Fehler: Das Passwort muss mindestens %d Zeichen lang sein.\n"), kMinBackupPasswordChars);
+        ok = false;
+    } else if (ok && asciiOnly && !PasswordAsciiOk(a, an)) {
+        ErrZipPasswordAscii();
         ok = false;
     }
     if (ok && forBackup) {
@@ -3482,7 +3501,7 @@ struct ExportCheck {
 
 int CmdExport(const wchar_t* file, const Password& pw) {
     if (!ZipAesPasswordOk(reinterpret_cast<const BYTE*>(pw.utf8), pw.len)) {
-        Err(T(L"Fehler: Für das ZIP-Archiv nur Buchstaben ohne Umlaute, Ziffern, Leer- und Satzzeichen verwenden (ASCII). Andere Zeichen kodieren ZIP-Programme unterschiedlich; das Archiv liesse sich dann nicht überall öffnen.\n"));
+        ErrZipPasswordAscii();
         return 1;
     }
     static wchar_t names[kZipAesMaxFiles][kNameLen];
@@ -3499,9 +3518,12 @@ int CmdExport(const wchar_t* file, const Password& pw) {
     int rc = 1;
     bool ok = true;
     for (int i = 0; ok && i < n; ++i) {
-        if (!ReadTunnelConfig(g_paths, names[i], plains[i], lens[i]) || lens[i] == 0 || lens[i] > kMaxTunnelBytes ||
-            !FormatExact(zipNames[i], _countof(zipNames[i]), L"%ls.conf", names[i])) {
-            const DWORD e = lens[i] > kMaxTunnelBytes ? ERROR_FILE_TOO_LARGE : GetLastError() ? GetLastError() : ERROR_INVALID_DATA;
+        DWORD e = NO_ERROR;
+        if (!ReadTunnelConfig(g_paths, names[i], plains[i], lens[i])) e = GetLastError() ? GetLastError() : ERROR_INVALID_DATA;
+        else if (lens[i] == 0) e = ERROR_INVALID_DATA;
+        else if (lens[i] > kMaxTunnelBytes) e = ERROR_FILE_TOO_LARGE;
+        else if (!FormatExact(zipNames[i], _countof(zipNames[i]), L"%ls.conf", names[i])) e = ERROR_FILENAME_EXCED_RANGE;
+        if (e != NO_ERROR) {
             Err(T(L"Fehler: Tunnel «%ls» lässt sich nicht exportieren (Fehler %lu). Der Export wurde abgebrochen.\n"), names[i], e);
             ok = false;
             break;
@@ -3745,7 +3767,7 @@ int DispatchBackup(bool backup, const wchar_t* file, const wchar_t* pwfile) {
 int DispatchExport(const wchar_t* file, const wchar_t* pwfile) {
     if (!RequireAdmin()) return 1;
     static Password pw;
-    if (!GetBackupPassword(pwfile, true, pw, T(L"Passwort für das ZIP-Archiv (ohne Umlaute): "))) return 1;
+    if (!GetBackupPassword(pwfile, true, pw, T(L"Passwort für das ZIP-Archiv (ohne Umlaute): "), true)) return 1;
     int rc = 1;
     HANDLE lock = AcquireAdminLock();
     if (lock) {
