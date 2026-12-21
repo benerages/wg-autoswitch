@@ -112,6 +112,33 @@ cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_parsers.exe tests\test_parsers.cpp src\com
 %TOUT%\test_decide.exe || goto :fail
 %TOUT%\test_i18n.exe %I18N_SRCS% || goto :fail
 %TOUT%\test_parsers.exe || goto :fail
+call :zipinterop || goto :fail
+exit /b 0
+
+rem --- Gegenprobe des Tunnel-Exports (ZIP mit AES-256) mit 7-Zip: test_parsers schreibt build\zip-interop\tunnels.zip
+rem und die erwarteten Inhalte. Ohne 7-Zip nur ein Hinweis - ausser mit WGAS_REQUIRE_7Z (CI).
+:zipinterop
+set "SEVENZIP=%ProgramFiles%\7-Zip\7z.exe"
+if not exist "%SEVENZIP%" (
+  if defined WGAS_REQUIRE_7Z (
+    echo 7-Zip fehlt ^(%SEVENZIP%^), Gegenprobe des ZIP-Exports nicht moeglich.
+    exit /b 1
+  )
+  echo Hinweis: 7-Zip nicht installiert - Gegenprobe des ZIP-Exports uebersprungen.
+  exit /b 0
+)
+if exist build\zip-interop\out rmdir /s /q build\zip-interop\out
+"%SEVENZIP%" x "-pWG-AutoSwitch test 9" -obuild\zip-interop\out build\zip-interop\tunnels.zip >nul || (
+  echo 7-Zip konnte den ZIP-Export nicht entpacken.
+  exit /b 1
+)
+fc /b build\zip-interop\out\wg-home.conf build\zip-interop\expected-wg-home.conf >nul || exit /b 1
+fc /b build\zip-interop\out\wg-office.conf build\zip-interop\expected-wg-office.conf >nul || exit /b 1
+"%SEVENZIP%" t -pfalsch build\zip-interop\tunnels.zip >nul 2>nul && (
+  echo 7-Zip hat den ZIP-Export mit falschem Passwort angenommen.
+  exit /b 1
+)
+echo OK: ZIP-Export mit 7-Zip entpackt, Inhalte identisch, falsches Passwort abgewiesen.
 exit /b 0
 
 :addsrc

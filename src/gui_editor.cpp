@@ -328,7 +328,7 @@ void SuggestName(const wchar_t* path, wchar_t* out) {
 constexpr int kBackupPwMax = 256;   // wie wgas.exe (kMaxPwChars)
 
 struct PwForm {
-    bool     backup;
+    PwMode   mode;
     wchar_t* out;
     int      cap;
 };
@@ -346,10 +346,14 @@ bool PwFormOk(Form& f) {
         problem = T(L"Bitte ein Passwort eingeben.");
     } else if (an >= pf.cap) {
         problem = T(L"Das Passwort ist zu lang.");
-    } else if (pf.backup) {
+    } else if (pf.mode != PwMode::Restore) {
         GetWindowTextW(GetDlgItem(f.hwnd, IDC_PW2), b, _countof(b));
+        bool ascii = true;
+        for (int i = 0; i < an; ++i) ascii = ascii && a[i] >= 0x20 && a[i] <= 0x7E;
         if (chars < kMinBackupPasswordChars) {
             problem = T(L"Das Passwort muss mindestens 8 Zeichen lang sein.");
+        } else if (pf.mode == PwMode::ZipExport && !ascii) {
+            problem = T(L"Für das ZIP-Archiv bitte nur Buchstaben ohne Umlaute, Ziffern, Leer- und Satzzeichen verwenden. Andere Zeichen kodieren ZIP-Programme unterschiedlich.");
         } else if (!StrEq(a, b)) {
             problem = T(L"Die beiden Passwörter stimmen nicht überein.");
             focus = IDC_PW2;
@@ -368,9 +372,11 @@ bool PwFormOk(Form& f) {
 
 } // namespace
 
-bool AskBackupPassword(HWND owner, bool backup, wchar_t* out, int cap) {
+bool AskBackupPassword(HWND owner, PwMode mode, wchar_t* out, int cap) {
     out[0] = 0;
-    PwForm pf = { backup, out, cap };
+    const bool backup = mode != PwMode::Restore;   // neues Passwort: zweimal eingeben
+    const bool zip = mode == PwMode::ZipExport;
+    PwForm pf = { mode, out, cap };
     Form f;
     ZeroBytes(&f, sizeof f);
     f.onOk = PwFormOk;
@@ -378,10 +384,12 @@ bool AskBackupPassword(HWND owner, bool backup, wchar_t* out, int cap) {
     // Masse in Pixeln; Hinweis, Felder und Knoepfe wachsen mit der Systemschrift (bei Standardgroesse wie
     // entworfen: Hinweis 50, Felder 26 im Abstand 34, Knoepfe 28).
     const int w = S(440);
-    const wchar_t* hintText = backup
+    const wchar_t* hintText = zip
+        ? T(L"Das ZIP-Archiv enthält die privaten Schlüssel deiner Tunnel und ist nur durch dieses Passwort geschützt. Wähle ein starkes Passwort ohne Umlaute. Öffnen lässt es sich mit 7-Zip, WinRAR oder Keka, nicht mit dem Windows-Explorer.")
+        : backup
         ? T(L"Die Sicherung enthält die privaten Schlüssel deiner Tunnel und ist nur durch dieses Passwort geschützt. Ohne das Passwort lässt sie sich nicht wiederherstellen.")
         : T(L"Gib das Passwort ein, mit dem die Sicherung erstellt wurde.");
-    const wchar_t* okText = backup ? T(L"Sichern") : T(L"Wiederherstellen");
+    const wchar_t* okText = zip ? T(L"Exportieren") : backup ? T(L"Sichern") : T(L"Wiederherstellen");
     const wchar_t* cancelText = T(L"Abbrechen");
     const int th = TextHeight(g_font, w - S(24), hintText);
     const int hintH = th > S(50) ? th : S(50);
@@ -391,7 +399,8 @@ bool AskBackupPassword(HWND owner, bool backup, wchar_t* out, int cap) {
     const int btnH = FitHeight(S(28), g_font, S(10));
     const int btnY = rowY + rows * pitch + S(10);
     const int okW = FitWidth(S(120), g_font, okText, S(24)), cancelW = FitWidth(S(100), g_font, cancelText, S(24));
-    if (!CreateForm(f, owner, backup ? T(L"Sichern – Passwort") : T(L"Wiederherstellen – Passwort"), w, btnY + btnH + S(14)))
+    const wchar_t* title = zip ? T(L"Als ZIP exportieren – Passwort") : backup ? T(L"Sichern – Passwort") : T(L"Wiederherstellen – Passwort");
+    if (!CreateForm(f, owner, title, w, btnY + btnH + S(14)))
         return false;
     HWND h = f.hwnd;
     HWND hint = Ctl(h, L"STATIC", hintText, SS_LEFT | SS_NOPREFIX, IDC_F_HINT);

@@ -193,6 +193,29 @@ bool BackupEncrypt(const BYTE* plain, DWORD plainLen, const BYTE* pw, DWORD pwLe
 bool BackupDecrypt(const BYTE* file, DWORD fileLen, const BYTE* pw, DWORD pwLen, BYTE*& plain, DWORD& plainLen);
 void BackupFreeBytes(BYTE*& p, DWORD len);   // Nullen + HeapFree
 
+// ------------------------------------------------------------------ Tunnel-Export als ZIP (AES-256, WinZip AE-2)
+// Standard-ZIP, das 7-Zip, WinRAR, Keka u. a. oeffnen (der Windows-Explorer kann AES-ZIPs nicht entpacken).
+// Je Datei: Salz, AES-256-CTR, HMAC-SHA1 (10 Byte), Schluessel per PBKDF2-HMAC-SHA1 mit 1000 Runden - so schreibt
+// es das Format vor; das Passwort muss deshalb stark sein. Dateinamen bleiben lesbar (das Format verschluesselt
+// nur die Inhalte). Gespeichert ohne Kompression (AE-2: ohne CRC).
+inline constexpr DWORD kZipAesSaltBytes = 16;
+inline constexpr DWORD kZipAesMaxFiles  = 64;
+struct ZipFileIn {
+    const wchar_t* name;   // ASCII, ohne Pfad, z. B. "wg-home.conf"
+    const BYTE*    data;
+    DWORD          len;    // 1 .. kMaxTunnelBytes
+};
+// Passwort fuer das Archiv: nur druckbares ASCII (Leerzeichen bis ~). 7-Zip kodiert das Passwort in der Windows-
+// Codepage des Rechners, andere Programme in UTF-8 - mit Umlauten liesse sich das Archiv nur auf manchen Rechnern oeffnen.
+bool ZipAesPasswordOk(const BYTE* pw, DWORD pwLen);
+// Baut das Archiv. out: HeapAlloc, mit BackupFreeBytes freigeben. fixedSalt (nur Tests): n * kZipAesSaltBytes Bytes
+// statt Zufall. false + GetLastError(): ERROR_INVALID_PARAMETER (Name, Groesse, Anzahl, Passwort) oder Krypto-Fehler.
+bool ZipAesBuild(const ZipFileIn* files, int n, const BYTE* pw, DWORD pwLen, BYTE*& out, DWORD& outLen,
+                 const BYTE* fixedSalt = nullptr);
+// Prueft ein Archiv von ZipAesBuild: genau diese Dateien in dieser Reihenfolge mit diesem Inhalt. false + GetLastError():
+// ERROR_INVALID_PASSWORD (Pruefwert des Passworts passt nicht) oder ERROR_INVALID_DATA (Aufbau, HMAC oder Inhalt).
+bool ZipAesVerify(const BYTE* zip, DWORD zipLen, const ZipFileIn* files, int n, const BYTE* pw, DWORD pwLen);
+
 // ------------------------------------------------------------------ Tunneldateien (tunDir)
 // <tunDir>\<name>.conf.dpapi (dpapi = true) bzw. <tunDir>\<name>.conf (Altbestand).
 bool TunnelFilePath(const Paths& p, const wchar_t* name, bool dpapi, wchar_t* out, size_t cap);

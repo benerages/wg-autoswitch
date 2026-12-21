@@ -1811,6 +1811,254 @@ void BackupFreeBytes(BYTE*& p, DWORD len) {
 }
 
 // =====================================================================================
+// Tunnel-Export als ZIP mit AES-256 (WinZip AE-2, siehe common.h)
+namespace {
+constexpr DWORD kZipKeyBytes    = 32;                                // AES-256
+constexpr DWORD kZipDerivBytes  = 2 * kZipKeyBytes + 2;              // Schluessel, HMAC-Schluessel, Pruefwert
+constexpr DWORD kZipIterations  = 1000;                              // Vorgabe des Formats
+constexpr DWORD kZipMacBytes    = 10;                                // HMAC-SHA1, gekuerzt
+constexpr DWORD kZipOverhead    = kZipAesSaltBytes + 2 + kZipMacBytes;
+constexpr DWORD kZipLocalHead   = 30;
+constexpr DWORD kZipCentralHead = 46;
+constexpr DWORD kZipEndRecord   = 22;
+constexpr DWORD kZipExtraBytes  = 11;                                // AES-Extrafeld 0x9901
+constexpr int   kZipMaxName     = 255;
+constexpr unsigned kZipMethodAes = 99, kZipVersion = 51, kZipFlagEncrypted = 1;
+
+// Name: druckbares ASCII ohne Pfad- und Laufwerksteile, nicht mit "." beginnend.
+bool ZipNameOk(const wchar_t* s) {
+    if (!s || !s[0] || s[0] == L'.') return false;
+    int n = 0;
+    for (; s[n]; ++n) {
+        const wchar_t c = s[n];
+        if (c < 0x21 || c > 0x7E || c == L'/' || c == L'\\' || c == L':' || n >= kZipMaxName) return false;
+    }
+    return true;
+}
+
+// Schluessel aus Passwort und Salz (PBKDF2-HMAC-SHA1, 1000 Runden): [0,32) AES, [32,64) HMAC, [64,66) Pruefwert.
+bool ZipDerive(const BYTE* pw, DWORD pwLen, const BYTE* salt, BYTE* out) {
+    BCRYPT_ALG_HANDLE hmac = nullptr;
+    const bool ok = BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&hmac, BCRYPT_SHA1_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG)) &&
+                    BCRYPT_SUCCESS(BCryptDeriveKeyPBKDF2(hmac, const_cast<PUCHAR>(pw), pwLen, const_cast<PUCHAR>(salt),
+                                                         kZipAesSaltBytes, kZipIterations, out, kZipDerivBytes, 0));
+    if (hmac) BCryptCloseAlgorithmProvider(hmac, 0);
+    return ok;
+}
+
+// AES-256-CTR wie WinZip: 16-Byte-Zaehler, little endian, beginnt bei 1. Ver- und Entschluesseln sind dasselbe.
+bool ZipCtr(const BYTE* key, const BYTE* in, BYTE* out, DWORD len) {
+    const DWORD blocks = (len + 15) / 16;
+    BYTE* stream = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(), 0, blocks * 16));
+    if (!stream) return false;
+    BYTE ctr[16] = {};
+    for (DWORD b = 0; b < blocks; ++b) {
+        for (int i = 0; i < 16 && ++ctr[i] == 0; ++i) {}
+        memcpy(stream + b * 16, ctr, 16);
+    }
+    BCRYPT_ALG_HANDLE aes = nullptr;
+    BCRYPT_KEY_HANDLE k = nullptr;
+    ULONG done = 0;
+    bool ok = BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&aes, BCRYPT_AES_ALGORITHM, nullptr, 0)) &&
+              BCRYPT_SUCCESS(BCryptSetProperty(aes, BCRYPT_CHAINING_MODE,
+                                               reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_ECB)),
+                                               static_cast<ULONG>(sizeof(BCRYPT_CHAIN_MODE_ECB)), 0)) &&
+              BCRYPT_SUCCESS(BCryptGenerateSymmetricKey(aes, &k, nullptr, 0, const_cast<PUCHAR>(key), kZipKeyBytes, 0)) &&
+              BCRYPT_SUCCESS(BCryptEncrypt(k, stream, blocks * 16, nullptr, nullptr, 0, stream, blocks * 16, &done, 0)) &&
+              done == blocks * 16;
+    if (ok)
+        for (DWORD i = 0; i < len; ++i) out[i] = static_cast<BYTE>(in[i] ^ stream[i]);
+    if (k) BCryptDestroyKey(k);
+    if (aes) BCryptCloseAlgorithmProvider(aes, 0);
+    SecureZeroMemory(stream, blocks * 16);
+    HeapFree(GetProcessHeap(), 0, stream);
+    return ok;
+}
+
+// HMAC-SHA1 ueber die verschluesselten Daten, die ersten 10 Byte.
+bool ZipMac(const BYTE* key, const BYTE* data, DWORD len, BYTE* mac) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE h = nullptr;
+    BYTE full[20];
+    const bool ok = BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG)) &&
+                    BCRYPT_SUCCESS(BCryptCreateHash(alg, &h, nullptr, 0, const_cast<PUCHAR>(key), kZipKeyBytes, 0)) &&
+                    BCRYPT_SUCCESS(BCryptHashData(h, const_cast<PUCHAR>(data), len, 0)) &&
+                    BCRYPT_SUCCESS(BCryptFinishHash(h, full, sizeof full, 0));
+    if (ok) memcpy(mac, full, kZipMacBytes);
+    if (h) BCryptDestroyHash(h);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    SecureZeroMemory(full, sizeof full);
+    return ok;
+}
+
+// Extrafeld "AE-2, AES-256, gespeichert".
+void ZipPutExtra(BYTE* p) {
+    PutU16(p, 0x9901);
+    PutU16(p + 2, 7);
+    PutU16(p + 4, 2);
+    p[6] = 'A';
+    p[7] = 'E';
+    p[8] = 3;
+    PutU16(p + 9, 0);
+}
+
+// Gemeinsamer Teil von lokalem und zentralem Kopf ab "Version benoetigt".
+void ZipPutCommon(BYTE* p, unsigned dosTime, unsigned dosDate, DWORD packed, DWORD plain, unsigned nameLen) {
+    PutU16(p, kZipVersion);
+    PutU16(p + 2, kZipFlagEncrypted);
+    PutU16(p + 4, kZipMethodAes);
+    PutU16(p + 6, dosTime);
+    PutU16(p + 8, dosDate);
+    PutU32(p + 10, 0);   // AE-2: keine CRC
+    PutU32(p + 14, packed);
+    PutU32(p + 18, plain);
+    PutU16(p + 22, nameLen);
+    PutU16(p + 24, kZipExtraBytes);
+}
+} // namespace
+
+bool ZipAesPasswordOk(const BYTE* pw, DWORD pwLen) {
+    if (!pw || pwLen == 0) return false;
+    for (DWORD i = 0; i < pwLen; ++i)
+        if (pw[i] < 0x20 || pw[i] > 0x7E) return false;
+    return true;
+}
+
+bool ZipAesBuild(const ZipFileIn* files, int n, const BYTE* pw, DWORD pwLen, BYTE*& out, DWORD& outLen, const BYTE* fixedSalt) {
+    out = nullptr;
+    outLen = 0;
+    if (!files || n <= 0 || n > static_cast<int>(kZipAesMaxFiles) || !ZipAesPasswordOk(pw, pwLen)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    ULONGLONG total = kZipEndRecord;
+    for (int i = 0; i < n; ++i) {
+        if (!ZipNameOk(files[i].name) || !files[i].data || files[i].len == 0 || files[i].len > kMaxTunnelBytes) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        const ULONGLONG nl = static_cast<ULONGLONG>(StrLen(files[i].name));
+        total += kZipLocalHead + kZipCentralHead + 2 * (nl + kZipExtraBytes) + kZipOverhead + files[i].len;
+    }
+    BYTE* buf = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(total)));
+    if (!buf) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    const unsigned dosTime = (st.wHour << 11) | (st.wMinute << 5) | (st.wSecond / 2);
+    const unsigned dosDate = ((st.wYear > 1980 ? st.wYear - 1980 : 0) << 9) | (st.wMonth << 5) | st.wDay;
+    DWORD offsets[kZipAesMaxFiles];
+    DWORD p = 0;
+    bool ok = true;
+    for (int i = 0; ok && i < n; ++i) {
+        const ZipFileIn& f = files[i];
+        const unsigned nl = static_cast<unsigned>(StrLen(f.name));
+        offsets[i] = p;
+        PutU32(buf + p, 0x04034b50);
+        ZipPutCommon(buf + p + 4, dosTime, dosDate, f.len + kZipOverhead, f.len, nl);
+        p += kZipLocalHead;
+        for (unsigned c = 0; c < nl; ++c) buf[p + c] = static_cast<BYTE>(f.name[c]);
+        p += nl;
+        ZipPutExtra(buf + p);
+        p += kZipExtraBytes;
+        BYTE* salt = buf + p;
+        if (fixedSalt) memcpy(salt, fixedSalt + static_cast<SIZE_T>(i) * kZipAesSaltBytes, kZipAesSaltBytes);
+        else ok = RandomBytes(salt, kZipAesSaltBytes);
+        BYTE keys[kZipDerivBytes];
+        ok = ok && ZipDerive(pw, pwLen, salt, keys);
+        if (ok) {
+            memcpy(buf + p + kZipAesSaltBytes, keys + 2 * kZipKeyBytes, 2);
+            BYTE* enc = buf + p + kZipAesSaltBytes + 2;
+            ok = ZipCtr(keys, f.data, enc, f.len) && ZipMac(keys + kZipKeyBytes, enc, f.len, enc + f.len);
+        }
+        SecureZeroMemory(keys, sizeof keys);
+        p += kZipOverhead + f.len;
+    }
+    const DWORD central = p;
+    for (int i = 0; ok && i < n; ++i) {
+        const ZipFileIn& f = files[i];
+        const unsigned nl = static_cast<unsigned>(StrLen(f.name));
+        PutU32(buf + p, 0x02014b50);
+        PutU16(buf + p + 4, 63);   // erstellt mit: ZIP 6.3, MS-DOS
+        ZipPutCommon(buf + p + 6, dosTime, dosDate, f.len + kZipOverhead, f.len, nl);
+        PutU16(buf + p + 32, 0);   // Kommentar
+        PutU16(buf + p + 34, 0);   // Datentraeger
+        PutU16(buf + p + 36, 0);   // interne Attribute
+        PutU32(buf + p + 38, 0);   // externe Attribute
+        PutU32(buf + p + 42, offsets[i]);
+        p += kZipCentralHead;
+        for (unsigned c = 0; c < nl; ++c) buf[p + c] = static_cast<BYTE>(f.name[c]);
+        p += nl;
+        ZipPutExtra(buf + p);
+        p += kZipExtraBytes;
+    }
+    if (ok) {
+        PutU32(buf + p, 0x06054b50);
+        PutU16(buf + p + 4, 0);
+        PutU16(buf + p + 6, 0);
+        PutU16(buf + p + 8, static_cast<unsigned>(n));
+        PutU16(buf + p + 10, static_cast<unsigned>(n));
+        PutU32(buf + p + 12, p - central);
+        PutU32(buf + p + 16, central);
+        PutU16(buf + p + 20, 0);
+        p += kZipEndRecord;
+    }
+    if (!ok || p != total) {
+        BackupFreeBytes(buf, static_cast<DWORD>(total));
+        SetLastError(ok ? ERROR_INTERNAL_ERROR : ERROR_ENCRYPTION_FAILED);
+        return false;
+    }
+    out = buf;
+    outLen = p;
+    return true;
+}
+
+bool ZipAesVerify(const BYTE* zip, DWORD zipLen, const ZipFileIn* files, int n, const BYTE* pw, DWORD pwLen) {
+    auto bad = [](DWORD e) { SetLastError(e); return false; };
+    if (!zip || !files || n <= 0 || n > static_cast<int>(kZipAesMaxFiles)) return bad(ERROR_INVALID_DATA);
+    DWORD p = 0;
+    for (int i = 0; i < n; ++i) {
+        const ZipFileIn& f = files[i];
+        const DWORD nl = f.name ? static_cast<DWORD>(StrLen(f.name)) : 0;
+        if (!f.data || zipLen - p < kZipLocalHead || p > zipLen) return bad(ERROR_INVALID_DATA);
+        const BYTE* h = zip + p;
+        if (GetU32(h) != 0x04034b50 || GetU16(h + 8) != kZipMethodAes || (GetU16(h + 6) & kZipFlagEncrypted) == 0 ||
+            GetU32(h + 18) != f.len + kZipOverhead || GetU32(h + 22) != f.len || GetU16(h + 26) != nl ||
+            GetU16(h + 28) != kZipExtraBytes)
+            return bad(ERROR_INVALID_DATA);
+        const ULONGLONG need = static_cast<ULONGLONG>(kZipLocalHead) + nl + kZipExtraBytes + kZipOverhead + f.len;
+        if (need > zipLen - p) return bad(ERROR_INVALID_DATA);
+        for (DWORD c = 0; c < nl; ++c)
+            if (h[kZipLocalHead + c] != static_cast<BYTE>(f.name[c]) || f.name[c] > 0x7E) return bad(ERROR_INVALID_DATA);
+        const BYTE* ex = h + kZipLocalHead + nl;
+        if (GetU16(ex) != 0x9901 || GetU16(ex + 2) != 7 || GetU16(ex + 4) != 2 || ex[6] != 'A' || ex[7] != 'E' || ex[8] != 3 ||
+            GetU16(ex + 9) != 0)
+            return bad(ERROR_INVALID_DATA);
+        const BYTE* salt = ex + kZipExtraBytes;
+        const BYTE* enc = salt + kZipAesSaltBytes + 2;
+        BYTE keys[kZipDerivBytes], mac[kZipMacBytes];
+        if (!ZipDerive(pw, pwLen, salt, keys)) return bad(ERROR_INVALID_DATA);
+        DWORD err = NO_ERROR;
+        if (memcmp(keys + 2 * kZipKeyBytes, salt + kZipAesSaltBytes, 2) != 0) err = ERROR_INVALID_PASSWORD;
+        else if (!ZipMac(keys + kZipKeyBytes, enc, f.len, mac) || memcmp(mac, enc + f.len, kZipMacBytes) != 0) err = ERROR_INVALID_DATA;
+        if (err == NO_ERROR) {
+            BYTE* plain = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(), 0, f.len));
+            if (!plain || !ZipCtr(keys, enc, plain, f.len) || memcmp(plain, f.data, f.len) != 0) err = ERROR_INVALID_DATA;
+            if (plain) BackupFreeBytes(plain, f.len);
+        }
+        SecureZeroMemory(keys, sizeof keys);
+        if (err != NO_ERROR) return bad(err);
+        p += static_cast<DWORD>(need);
+    }
+    // Zentrales Verzeichnis und Ende: Anzahl und Lage muessen stimmen.
+    if (zipLen - p < kZipEndRecord || p > zipLen) return bad(ERROR_INVALID_DATA);
+    const BYTE* end = zip + zipLen - kZipEndRecord;
+    if (GetU32(end) != 0x06054b50 || GetU16(end + 8) != static_cast<unsigned>(n) || GetU16(end + 10) != static_cast<unsigned>(n) ||
+        GetU32(end + 16) != p || static_cast<ULONGLONG>(p) + GetU32(end + 12) + kZipEndRecord != zipLen || GetU16(end + 20) != 0)
+        return bad(ERROR_INVALID_DATA);
+    return true;
+}
+
+// =====================================================================================
 // Tunnel-Editor: Schluessel verbergen (siehe common.h)
 namespace {
 // Eine Zeile einer WireGuard-Konfiguration: Abschnitt "[...]" oder "Schluessel = Wert" (Wert ohne Kommentar).

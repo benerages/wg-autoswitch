@@ -86,7 +86,7 @@ constexpr int kMaxBusy = 3;          // so oft "beschaeftigt" hintereinander, be
 
 // Admin-Aktionen per UAC. Ende wird ueber einen Threadpool-Wait gemeldet (Ersatz: Abfrage per Timer).
 // Editor: Tunnel-Editor (Import, Zwischenablage, Bearbeiten); die Knoepfe einer laufenden Art sind gesperrt.
-enum class Op { None, Install, Editor, Remove, SetConfig, Update, Backup, Restore };
+enum class Op { None, Install, Editor, Remove, SetConfig, Update, Backup, Restore, Export };
 struct Pending {
     HANDLE  process;
     HANDLE  wait;
@@ -101,7 +101,7 @@ bool OpRunning(Op op) {
     return false;
 }
 bool UpdateRunning() { return OpRunning(Op::Update); }
-bool BackupRunning() { return OpRunning(Op::Backup) || OpRunning(Op::Restore); }
+bool BackupRunning() { return OpRunning(Op::Backup) || OpRunning(Op::Restore) || OpRunning(Op::Export); }
 // Temporaere config.ini eines setconfig-Laufs bzw. Passwortordner einer Sicherung, deren Ende nicht ueberwacht
 // werden kann: wird nach TIMER_ORPHAN (der Prozess liest die Datei gleich nach dem Start) oder beim Beenden geloescht.
 wchar_t g_orphanTmp[MAX_PATH];
@@ -189,7 +189,7 @@ constexpr int kOptPageN = static_cast<int>(sizeof kOptPageIds / sizeof kOptPageI
 bool    g_optInView[kOptPageN];       // Steuerelement liegt ganz im sichtbaren Bereich
 RECT    g_optCtlRc[kOptPageN];        // sichtbare Flaeche (Auswahllisten geschlossen) in Fensterkoordinaten
 
-const int kTunnelIds[] = { IDC_IMPORT, IDC_CLIP, IDC_TUNLIST };
+const int kTunnelIds[] = { IDC_IMPORT, IDC_CLIP, IDC_EXPORT, IDC_TUNLIST };
 const int kTunActIds[] = { IDC_CONNECT, IDC_EDIT, IDC_REMOVE };
 const int kInfoIds[]   = { IDC_STATUS, IDC_INSTALL, IDC_AUTO };
 const int kRuleIds[]   = { IDC_DEFLBL, IDC_DEFAULT, IDC_RULES, IDC_RNEW, IDC_TRUST, IDC_RUP, IDC_RDOWN };
@@ -283,7 +283,7 @@ void CleanupOpTemp(Op op, const wchar_t* tmp) {
     if (!tmp || !tmp[0]) return;
     if (op == Op::SetConfig) DeleteFileW(tmp);
     else if (op == Op::Update) CleanupUpdateDir(tmp);
-    else if (op == Op::Backup || op == Op::Restore) CleanupPwDir(tmp);
+    else if (op == Op::Backup || op == Op::Restore || op == Op::Export) CleanupPwDir(tmp);
 }
 
 void DeleteOrphanTmp() {
@@ -329,7 +329,7 @@ bool RunElevated(HWND owner, const wchar_t* exe, const wchar_t* params, int show
     if (!sei.hProcess) {
         // Ende nicht ueberwachbar. Die temporaere config.ini liest der Prozess gleich nach dem Start:
         // verzoegert loeschen. Ein Update-Ordner bleibt liegen (die Installation kopiert ihn spaeter).
-        if ((op == Op::SetConfig || op == Op::Backup || op == Op::Restore) && tmp && tmp[0]) {
+        if ((op == Op::SetConfig || op == Op::Backup || op == Op::Restore || op == Op::Export) && tmp && tmp[0]) {
             DeleteOrphanTmp();
             StrCopy(g_orphanTmp, _countof(g_orphanTmp), tmp);
             g_orphanOp = op;
@@ -1417,6 +1417,7 @@ void UpdateButtons() {
     EnableWindow(Item(IDC_INSTALL), !OpRunning(Op::Install));
     EnableWindow(Item(IDC_IMPORT), !OpRunning(Op::Editor));
     EnableWindow(Item(IDC_CLIP), !OpRunning(Op::Editor));
+    EnableWindow(Item(IDC_EXPORT), !BackupRunning());
     ShowOptControls();   // u. a. Standorthinweis (nur auf der Seite Verhalten)
     const bool autoBtn = info && conn && !StrEq(g_m.mode, kModeAuto);
     ShowWindow(Item(IDC_AUTO), autoBtn ? SW_SHOW : SW_HIDE);
@@ -1893,6 +1894,8 @@ void Layout() {
     const int clipW = FitWidth(S(170), g_font, T(L"Aus Zwischenablage"), S(24));
     Move(IDC_IMPORT, x + w - importW, top + S(8), importW, bh);
     Move(IDC_CLIP, x + w - importW - gap - clipW, top + S(8), clipW, bh);
+    const int exportW = FitWidth(S(170), g_font, T(L"Als ZIP exportieren …"), S(24));
+    Move(IDC_EXPORT, x + w - importW - gap - clipW - gap - exportW, top + S(8), exportW, bh);
     {
         const int ih = TextHeight(g_font, w, TunIntro());
         g_rcIntro = { x, y0, x + w, y0 + (ih > S(40) ? ih : S(40)) };
@@ -2352,6 +2355,7 @@ void CreateMainControls() {
     Ctl(g_main, L"STATIC", T(L"Tunnel"), SS_OWNERDRAW, IDC_HEAD);
 
     Ctl(g_main, WC_BUTTONW, T(L"Aus Zwischenablage"), BS_PUSHBUTTON | WS_TABSTOP, IDC_CLIP);
+    Ctl(g_main, WC_BUTTONW, T(L"Als ZIP exportieren …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_EXPORT);
     Ctl(g_main, WC_BUTTONW, T(L"Importieren"), BS_OWNERDRAW | WS_TABSTOP, IDC_IMPORT);
     Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_STATUS);
     Ctl(g_main, WC_BUTTONW, T(L"Dienst installieren …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_INSTALL);
@@ -2712,7 +2716,7 @@ void StartBackupRestore(bool backup) {
             return;
     }
     static wchar_t pw[260];
-    if (!AskBackupPassword(g_main, backup, pw, _countof(pw))) return;
+    if (!AskBackupPassword(g_main, backup ? PwMode::Backup : PwMode::Restore, pw, _countof(pw))) return;
     wchar_t dir[MAX_PATH], pwFile[MAX_PATH], params[3 * MAX_PATH + 64];
     const bool written = WritePasswordFile(pw, dir, pwFile);
     SecureZeroMemory(pw, sizeof pw);
@@ -2727,6 +2731,55 @@ void StartBackupRestore(bool backup) {
     }
     StrCopy(g_backupFile, _countof(g_backupFile), file);
     if (RunWgasElevated(g_main, params, backup ? Op::Backup : Op::Restore, dir)) UpdateButtons();
+}
+
+// Tunnel als ZIP mit AES-256 exportieren: Zieldatei, Passwort (zweimal, nur ASCII), dann
+// "wgas export <datei> /pwfile:<pw.txt>" per UAC. Den Passwortordner raeumt CleanupOpTemp in jedem Fall weg.
+void StartZipExport() {
+    if (BackupRunning()) { MessageBeep(MB_ICONWARNING); return; }
+    wchar_t file[MAX_PATH] = L"";
+    wchar_t filter[160];
+    {
+        wchar_t* p = filter;
+        const wchar_t* end = filter + _countof(filter) - 1;
+        auto addPart = [&](const wchar_t* s) {
+            while (*s && p < end) *p++ = *s++;
+            if (p < end) *p++ = 0;
+        };
+        addPart(T(L"ZIP-Archiv (*.zip)"));
+        addPart(L"*.zip");
+        *p = 0;
+    }
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    FormatBuf(file, _countof(file), L"wg-autoswitch-tunnels-%04u-%02u-%02u.zip", static_cast<unsigned>(st.wYear),
+              static_cast<unsigned>(st.wMonth), static_cast<unsigned>(st.wDay));
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g_main;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"zip";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_NOREADONLYRETURN;
+    if (!GetSaveFileNameW(&ofn)) return;
+    static wchar_t pw[260];
+    if (!AskBackupPassword(g_main, PwMode::ZipExport, pw, _countof(pw))) return;
+    wchar_t dir[MAX_PATH], pwFile[MAX_PATH], params[3 * MAX_PATH + 64];
+    const bool written = WritePasswordFile(pw, dir, pwFile);
+    SecureZeroMemory(pw, sizeof pw);
+    if (!written) {
+        Msg(g_main, T(L"Temporäre Datei konnte nicht geschrieben werden."), MB_ICONERROR);
+        return;
+    }
+    if (!FormatExact(params, _countof(params), L"export \"%ls\" \"/pwfile:%ls\"", file, pwFile)) {
+        CleanupPwDir(dir);
+        Msg(g_main, T(L"Die Aktion konnte nicht mit Administratorrechten gestartet werden."), MB_ICONERROR);
+        return;
+    }
+    StrCopy(g_backupFile, _countof(g_backupFile), file);
+    if (RunWgasElevated(g_main, params, Op::Export, dir)) UpdateButtons();
 }
 
 void OnCommand(int id) {
@@ -2785,6 +2838,9 @@ void OnCommand(int id) {
             UpdateButtons();
         break;
     }
+    case IDC_EXPORT:
+        StartZipExport();
+        break;
     case IDC_CLIP:
         if (RunSelfElevated(g_main, L"--clip")) UpdateButtons();
         break;
@@ -3081,12 +3137,18 @@ void OnElevatedFinished(Pending* p) {
                   g_backupFile);
         Msg(g_main, text, MB_ICONINFORMATION);
     }
+    if (code == 0 && op == Op::Export) {
+        wchar_t text[MAX_PATH + 400];
+        FormatBuf(text, _countof(text), T(L"Tunnel exportiert:\n%ls\n\nDas ZIP-Archiv enthält die privaten Schlüssel deiner Tunnel und ist nur durch das Passwort geschützt. Öffnen mit 7-Zip, WinRAR oder Keka – der Windows-Explorer kann es nicht entpacken."),
+                  g_backupFile);
+        Msg(g_main, text, MB_ICONINFORMATION);
+    }
     if (op == Op::Restore && code == 0) {
         g_dirty = false;   // Wiederherstellen war nur ohne offene Aenderungen moeglich: Seiten neu aus dem Dienst fuellen
         Msg(g_main, T(L"Wiederherstellung abgeschlossen. Regeln und Einstellungen stammen jetzt aus der Sicherung, die Tunnel wurden ergänzt bzw. ersetzt."),
             MB_ICONINFORMATION);
     }
-    if (op == Op::Backup || op == Op::Restore) g_backupFile[0] = 0;
+    if (op == Op::Backup || op == Op::Restore || op == Op::Export) g_backupFile[0] = 0;
     if (code == 0 && op == Op::Update) {
         RestartGui(g_paths.guiExe);
         return;
@@ -3369,7 +3431,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // Laufendes setconfig bzw. backup/restore: kurz auf das Ende warten, dann die temporaere
                 // config.ini bzw. den Passwortordner loeschen (die Quelle wird gleich nach dem Start gelesen).
                 // Update-Ordner nicht anfassen.
-                if (p.op == Op::SetConfig || p.op == Op::Backup || p.op == Op::Restore) {
+                if (p.op == Op::SetConfig || p.op == Op::Backup || p.op == Op::Restore || p.op == Op::Export) {
                     WaitForSingleObject(p.process, 2000);
                     CleanupOpTemp(p.op, p.tmp);
                 }
