@@ -101,14 +101,14 @@ pub fn parse_seconds(s: &[WChar]) -> Option<u32> {
     while at(s, p) == ch(' ') {
         p += 1;
     }
-    let (mut whole, mut frac, mut scale, mut digits) = (0u32, 0u32, 1000u32, 0);
+    let (mut whole, mut frac, mut scale, mut digits) = (0u32, 0u32, 1000u32, false);
     while is_digit(at(s, p)) {
         whole = whole * 10 + u32::from(at(s, p) - ch('0'));
         if whole > 100 {
             return None;
         }
         p += 1;
-        digits += 1;
+        digits = true;
     }
     if at(s, p) == ch(',') || at(s, p) == ch('.') {
         p += 1;
@@ -121,29 +121,26 @@ pub fn parse_seconds(s: &[WChar]) -> Option<u32> {
             frac += u32::from(at(s, p) - ch('0')) * scale;
             p += 1;
             n += 1;
-            digits += 1;
+            digits = true;
         }
     }
     while at(s, p) == ch(' ') {
         p += 1;
     }
-    (p == s.len() && digits > 0).then_some(whole * 1000 + frac)
+    (p == s.len() && digits).then_some(whole * 1000 + frac)
 }
 
 /// Reservierte Windows-Geraetenamen (CON, PRN, AUX, NUL, COM1-9, LPT1-9), auch mit Endung.
 pub fn is_reserved_dos_name(s: &[WChar]) -> bool {
+    // Basisname vor dem ersten Punkt, ohne Kopie (keine Allokation, beliebig lange Eingaben)
     let s = wstr(s);
-    let base: Vec<WChar> = s.iter().copied().take_while(|&c| c != ch('.')).map(ascii_lower).collect();
-    let is = |name: &str| base.iter().copied().eq(name.chars().map(ch));
-    match base.len() {
-        3 => is("con") || is("prn") || is("aux") || is("nul"),
-        4 => (ch('1')..=ch('9')).contains(&base[3]) && (is_prefix(&base, "com") || is_prefix(&base, "lpt")),
+    let base = s.split(|&c| c == ch('.')).next().unwrap_or(&[]);
+    let starts = |p: &str| base.iter().zip(p.chars()).all(|(&a, b)| ascii_lower(a) == ch(b));
+    match base {
+        [_, _, _] => starts("con") || starts("prn") || starts("aux") || starts("nul"),
+        [_, _, _, d] => (ch('1')..=ch('9')).contains(d) && (starts("com") || starts("lpt")),
         _ => false,
     }
-}
-
-fn is_prefix(base: &[WChar], p: &str) -> bool {
-    base.iter().copied().zip(p.chars().map(ch)).all(|(a, b)| a == b)
 }
 
 /// Tunnelname wie WireGuard fuer Windows: [A-Za-z0-9_=+.-], 1..32 Zeichen, nicht "none", nicht auf "."

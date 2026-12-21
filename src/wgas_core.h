@@ -56,6 +56,7 @@ bool wgas_rule_matches(const wgas::Rule* r, const wgas::IfInfo* f);
 bool wgas_rule_strong_enough(const wgas::Rule* r);
 int wgas_match_rule(const wgas::Config* c, const wgas::IfInfo* f);
 unsigned long long wgas_net_fingerprint(const wgas::IfInfo* ifs, int n);
+// wgas_decide: n < 0 oder nullptr mit n > 0 heisst "Zustand unbekannt" (Fail-safe), nicht "kein Netz".
 // wgas_decide und wgas_guard_decide liefern Structs zurueck; MSVC verlangt dafuer den vollstaendigen Typ,
 // deshalb stehen sie in decide.h direkt nach Decision bzw. GuardWant.
 bool wgas_captive_update(wgas::CaptiveEpisode* e, unsigned long long fp, wgas::Connectivity conn,

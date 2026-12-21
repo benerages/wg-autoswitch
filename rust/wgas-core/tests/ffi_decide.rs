@@ -26,6 +26,9 @@ fn decide_export_matches_semantics() {
         // negative Anzahl wie in C++: Fail-safe
         let d = wgas_decide(&*c, core::ptr::null(), -1, Connectivity::NONE, true, false);
         assert!(d.fail_safe && d.tunnel == 0);
+        // Widerspruch nullptr + Anzahl > 0: nie "kein Netz" (Tunnel aus), sondern Fail-safe
+        let d = wgas_decide(&*c, core::ptr::null(), 1, Connectivity::INTERNET, true, false);
+        assert!(d.fail_safe && d.tunnel == 0);
         assert_eq!(wgas_net_fingerprint(f.as_ptr(), 1), net_fingerprint(&f));
         assert_eq!(wgas_net_fingerprint(core::ptr::null(), 0), net_fingerprint(&[]));
         assert_eq!(wgas_match_rule(&*c, &f[0]), -1);

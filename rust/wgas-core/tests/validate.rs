@@ -147,7 +147,11 @@ fn reserved_dos_names() {
     for r in ["con", "PRN", "Aux", "nul.txt", "COM1", "lpt9"] {
         assert!(is_reserved_dos_name(&w(r)), "{r}");
     }
-    for n in ["com10", "console", "lpt0", "co"] {
-        assert!(!is_reserved_dos_name(&w(n)), "{n}");
+    for n in ["com10", "console", "lpt0", "co", "", ".con", "cOm5x", "lpt1.."] {
+        let want = n == "lpt1..";
+        assert_eq!(is_reserved_dos_name(&w(n)), want, "{n}");
     }
+    // Sehr lange Eingabe ohne Punkt: kein Geraetename, ohne Kopie oder Allokation
+    assert!(!is_reserved_dos_name(&vec![w("a")[0]; 1 << 20]));
+    assert!(is_reserved_dos_name(&w("CoM5.conf.dpapi")));
 }

@@ -16,13 +16,19 @@ pub fn wstr(buf: &[WChar]) -> &[WChar] {
 /// Kopiert `src` (bis zu dessen Nullzeichen) nach `dst` und schneidet auf `dst.len() - 1` Zeichen ab;
 /// `dst` ist danach immer nullterminiert (wie `StrCopy` in decide.h). Ein leerer Puffer bleibt leer.
 pub fn str_copy(dst: &mut [WChar], src: &[WChar]) {
-    let Some(cap) = dst.len().checked_sub(1) else {
+    // Ohne Indexierung: kein Grenzpruefungs-Panic moeglich (und keine Panic-Laufzeit im Programm).
+    let Some((last, head)) = dst.split_last_mut() else {
         return;
     };
-    let src = wstr(src);
-    let n = src.len().min(cap);
-    dst[..n].copy_from_slice(&src[..n]);
-    dst[n] = 0;
+    let mut n = 0;
+    for (d, &c) in head.iter_mut().zip(wstr(src)) {
+        *d = c;
+        n += 1;
+    }
+    match head.get_mut(n) {
+        Some(slot) => *slot = 0,
+        None => *last = 0,
+    }
 }
 
 /// Text aus einem Rust-Literal (fuer Tests und feste Schluesselwoerter), kodiert wie `L"..."` der C++-Seite:

@@ -37,7 +37,9 @@ pub unsafe extern "C" fn wgas_decide(
 ) -> Decision {
     // SAFETY: laut Vertrag.
     let (c, f) = unsafe { (&*c, slice(ifs, n)) };
-    decide::decide(c, f, conn, state_known && n >= 0, captive_expired)
+    // nullptr mit Anzahl > 0 ist ein Widerspruch: Fail-safe statt "kein Netz" (das hiesse Tunnel aus).
+    let consistent = n >= 0 && (n == 0 || !ifs.is_null());
+    decide::decide(c, f, conn, state_known && consistent, captive_expired)
 }
 
 /// # Safety
