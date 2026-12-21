@@ -27,7 +27,21 @@ struct LocationHint;
 }  // namespace wgas
 
 using SizeT_wgas = decltype(sizeof 0);   // size_t ohne Header (= usize in Rust)
-namespace wgas { struct StatusModel; }   // src/common.h (Windows-Typen)
+namespace wgas { struct StatusModel; struct UpdateInfo; }   // src/common.h, src/update.h (Windows-Typen)
+
+extern "C" {
+// Update-Pruefung (rust/wgas-core/src/update.rs). Release-JSON: nur Adressen
+// https://github.com/<repo>/releases/download/<tag>/<datei>; u muss initialisiert sein (genullt).
+void wgas_parse_release_json(const unsigned char* js, SizeT_wgas len, const wchar_t* arch, const wchar_t* repo,
+                             wgas::UpdateInfo* u);
+// Pruefsumme zu file aus SHA256SUMS.txt (len Bytes, Ende auch am ersten Nullzeichen); hexOut: cap >= 65.
+bool wgas_parse_sha256sums(const unsigned char* text, SizeT_wgas len, const wchar_t* file, wchar_t* hexOut,
+                           SizeT_wgas cap);
+// wg-autoswitch-<x.y.z>-windows-<arch>.msi; ver (3 Zahlen) nur bei Erfolg geschrieben.
+bool wgas_parse_msi_package_name(const wchar_t* name, const wchar_t* arch, unsigned* ver);
+// Groesse von UpdateInfo, dann die Offsets seiner 9 Felder (Abgleich in tests/test_parsers.cpp).
+void wgas_update_layout(unsigned out[10]);
+}  // extern "C"
 
 extern "C" {
 // Status-Antwort des Dienstes (rust/wgas-core/src/status.rs). rsp: len Zeichen (Ende auch am ersten Nullzeichen);

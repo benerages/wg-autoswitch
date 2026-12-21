@@ -602,3 +602,93 @@ pub unsafe extern "C" fn wgas_parse_status(rsp: *const WChar, len: usize, m: *mu
     let text: &[WChar] = if rsp.is_null() || len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(rsp, len) } };
     crate::status::parse_status(text, unsafe { &mut *m });
 }
+
+/// Wertet das Release-JSON von GitHub aus (siehe `crate::update::parse_release_json`).
+///
+/// # Safety
+/// `js` zeigt auf `len` lesbare Bytes (oder ist nullptr bei `len == 0`); `arch` und `repo` siehe Modul-Vertrag;
+/// `u` ist beschreibbar und initialisiert (die C++-Aufrufer nullen es vorher).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_parse_release_json(
+    js: *const u8,
+    len: usize,
+    arch: *const WChar,
+    repo: *const WChar,
+    u: *mut crate::update::UpdateInfo,
+) {
+    if u.is_null() || js.is_null() {
+        return;
+    }
+    let js = unsafe { core::slice::from_raw_parts(js, len) };
+    crate::update::parse_release_json(js, unsafe { cstr(arch) }, unsafe { cstr(repo) }, unsafe { &mut *u });
+}
+
+/// Pruefsumme zu `file` aus SHA256SUMS.txt (siehe `crate::update::parse_sha256sums`) als nullterminierter Text
+/// in `hex_out` (mindestens 65 Zeichen); sonst `false` und `hex_out` leer.
+///
+/// # Safety
+/// `text` zeigt auf `len` lesbare Bytes (oder ist nullptr); `file` siehe Modul-Vertrag; `hex_out` zeigt auf
+/// `cap` beschreibbare Zeichen (oder ist nullptr).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_parse_sha256sums(
+    text: *const u8,
+    len: usize,
+    file: *const WChar,
+    hex_out: *mut WChar,
+    cap: usize,
+) -> bool {
+    if text.is_null() || file.is_null() || hex_out.is_null() || cap < 65 {
+        return false;
+    }
+    let out = unsafe { core::slice::from_raw_parts_mut(hex_out, cap) };
+    if let Some(first) = out.first_mut() {
+        *first = 0;
+    }
+    let text = unsafe { core::slice::from_raw_parts(text, len) };
+    let Some(hex) = crate::update::parse_sha256sums(text, unsafe { cstr(file) }) else { return false };
+    for (o, &h) in out.iter_mut().zip(hex.iter()) {
+        *o = WChar::from(h);
+    }
+    if let Some(end) = out.get_mut(64) {
+        *end = 0;
+    }
+    true
+}
+
+/// `wg-autoswitch-<x.y.z>-windows-<arch>.msi`; die Version nur bei Erfolg nach `ver` (3 Zahlen).
+///
+/// # Safety
+/// `name` und `arch` siehe Modul-Vertrag (nullptr = false); `ver` beschreibbar fuer 3 Zahlen oder nullptr.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_parse_msi_package_name(name: *const WChar, arch: *const WChar, ver: *mut u32) -> bool {
+    if name.is_null() || arch.is_null() {
+        return false;
+    }
+    let v = crate::update::parse_msi_package_name(unsafe { cstr(name) }, unsafe { cstr(arch) });
+    unsafe { put(ver.cast::<[u32; 3]>(), v) }
+}
+
+/// Groesse von `UpdateInfo` und die Offsets seiner Felder (Abgleich in tests/test_parsers.cpp).
+///
+/// # Safety
+/// `out` zeigt auf 10 beschreibbare Zahlen (oder ist nullptr).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_update_layout(out: *mut u32) {
+    use crate::update::UpdateInfo as U;
+    if out.is_null() {
+        return;
+    }
+    let v: [u32; 10] = [
+        size_of::<U>() as u32,
+        offset_of!(U, available) as u32,
+        offset_of!(U, version) as u32,
+        offset_of!(U, tag) as u32,
+        offset_of!(U, page_url) as u32,
+        offset_of!(U, pkg_url) as u32,
+        offset_of!(U, pkg_name) as u32,
+        offset_of!(U, sums_url) as u32,
+        offset_of!(U, sig_url) as u32,
+        offset_of!(U, notes) as u32,
+    ];
+    unsafe { out.cast::<[u32; 10]>().write(v) };
+}

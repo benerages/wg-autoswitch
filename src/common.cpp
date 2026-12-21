@@ -1141,17 +1141,9 @@ bool VerifyReleaseSignature(const BYTE* data, DWORD size, const BYTE* sig, DWORD
     return false;
 }
 
+// Paketname und Pruefsummen: wgas-core (rust/wgas-core/src/update.rs).
 bool ParseMsiPackageName(const wchar_t* name, const wchar_t* arch, unsigned ver[3]) {
-    static constexpr wchar_t kPrefix[] = L"wg-autoswitch-";
-    if (!name || !arch || !StartsWithI(name, kPrefix)) return false;
-    const wchar_t* v = name + _countof(kPrefix) - 1;
-    const wchar_t* dash = wcschr(v, L'-');
-    if (!dash || dash - v >= 24) return false;
-    wchar_t verText[24], tail[48];
-    StrCopy(verText, static_cast<size_t>(dash - v) + 1, v);
-    if (!ParseVersion(verText, ver) || verText[0] == L'v' || verText[0] == L'V') return false;
-    if (!FormatExact(tail, _countof(tail), L"-windows-%ls.msi", arch)) return false;
-    return StrEq(dash, tail);   // genau ein Paketname, keine weiteren Zeichen (Kleinschreibung wie im Release)
+    return wgas_parse_msi_package_name(name, arch, ver);
 }
 
 bool Sha256File(const wchar_t* path, wchar_t* hex, size_t cap) {
@@ -1184,47 +1176,8 @@ bool Sha256File(const wchar_t* path, wchar_t* hex, size_t cap) {
     return true;
 }
 
-namespace {
-bool IsHexDigitA(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
-} // namespace
-
 bool ParseSha256Sums(const char* text, const wchar_t* fileName, wchar_t* hexOut, size_t hexCap) {
-    if (!text || !fileName || !hexOut || hexCap < 65) return false;
-    hexOut[0] = 0;
-    // Optionales UTF-8-BOM am Dateianfang ueberspringen
-    const unsigned char* u = reinterpret_cast<const unsigned char*>(text);
-    if (u[0] == 0xEF && u[1] == 0xBB && u[2] == 0xBF) text += 3;
-
-    char nameA[128] = "";
-    WideCharToMultiByte(CP_UTF8, 0, fileName, -1, nameA, sizeof nameA, nullptr, nullptr);
-    const size_t nameLen = strlen(nameA);
-    if (!nameLen) return false;
-
-    for (const char* line = text; *line;) {
-        const char* end = line;
-        while (*end && *end != '\n') ++end;
-        const char* sp = line;
-        while (sp < end && *sp != ' ' && *sp != '\t') ++sp;
-        const char* name = sp;
-        while (name < end && (*name == ' ' || *name == '\t')) ++name;
-        if (name < end && *name == '*') ++name;   // sha256sum-Binaermodus
-        size_t nl = static_cast<size_t>(end - name);
-        while (nl && (name[nl - 1] == '\r' || name[nl - 1] == ' ')) --nl;
-        if (sp - line == 64 && nl == nameLen && memcmp(name, nameA, nl) == 0) {
-            bool allHex = true;
-            for (int i = 0; i < 64; ++i) {
-                if (!IsHexDigitA(line[i])) { allHex = false; break; }
-                hexOut[i] = static_cast<wchar_t>(line[i]);
-            }
-            if (allHex) {
-                hexOut[64] = 0;
-                return true;
-            }
-            hexOut[0] = 0;
-        }
-        line = *end ? end + 1 : end;
-    }
-    return false;
+    return wgas_parse_sha256sums(reinterpret_cast<const unsigned char*>(text), text ? strlen(text) : 0, fileName, hexOut, hexCap);
 }
 
 // =====================================================================================

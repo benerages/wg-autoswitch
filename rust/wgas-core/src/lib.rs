@@ -24,6 +24,7 @@ pub mod notify;
 pub mod status;
 pub mod text;
 pub mod types;
+pub mod update;
 pub mod validate;
 
 /// Version der C-Schnittstelle (src/wgas_core.h); erhoeht sich bei jeder inkompatiblen Aenderung.

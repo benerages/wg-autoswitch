@@ -768,6 +768,39 @@ static void TestReleaseJsonPathTricks() {
     }
 }
 
+// wgas-core (Rust) muss UpdateInfo exakt gleich sehen.
+static void TestUpdateLayout() {
+    unsigned l[10] = {};
+    wgas_update_layout(l);
+    const unsigned want[10] = {
+        static_cast<unsigned>(sizeof(UpdateInfo)),         static_cast<unsigned>(offsetof(UpdateInfo, available)),
+        static_cast<unsigned>(offsetof(UpdateInfo, version)), static_cast<unsigned>(offsetof(UpdateInfo, tag)),
+        static_cast<unsigned>(offsetof(UpdateInfo, pageUrl)), static_cast<unsigned>(offsetof(UpdateInfo, pkgUrl)),
+        static_cast<unsigned>(offsetof(UpdateInfo, pkgName)), static_cast<unsigned>(offsetof(UpdateInfo, sumsUrl)),
+        static_cast<unsigned>(offsetof(UpdateInfo, sigUrl)),  static_cast<unsigned>(offsetof(UpdateInfo, notes)),
+    };
+    for (int i = 0; i < 10; ++i) CHECK(l[i] == want[i]);
+}
+
+// Abgeschnittenes JSON und Escapes am Eingabeende: nichts uebernehmen, kein Absturz.
+static void TestReleaseJsonTruncated() {
+    const char full[] = "{\"tag_name\": \"v1.6.0\", \"body\": \"x\\uD83D\\uDE80\", \"assets\": [{\"browser_download_url\": \""
+                        REL_BASE "SHA256SUMS.txt\"}]}";
+    for (size_t n = 0; n < sizeof full - 1; ++n) {
+        UpdateInfo u;
+        ZeroBytes(&u, sizeof u);
+        ParseReleaseJson(full, n, L"x64", u);
+        CHECK(u.sumsUrl[0] == 0 || StrEq(u.sumsUrl, kRealSums));
+    }
+    UpdateInfo u;
+    ParseJson("{\"body\": \"a\\u12", L"x64", u);
+    CHECK(u.notes[0] == 0);
+    ParseJson("{\"body\": \"a\\uD83D\"}", L"x64", u);
+    CHECK(StrEq(u.notes, L"a?"));
+    ParseJson("{\"body\": \"a\\uD83D\\u0041\"}", L"x64", u);
+    CHECK(StrEq(u.notes, L"a?A"));
+}
+
 static void TestIsProjectUrl() {
     CHECK(IsProjectUrl(kRealPage));
     CHECK(IsProjectUrl(L"https://github.com/benerages/wg-autoswitch/releases"));
@@ -1607,6 +1640,8 @@ int main() {
     TestReleaseJsonForeignSums();
     TestReleaseJsonNestedIgnored();
     TestReleaseJsonPathTricks();
+    TestUpdateLayout();
+    TestReleaseJsonTruncated();
     TestIsProjectUrl();
     TestSha256Sums();
     TestPortalBrowser();
