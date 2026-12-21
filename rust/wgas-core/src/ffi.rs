@@ -4,9 +4,91 @@
 //! beschreibbaren Speicher der angegebenen Groesse. Bei `false` bleibt die Ausgabe unveraendert.
 
 use crate::WChar;
+use crate::decide;
 use crate::types::*;
 use crate::validate;
 use core::mem::{offset_of, size_of};
+
+/// Feld aus Zeiger + Anzahl; nullptr oder Anzahl <= 0 = leer.
+///
+/// # Safety
+/// `p` zeigt auf mindestens `n` lesbare Elemente, wenn `n > 0` und `p` nicht nullptr ist.
+pub unsafe fn slice<'a, T>(p: *const T, n: i32) -> &'a [T] {
+    if p.is_null() || n <= 0 {
+        return &[];
+    }
+    // SAFETY: laut Vertrag.
+    unsafe { core::slice::from_raw_parts(p, n as usize) }
+}
+
+/// # Safety
+/// `c` ist gueltig; `ifs` siehe [`slice`]. `n < 0` heisst wie in C++ "Zustand unbekannt" (Fail-safe).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_decide(
+    c: *const Config,
+    ifs: *const IfInfo,
+    n: i32,
+    conn: Connectivity,
+    state_known: bool,
+    captive_expired: bool,
+) -> Decision {
+    // SAFETY: laut Vertrag.
+    let (c, f) = unsafe { (&*c, slice(ifs, n)) };
+    decide::decide(c, f, conn, state_known && n >= 0, captive_expired)
+}
+
+/// # Safety
+/// Siehe [`slice`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_net_fingerprint(ifs: *const IfInfo, n: i32) -> u64 {
+    decide::net_fingerprint(unsafe { slice(ifs, n) })
+}
+
+/// # Safety
+/// Beide Zeiger gueltig.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_match_rule(c: *const Config, f: *const IfInfo) -> i32 {
+    unsafe { decide::match_rule(&*c, &*f) }
+}
+
+/// # Safety
+/// Beide Zeiger gueltig.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_rule_matches(r: *const Rule, f: *const IfInfo) -> bool {
+    unsafe { decide::rule_matches(&*r, &*f) }
+}
+
+/// # Safety
+/// `r` gueltig.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_rule_strong_enough(r: *const Rule) -> bool {
+    unsafe { decide::rule_strong_enough(&*r) }
+}
+
+/// # Safety
+/// `e` gueltig und beschreibbar.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_captive_update(
+    e: *mut CaptiveEpisode,
+    fp: u64,
+    conn: Connectivity,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> bool {
+    unsafe { decide::captive_update(&mut *e, fp, conn, now_ms, timeout_ms) }
+}
+
+/// # Safety
+/// `e` gueltig und beschreibbar.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_captive_remaining(
+    e: *mut CaptiveEpisode,
+    hold: bool,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> u64 {
+    unsafe { decide::captive_remaining(&mut *e, hold, now_ms, timeout_ms) }
+}
 
 /// Nullterminierter Text als Ausschnitt (ohne das Nullzeichen); nullptr = leer.
 ///
