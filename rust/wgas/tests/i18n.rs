@@ -45,3 +45,19 @@ fn cfmt_matches_c() {
     // unbekannte Umwandlung bleibt woertlich
     assert_eq!(cfmt("%PROGRAMDATA%", &[]), "%PROGRAMDATA%");
 }
+
+#[test]
+fn cfmt_length_modifiers_like_msvc() {
+    // Windows (LLP64): ohne Modifikator und mit l 32 Bit, ll 64 Bit, h 16 Bit - wie printf mit DWORD/int-Argumenten
+    assert_eq!(cfmt("%lu", &[Arg::I(-1)]), "4294967295");
+    assert_eq!(cfmt("%u", &[Arg::U(u64::from(u32::MAX) + 2)]), "1");
+    assert_eq!(cfmt("%d", &[Arg::U(0xFFFF_FFFF)]), "-1");
+    assert_eq!(cfmt("%ld", &[Arg::I(i64::from(i32::MAX) + 1)]), "-2147483648");
+    assert_eq!(cfmt("%08lX", &[Arg::I(-2)]), "FFFFFFFE");
+    assert_eq!(cfmt("%x", &[Arg::I(-1)]), "ffffffff");
+    assert_eq!(
+        cfmt("%llu|%lld|%llx", &[Arg::I(-1), Arg::U(u64::MAX), Arg::I(-1)]),
+        "18446744073709551615|-1|ffffffffffffffff"
+    );
+    assert_eq!(cfmt("%hu|%hd", &[Arg::U(0x1_0005), Arg::I(0xFFFF)]), "5|-1");
+}

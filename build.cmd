@@ -40,6 +40,7 @@ if not defined WGAS_NOWX set "BASEFLAGS=%BASEFLAGS% /WX"
 if /i "%~1"=="test" goto :test
 if /i "%~1"=="analyze" goto :analyze
 if /i "%~1"=="fuzz" goto :fuzz
+if /i "%~1"=="hardening" goto :hardeningcmd
 set "ARCH=arm64"
 if /i "%~1"=="x64" set "ARCH=x64"
 
@@ -104,6 +105,13 @@ exit /b 0
 
 rem --- Haertung im fertigen Programm pruefen (dumpbin): Control Flow Guard, ASLR, NX, auf x64 CET-Kompatibilitaet,
 rem keine vcruntime-DLL (statisch). %2 = static: auch die UCRT statisch (Rust mit +crt-static), keine api-ms-win-crt-DLL.
+rem --- Einzelpruefung von Hand oder im Test: build.cmd hardening <exe> [static]
+:hardeningcmd
+set "ARCH=%HOSTARCH%"
+call :vsenv %ARCH% || exit /b 1
+call :hardening "%~2" %~3
+exit /b %ERRORLEVEL%
+
 :hardening
 set "HDR=%TEMP%\wgas-hdr-%RANDOM%.txt"
 dumpbin /nologo /headers /dependents "%~1" > "%HDR%" || (del "%HDR%" 2>nul & exit /b 1)
@@ -117,6 +125,7 @@ if /i "%ARCH%"=="x64" (
 findstr /i /c:"vcruntime" "%HDR%" >nul && (echo %~1: haengt von einer vcruntime-DLL ab& set "HOK=")
 if /i "%~2"=="static" (
   findstr /i /c:"api-ms-win-crt" "%HDR%" >nul && (echo %~1: haengt von der UCRT-DLL ab& set "HOK=")
+  findstr /i /c:"ucrtbase" "%HDR%" >nul && (echo %~1: haengt von ucrtbase.dll ab& set "HOK=")
 )
 del "%HDR%" 2>nul
 if not defined HOK exit /b 1
@@ -221,11 +230,14 @@ set "ASAN_OPTIONS=windows_hook_rtl_allocators=true"
 if not exist "%TOUT%" mkdir "%TOUT%"
 rem Alle Quelldateien fuer die Pruefung, ob jeder T(L"...")-Schluessel in src\i18n_table.h steht
 set "I18N_SRCS="
-for %%F in (src\*.cpp src\*.h rust\wgas\src\*.rs) do call :addsrc "%%F"
+for %%F in (src\*.cpp src\*.h) do call :addsrc "%%F"
+rem Rust-Quellen rekursiv (Unterordner wie cli\, store\); for /r liefert volle Pfade, daher in Anfuehrungszeichen
+for /r rust\wgas\src %%F in (*.rs) do call :addsrc "%%F"
 cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_decide.exe tests\test_decide.cpp /link %TLINK% %TRUST% || goto :fail
 cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_i18n.exe tests\test_i18n.cpp /link %TLINK% || goto :fail
 cl %TFLAGS% /Fo%TOUT%\ /Fe%TOUT%\test_parsers.exe tests\test_parsers.cpp src\common.cpp src\update.cpp src\i18n.cpp /link %TLINK% %SYSLIBS% winhttp.lib shell32.lib ole32.lib %TRUST% || goto :fail
 %TOUT%\test_decide.exe || goto :fail
+%TOUT%\test_i18n.exe --expect-missing 9 tests\fixtures\i18n_rust_lexer.rs || goto :fail
 %TOUT%\test_i18n.exe %I18N_SRCS% || goto :fail
 %TOUT%\test_parsers.exe || goto :fail
 call :zipinterop || goto :fail
@@ -259,7 +271,7 @@ echo OK: ZIP-Export mit 7-Zip entpackt, Inhalte identisch, falsches Passwort abg
 exit /b 0
 
 :addsrc
-set "I18N_SRCS=%I18N_SRCS% %~1"
+set "I18N_SRCS=%I18N_SRCS% "%~1""
 exit /b 0
 
 rem --- Statische Analyse (MSVC /analyze) aller Quellen beider Programme, nur uebersetzen (/c).

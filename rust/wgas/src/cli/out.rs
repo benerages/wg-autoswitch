@@ -85,6 +85,18 @@ fn with<R>(f: impl FnOnce(&mut Output) -> R) -> R {
     f(&mut g)
 }
 
+/// Bytes fuer eine umgeleitete Konsolenausgabe wie `_O_U16TEXT` (Textmodus): UTF-16 LE, jedes LF als CR LF.
+pub fn u16_text_bytes(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len().saturating_mul(2));
+    for u in s.encode_utf16() {
+        if u == u16::from(b'\n') {
+            out.extend_from_slice(&[b'\r', 0]);
+        }
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
 /// Modus festlegen (vor der ersten Ausgabe).
 pub fn set_mode(mode: Mode) {
     with(|o| *o = Output::new(mode));
@@ -173,9 +185,8 @@ mod sys {
             // SAFETY: w gueltig fuer n Einheiten.
             unsafe { WriteConsoleW(h, w.as_ptr().cast(), n, &mut done, std::ptr::null()) };
         } else {
-            // umgeleitet: UTF-16 LE wie _O_U16TEXT
-            let bytes: Vec<u8> = w.iter().flat_map(|u| u.to_le_bytes()).collect();
-            write_all(h, &bytes);
+            // umgeleitet: UTF-16 LE mit CR LF wie _O_U16TEXT
+            write_all(h, &super::u16_text_bytes(s));
         }
     }
 

@@ -53,3 +53,12 @@ fn paths_like_init_paths() {
     assert_eq!(p.exe, format!(r"{pf}\WgAutoSwitch\wgas.exe"));
     assert_eq!(p.wg_exe, format!(r"{pf}\WireGuard\wireguard.exe"));
 }
+
+#[test]
+fn redirected_console_text_is_utf16_with_crlf() {
+    // wie _O_U16TEXT (Textmodus): jedes LF wird CR LF, UTF-16 LE ohne BOM
+    use wgas::cli::out::u16_text_bytes;
+    assert_eq!(u16_text_bytes("a\nü"), vec![b'a', 0, b'\r', 0, b'\n', 0, 0xFC, 0]);
+    assert_eq!(u16_text_bytes("x\r\n"), vec![b'x', 0, b'\r', 0, b'\r', 0, b'\n', 0]);
+    assert_eq!(u16_text_bytes("\u{1F680}"), vec![0x3D, 0xD8, 0x80, 0xDE]);
+}

@@ -52,6 +52,8 @@ struct Spec {
     left: bool,
     zero: bool,
     width: usize,
+    /// Breite der Zahl wie MSVC (LLP64): ohne/l 32, ll 64, h 16, hh 8 Bit.
+    bits: u8,
     conv: char,
 }
 
@@ -72,33 +74,53 @@ fn parse_spec(s: &str) -> Option<(Spec, usize)> {
         width = width.checked_mul(10)?.checked_add(d as usize)?;
         chars.next();
     }
+    let (mut ls, mut hs) = (0u8, 0u8);
     while let Some(&(_, c)) = chars.peek() {
-        if c == 'l' || c == 'h' {
-            chars.next();
-        } else {
-            break;
+        match c {
+            'l' => ls = ls.saturating_add(1),
+            'h' => hs = hs.saturating_add(1),
+            _ => break,
         }
+        chars.next();
     }
+    let bits = match (ls, hs) {
+        (0, 1) => 16,
+        (0, h) if h >= 2 => 8,
+        (l, _) if l >= 2 => 64,
+        _ => 32,
+    };
     let (i, conv) = chars.next()?;
     matches!(conv, 's' | 'd' | 'i' | 'u' | 'x' | 'X' | 'c' | '%')
-        .then(|| (Spec { left, zero, width, conv }, i.saturating_add(conv.len_utf8())))
+        .then(|| (Spec { left, zero, width, bits, conv }, i.saturating_add(conv.len_utf8())))
 }
 
 fn render(s: &Spec, a: &Arg) -> String {
+    // Zahl wie printf: Bitmuster des Arguments auf die Breite des Platzhalters gekuerzt (Zweierkomplement)
+    let raw = match a {
+        Arg::I(v) => *v as u64,
+        Arg::U(v) => *v,
+        Arg::S(_) => 0,
+    };
+    let unsigned = match s.bits {
+        8 => u64::from(raw as u8),
+        16 => u64::from(raw as u16),
+        64 => raw,
+        _ => u64::from(raw as u32),
+    };
+    let signed = match s.bits {
+        8 => i64::from(raw as u8 as i8),
+        16 => i64::from(raw as u16 as i16),
+        64 => raw as i64,
+        _ => i64::from(raw as u32 as i32),
+    };
     let body = match (s.conv, a) {
-        ('s', Arg::S(v)) => (*v).to_string(),
-        ('d' | 'i', Arg::I(v)) => v.to_string(),
-        ('d' | 'i', Arg::U(v)) => v.to_string(),
-        ('u', Arg::U(v)) => v.to_string(),
-        ('u', Arg::I(v)) => (*v as u64).to_string(),
-        ('x', Arg::U(v)) => format!("{v:x}"),
-        ('X', Arg::U(v)) => format!("{v:X}"),
-        ('x', Arg::I(v)) => format!("{:x}", *v as u64),
-        ('X', Arg::I(v)) => format!("{:X}", *v as u64),
         ('c', Arg::S(v)) => v.chars().next().map(String::from).unwrap_or_default(),
         (_, Arg::S(v)) => (*v).to_string(),
-        (_, Arg::I(v)) => v.to_string(),
-        (_, Arg::U(v)) => v.to_string(),
+        ('d' | 'i', _) => signed.to_string(),
+        ('u', _) => unsigned.to_string(),
+        ('x', _) => format!("{unsigned:x}"),
+        ('X', _) => format!("{unsigned:X}"),
+        (_, _) => signed.to_string(),
     };
     let n = body.chars().count();
     if n >= s.width {

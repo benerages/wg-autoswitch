@@ -373,7 +373,8 @@ jobs:
           g++ $flags -o "$out/test_decide" tests/test_decide.cpp rust/target/release/libwgas_core.a -lpthread -ldl -lm
           g++ $flags -o "$out/test_i18n" tests/test_i18n.cpp
           "$out/test_decide"
-          "$out/test_i18n" src/*.cpp src/*.h
+          "$out/test_i18n" --expect-missing 9 tests/fixtures/i18n_rust_lexer.rs
+          find rust/wgas/src -name '*.rs' -print0 | xargs -0 "$out/test_i18n" src/*.cpp src/*.h
 
   # Fuzzing der Rust-Parser (cargo-fuzz mit libFuzzer + AddressSanitizer; braucht nightly, daher nur hier).
   # Je Ziel 60 s; ein Fund (Panic, Speicherfehler, verletzte Zusicherung) laesst den Job scheitern, die Eingabe
