@@ -84,10 +84,7 @@ fn reset_config_defaults() {
 #[test]
 fn no_network_off_unless_no_network_on() {
     let mut c = base();
-    assert_eq!(
-        decide(&c, &[], Connectivity::NONE, true, false).tunnel,
-        K_NO_TUNNEL
-    );
+    assert_eq!(decide(&c, &[], Connectivity::NONE, true, false).tunnel, K_NO_TUNNEL);
     c.no_network_on = true;
     assert_eq!(decide(&c, &[], Connectivity::NONE, true, false).tunnel, 0);
 }
@@ -97,31 +94,13 @@ fn trusted_and_spoofed_networks() {
     let c = base();
     let e = IfKind::ETHERNET;
     let wf = IfKind::WIFI;
-    assert_eq!(
-        tunnel(&c, &[iface(e, Some(HOME_MAC), "home.lan", None)]),
-        K_NO_TUNNEL
-    );
-    assert_eq!(
-        tunnel(&c, &[iface(e, Some(HOME_MAC), "HOME.Lan", None)]),
-        K_NO_TUNNEL
-    );
-    assert_eq!(
-        tunnel(&c, &[iface(e, Some(OTHER_MAC), "home.lan", None)]),
-        0
-    );
-    assert_eq!(
-        tunnel(&c, &[iface(wf, Some(OTHER_MAC), "", Some("MeinWLAN"))]),
-        0
-    );
+    assert_eq!(tunnel(&c, &[iface(e, Some(HOME_MAC), "home.lan", None)]), K_NO_TUNNEL);
+    assert_eq!(tunnel(&c, &[iface(e, Some(HOME_MAC), "HOME.Lan", None)]), K_NO_TUNNEL);
+    assert_eq!(tunnel(&c, &[iface(e, Some(OTHER_MAC), "home.lan", None)]), 0);
+    assert_eq!(tunnel(&c, &[iface(wf, Some(OTHER_MAC), "", Some("MeinWLAN"))]), 0);
     assert_eq!(tunnel(&c, &[iface(wf, None, "", Some("MeinWLAN"))]), 0);
-    assert_eq!(
-        tunnel(&c, &[iface(wf, Some(HOME_MAC), "", Some("meinwlan"))]),
-        0
-    );
-    assert_eq!(
-        tunnel(&c, &[iface(wf, Some(HOME_MAC), "", Some("MeinWLAN"))]),
-        K_NO_TUNNEL
-    );
+    assert_eq!(tunnel(&c, &[iface(wf, Some(HOME_MAC), "", Some("meinwlan"))]), 0);
+    assert_eq!(tunnel(&c, &[iface(wf, Some(HOME_MAC), "", Some("MeinWLAN"))]), K_NO_TUNNEL);
     assert_eq!(tunnel(&c, &[iface(e, Some(OTHER_MAC), "", None)]), 0); // Handy-Hotspot
 }
 
@@ -144,13 +123,7 @@ fn multiple_interfaces() {
 #[test]
 fn unknown_state_is_fail_safe() {
     let c = base();
-    let d = decide(
-        &c,
-        &[iface(IfKind::ETHERNET, Some(HOME_MAC), "home.lan", None)],
-        INET,
-        false,
-        false,
-    );
+    let d = decide(&c, &[iface(IfKind::ETHERNET, Some(HOME_MAC), "home.lan", None)], INET, false, false);
     assert!(d.tunnel == 0 && d.fail_safe);
 }
 
@@ -182,13 +155,7 @@ fn captive_episode() {
     assert_eq!(captive_remaining(&mut e, true, 1000, TO), TO);
     assert!(!captive_update(&mut e, 111, cons, 1000 + TO - 1, TO) && !e.expired);
     assert_eq!(captive_remaining(&mut e, true, 1000 + TO - 1, TO), 1);
-    assert!(!captive_update(
-        &mut e,
-        111,
-        Connectivity::UNKNOWN,
-        2000,
-        TO
-    ));
+    assert!(!captive_update(&mut e, 111, Connectivity::UNKNOWN, 2000, TO));
     assert!(captive_update(&mut e, 111, cons, 1000 + TO, TO) && e.expired);
     assert!(!captive_update(&mut e, 111, cons, 1000 + 2 * TO, TO) && e.expired);
     assert_eq!(captive_remaining(&mut e, false, 1000 + 2 * TO, TO), 0);
@@ -294,12 +261,7 @@ fn fingerprint_semantics() {
     assert_ne!(net_fingerprint(&[a]), net_fingerprint(&[]));
     let ab = [
         iface(IfKind::ETHERNET, Some(HOME_MAC), "home.lan", None),
-        iface(
-            IfKind::WIFI,
-            Some(OFFICE_MAC),
-            "corp.example",
-            Some("Office"),
-        ),
+        iface(IfKind::WIFI, Some(OFFICE_MAC), "corp.example", Some("Office")),
     ];
     assert_eq!(net_fingerprint(&ab), net_fingerprint(&[ab[1], ab[0]]));
     assert_ne!(net_fingerprint(&[a, a]), net_fingerprint(&[]));

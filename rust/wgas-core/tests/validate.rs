@@ -29,13 +29,7 @@ fn mac_helpers() {
 
 #[test]
 fn tunnel_names() {
-    for ok in [
-        "wg-home",
-        "a_b=c+d.e-f",
-        "com10",
-        "console",
-        "12345678901234567890123456789012",
-    ] {
+    for ok in ["wg-home", "a_b=c+d.e-f", "com10", "console", "12345678901234567890123456789012"] {
         assert!(is_valid_tunnel_name(&w(ok)), "{ok}");
     }
     for bad in [
@@ -99,11 +93,7 @@ fn ssid_compare_keeps_non_bmp() {
 #[test]
 fn rule_names_and_dns_suffix() {
     assert!(is_valid_rule_name(&w("home-lan_1.x")));
-    assert!(
-        !is_valid_rule_name(&w(""))
-            && !is_valid_rule_name(&w("a b"))
-            && !is_valid_rule_name(&w("a=b"))
-    );
+    assert!(!is_valid_rule_name(&w("")) && !is_valid_rule_name(&w("a b")) && !is_valid_rule_name(&w("a=b")));
     let max_rule: String = "r".repeat(47);
     assert!(is_valid_rule_name(&w(&max_rule)));
     assert!(!is_valid_rule_name(&w(&(max_rule + "r"))));

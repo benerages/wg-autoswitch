@@ -5,7 +5,9 @@
 
 use crate::WChar;
 use crate::decide;
+use crate::guard;
 use crate::health;
+use crate::notify;
 use crate::types::*;
 use crate::validate;
 use core::mem::{offset_of, size_of};
@@ -333,4 +335,85 @@ pub extern "C" fn wgas_health_on_dead(fails: i32, can_fallback: bool) -> HealthA
 #[unsafe(no_mangle)]
 pub extern "C" fn wgas_health_backoff_ms(fails: i32) -> u64 {
     health::health_backoff_ms(fails)
+}
+
+/// # Safety
+/// `i` gueltig.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_guard_decide(i: *const GuardInput) -> GuardWant {
+    guard::guard_decide(unsafe { &*i })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wgas_guard_begin_switch(
+    mode: LeakMode,
+    want_tunnel: bool,
+    untrusted: bool,
+    tunnel_up: bool,
+    paused: bool,
+    portal: bool,
+    capped_here: bool,
+) -> bool {
+    guard::guard_begin_switch(mode, want_tunnel, untrusted, tunnel_up, paused, portal, capped_here)
+}
+
+/// # Safety
+/// `v.target` ist nullptr oder nullterminiert und bleibt waehrend des Aufrufs gueltig.
+unsafe fn switch_state(v: &SwitchView) -> notify::SwitchState<'_> {
+    notify::SwitchState {
+        connected: v.connected,
+        automatic: v.automatic,
+        fallback: v.fallback,
+        seq: v.seq,
+        target: unsafe { cstr(v.target) },
+    }
+}
+
+/// # Safety
+/// `n` beschreibbar, `v` gueltig (Text siehe Modul-Vertrag).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_switch_note_on_status(n: *mut SwitchNotifier, v: *const SwitchView, now_ms: u64) -> bool {
+    unsafe { notify::switch_note_on_status(&mut *n, &switch_state(&*v), now_ms) }
+}
+
+/// # Safety
+/// `n` beschreibbar, `v` gueltig (Text siehe Modul-Vertrag).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_switch_note_on_timer(n: *mut SwitchNotifier, v: *const SwitchView, now_ms: u64) -> bool {
+    unsafe { notify::switch_note_on_timer(&mut *n, &switch_state(&*v), now_ms) }
+}
+
+/// # Safety
+/// `c` gueltig; `if_rule` siehe [`slice`] (`n_if` Eintraege zu je `K_RULE_LEN` Zeichen); `target` siehe
+/// Modul-Vertrag; `if_idx` beschreibbar.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_switch_note_reason(
+    c: *const Config,
+    if_rule: *const [WChar; K_RULE_LEN],
+    n_if: i32,
+    target: *const WChar,
+    if_idx: *mut i32,
+) -> SwitchReason {
+    let (reason, idx) = unsafe { notify::switch_note_reason(&*c, slice(if_rule, n_if), cstr(target)) };
+    unsafe { if_idx.write(idx) };
+    reason
+}
+
+/// # Safety
+/// Siehe [`slice`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_wifi_name_missing(ifs: *const IfInfo, n: i32) -> bool {
+    notify::wifi_name_missing(unsafe { slice(ifs, n) })
+}
+
+/// # Safety
+/// `h` beschreibbar.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgas_location_hint_update(
+    h: *mut LocationHint,
+    valid: bool,
+    missing: bool,
+    now_ms: u64,
+) -> bool {
+    unsafe { notify::location_hint_update(&mut *h, valid, missing, now_ms) }
 }

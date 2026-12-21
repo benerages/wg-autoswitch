@@ -13,10 +13,7 @@ fn z(s: &str) -> Vec<WChar> {
 fn exports_follow_rust_functions() {
     unsafe {
         let mut mac = [0u8; 6];
-        assert!(wgas_parse_mac(
-            z("00-11-22-33-44-55").as_ptr(),
-            mac.as_mut_ptr()
-        ));
+        assert!(wgas_parse_mac(z("00-11-22-33-44-55").as_ptr(), mac.as_mut_ptr()));
         assert_eq!(mac, [0, 0x11, 0x22, 0x33, 0x44, 0x55]);
         let mut v = 0u32;
         assert!(wgas_parse_uint(z("2500").as_ptr(), &mut v) && v == 2500);

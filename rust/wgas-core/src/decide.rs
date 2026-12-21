@@ -69,10 +69,7 @@ pub fn rule_strong_enough(r: &Rule) -> bool {
 
 /// Index der ersten passenden Regel oder -1.
 pub fn match_rule(c: &Config, f: &IfInfo) -> i32 {
-    rules(c)
-        .iter()
-        .position(|r| rule_matches(r, f))
-        .map_or(-1, |i| i as i32)
+    rules(c).iter().position(|r| rule_matches(r, f)).map_or(-1, |i| i as i32)
 }
 
 const FNV_OFFSET: u64 = 14695981039346656037;
@@ -94,9 +91,7 @@ pub fn net_fingerprint(ifs: &[IfInfo]) -> u64 {
             f.gw_mac.iter().for_each(|&b| mix(u32::from(b)));
         }
         mix(0xFD);
-        wstr(&f.dns_suffix)
-            .iter()
-            .for_each(|&c| mix(ascii_lower(c) as u32));
+        wstr(&f.dns_suffix).iter().for_each(|&c| mix(ascii_lower(c) as u32));
         mix(0xFF);
         mix(u32::from(f.has_ssid));
         if f.has_ssid {
@@ -112,39 +107,22 @@ pub fn net_fingerprint(ifs: &[IfInfo]) -> u64 {
 }
 
 /// Kernentscheid (`Decide`): Regeln, Fail-safe, mehrere Schnittstellen, Captive Portal.
-pub fn decide(
-    c: &Config,
-    ifs: &[IfInfo],
-    conn: Connectivity,
-    state_known: bool,
-    captive_expired: bool,
-) -> Decision {
-    let mut d = Decision {
-        tunnel: K_NO_TUNNEL,
-        ..Decision::default()
-    };
+pub fn decide(c: &Config, ifs: &[IfInfo], conn: Connectivity, state_known: bool, captive_expired: bool) -> Decision {
+    let mut d = Decision { tunnel: K_NO_TUNNEL, ..Decision::default() };
     if !state_known {
         d.tunnel = c.default_tunnel;
         d.fail_safe = true;
         return d;
     }
     if ifs.is_empty() {
-        d.tunnel = if c.no_network_on {
-            c.default_tunnel
-        } else {
-            K_NO_TUNNEL
-        };
+        d.tunnel = if c.no_network_on { c.default_tunnel } else { K_NO_TUNNEL };
         return d;
     }
     let mut chosen = K_NO_TUNNEL;
     let mut conflict = false;
     for f in ifs {
         let r = match_rule(c, f);
-        let want = if r >= 0 {
-            c.rules[r as usize].tunnel
-        } else {
-            c.default_tunnel
-        };
+        let want = if r >= 0 { c.rules[r as usize].tunnel } else { c.default_tunnel };
         if want == K_NO_TUNNEL {
             continue;
         }
@@ -156,11 +134,7 @@ pub fn decide(
     }
     d.conflict = conflict;
     d.tunnel = if conflict { c.default_tunnel } else { chosen };
-    if d.tunnel != K_NO_TUNNEL
-        && conn == Connectivity::CONSTRAINED
-        && c.captive_wait
-        && !captive_expired
-    {
+    if d.tunnel != K_NO_TUNNEL && conn == Connectivity::CONSTRAINED && c.captive_wait && !captive_expired {
         d.tunnel = K_NO_TUNNEL;
         d.captive_hold = true;
     }
@@ -168,19 +142,9 @@ pub fn decide(
 }
 
 /// Vor `decide`: beendet die Episode bei Netzwechsel oder Internet; true, wenn die Wartezeit gerade ablief.
-pub fn captive_update(
-    e: &mut CaptiveEpisode,
-    fp: u64,
-    conn: Connectivity,
-    now_ms: u64,
-    timeout_ms: u64,
-) -> bool {
+pub fn captive_update(e: &mut CaptiveEpisode, fp: u64, conn: Connectivity, now_ms: u64, timeout_ms: u64) -> bool {
     if fp != e.fp || conn == Connectivity::INTERNET {
-        *e = CaptiveEpisode {
-            fp,
-            since_ms: 0,
-            expired: false,
-        };
+        *e = CaptiveEpisode { fp, since_ms: 0, expired: false };
     }
     if e.since_ms != 0 && !e.expired && now_ms.wrapping_sub(e.since_ms) >= timeout_ms {
         e.expired = true;
@@ -198,9 +162,5 @@ pub fn captive_remaining(e: &mut CaptiveEpisode, hold: bool, now_ms: u64, timeou
         e.since_ms = if now_ms != 0 { now_ms } else { 1 };
     }
     let elapsed = now_ms.saturating_sub(e.since_ms);
-    if elapsed >= timeout_ms {
-        1
-    } else {
-        timeout_ms - elapsed
-    }
+    if elapsed >= timeout_ms { 1 } else { timeout_ms - elapsed }
 }

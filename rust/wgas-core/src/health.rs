@@ -7,20 +7,11 @@ use crate::types::*;
 
 /// Beim (Neu-)Start: alles auf 0, Anlaufzeit beginnt bei `now_ms`.
 pub fn health_reset(h: &mut TunnelHealth, now_ms: u64) {
-    *h = TunnelHealth {
-        start_ms: now_ms,
-        ..TunnelHealth::default()
-    };
+    *h = TunnelHealth { start_ms: now_ms, ..TunnelHealth::default() };
 }
 
 /// Ein Takt der Ueberwachung mit den Adapterzaehlern (empfangen, gesendet, verworfen).
-pub fn health_update(
-    h: &mut TunnelHealth,
-    now_ms: u64,
-    rx: u64,
-    tx: u64,
-    disc: u64,
-) -> HealthVerdict {
+pub fn health_update(h: &mut TunnelHealth, now_ms: u64, rx: u64, tx: u64, disc: u64) -> HealthVerdict {
     // Erste Messung, Zaehler kleiner (Adapter neu) oder grosse Messluecke (Standby): neue Basis, kein Urteil.
     let gap = h.have && (now_ms < h.last_ms || now_ms - h.last_ms > K_HEALTH_GAP_MS);
     if gap {

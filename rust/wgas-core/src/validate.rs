@@ -12,11 +12,7 @@ const fn ch(c: char) -> WChar {
 }
 
 pub fn ascii_lower(c: WChar) -> WChar {
-    if (ch('A')..=ch('Z')).contains(&c) {
-        c - ch('A') + ch('a')
-    } else {
-        c
-    }
+    if (ch('A')..=ch('Z')).contains(&c) { c - ch('A') + ch('a') } else { c }
 }
 
 fn is_digit(c: WChar) -> bool {
@@ -38,10 +34,7 @@ pub fn str_eq(a: &[WChar], b: &[WChar]) -> bool {
 
 pub fn str_ieq(a: &[WChar], b: &[WChar]) -> bool {
     let (a, b) = (wstr(a), wstr(b));
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(&x, &y)| ascii_lower(x) == ascii_lower(y))
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| ascii_lower(x) == ascii_lower(y))
 }
 
 pub fn starts_with_i(s: &[WChar], prefix: &[WChar]) -> bool {
@@ -140,28 +133,17 @@ pub fn parse_seconds(s: &[WChar]) -> Option<u32> {
 /// Reservierte Windows-Geraetenamen (CON, PRN, AUX, NUL, COM1-9, LPT1-9), auch mit Endung.
 pub fn is_reserved_dos_name(s: &[WChar]) -> bool {
     let s = wstr(s);
-    let base: Vec<WChar> = s
-        .iter()
-        .copied()
-        .take_while(|&c| c != ch('.'))
-        .map(ascii_lower)
-        .collect();
+    let base: Vec<WChar> = s.iter().copied().take_while(|&c| c != ch('.')).map(ascii_lower).collect();
     let is = |name: &str| base.iter().copied().eq(name.chars().map(ch));
     match base.len() {
         3 => is("con") || is("prn") || is("aux") || is("nul"),
-        4 => {
-            (ch('1')..=ch('9')).contains(&base[3])
-                && (is_prefix(&base, "com") || is_prefix(&base, "lpt"))
-        }
+        4 => (ch('1')..=ch('9')).contains(&base[3]) && (is_prefix(&base, "com") || is_prefix(&base, "lpt")),
         _ => false,
     }
 }
 
 fn is_prefix(base: &[WChar], p: &str) -> bool {
-    base.iter()
-        .copied()
-        .zip(p.chars().map(ch))
-        .all(|(a, b)| a == b)
+    base.iter().copied().zip(p.chars().map(ch)).all(|(a, b)| a == b)
 }
 
 /// Tunnelname wie WireGuard fuer Windows: [A-Za-z0-9_=+.-], 1..32 Zeichen, nicht "none", nicht auf "."

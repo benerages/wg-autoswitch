@@ -13,7 +13,9 @@ pub type WChar = u32;
 
 pub mod decide;
 pub mod ffi;
+pub mod guard;
 pub mod health;
+pub mod notify;
 pub mod text;
 pub mod types;
 pub mod validate;

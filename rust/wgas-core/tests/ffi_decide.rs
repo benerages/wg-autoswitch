@@ -27,10 +27,7 @@ fn decide_export_matches_semantics() {
         let d = wgas_decide(&*c, core::ptr::null(), -1, Connectivity::NONE, true, false);
         assert!(d.fail_safe && d.tunnel == 0);
         assert_eq!(wgas_net_fingerprint(f.as_ptr(), 1), net_fingerprint(&f));
-        assert_eq!(
-            wgas_net_fingerprint(core::ptr::null(), 0),
-            net_fingerprint(&[])
-        );
+        assert_eq!(wgas_net_fingerprint(core::ptr::null(), 0), net_fingerprint(&[]));
         assert_eq!(wgas_match_rule(&*c, &f[0]), -1);
         let r = Rule::zeroed();
         assert!(!wgas_rule_matches(&r, &f[0]) && !wgas_rule_strong_enough(&r));
@@ -41,20 +38,8 @@ fn decide_export_matches_semantics() {
 fn captive_exports() {
     let mut e = CaptiveEpisode::default();
     unsafe {
-        assert!(!wgas_captive_update(
-            &mut e,
-            1,
-            Connectivity::CONSTRAINED,
-            10,
-            100
-        ));
+        assert!(!wgas_captive_update(&mut e, 1, Connectivity::CONSTRAINED, 10, 100));
         assert_eq!(wgas_captive_remaining(&mut e, true, 10, 100), 100);
-        assert!(wgas_captive_update(
-            &mut e,
-            1,
-            Connectivity::CONSTRAINED,
-            110,
-            100
-        ));
+        assert!(wgas_captive_update(&mut e, 1, Connectivity::CONSTRAINED, 110, 100));
     }
 }
