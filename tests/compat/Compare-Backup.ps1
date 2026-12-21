@@ -134,6 +134,9 @@ function Invoke-RestoreRun($run, [byte[]] $backup) {
         Check "${n}: keine Reste im Tunnelordner" (-not (Get-ChildItem $tunDir -Filter "$b*" | Where-Object Name -ne "$b.conf.dpapi")) $r.Out
         $null = Wgas $run.Exe @('export', $zip, (New-PwFile $zipPw))
         Test-Export "$n nach Ruecksetzen" @{ $a = "$dir\$a.conf"; $b = "$dir\$a.conf"; 'wgas-ci-c' = "$dir\$b.conf" }
+        # wieder derselbe Stand wie im C++-Durchgang (Tunnel b, config.ini.bak)
+        $r = Wgas $run.Exe @('restore', $bak, (New-PwFile $pw))
+        Check "${n}: restore nach dem Ruecksetzen" ($r.Code -eq 0) $r.Out
     }
     # liegengebliebene Sicherung eines Tunnels: nie ueberschreiben
     Set-Content "$tunDir\$b.conf.dpapi.bak" 'einzige Kopie'
