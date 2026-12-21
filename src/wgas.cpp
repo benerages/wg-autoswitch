@@ -3215,7 +3215,19 @@ bool ReadPasswordFile(const wchar_t* path, Password& pw) {
 }
 
 // Passwort aus /pwfile oder von der Konsole (Sicherung: zweimal, mindestens kMinBackupPasswordChars Zeichen).
-bool GetBackupPassword(const wchar_t* pwfile, bool forBackup, Password& pw) {
+// prompt: Text der ersten Abfrage (nullptr = Sicherung bzw. Wiederherstellung). asciiOnly: nur druckbares ASCII
+// (ZIP-Export), geprueft vor der zweiten Abfrage.
+bool PasswordAsciiOk(const wchar_t* s, int n) {
+    for (int i = 0; i < n; ++i)
+        if (s[i] < 0x20 || s[i] > 0x7E) return false;
+    return true;
+}
+
+void ErrZipPasswordAscii() {
+    Err(T(L"Fehler: Für das ZIP-Archiv nur Buchstaben ohne Umlaute, Ziffern, Leer- und Satzzeichen verwenden (ASCII). Andere Zeichen kodieren ZIP-Programme unterschiedlich; das Archiv liesse sich dann nicht überall öffnen.\n"));
+}
+
+bool GetBackupPassword(const wchar_t* pwfile, bool forBackup, Password& pw, const wchar_t* prompt = nullptr, bool asciiOnly = false) {
     ZeroMemory(&pw, sizeof pw);
     if (pwfile) {
         if (!ReadPasswordFile(pwfile, pw)) return false;
@@ -3227,11 +3239,17 @@ bool GetBackupPassword(const wchar_t* pwfile, bool forBackup, Password& pw) {
             Err(T(L"Fehler: Das Passwort muss mindestens %d Zeichen lang sein.\n"), kMinBackupPasswordChars);
             return false;
         }
+        if (asciiOnly && !ZipAesPasswordOk(reinterpret_cast<const BYTE*>(pw.utf8), pw.len)) {
+            SecureZeroMemory(&pw, sizeof pw);
+            ErrZipPasswordAscii();
+            return false;
+        }
         return true;
     }
     static wchar_t a[kMaxPwChars * 2 + 8], b[kMaxPwChars * 2 + 8];
     int an = 0, bn = 0;
-    bool ok = PromptPassword(forBackup ? T(L"Passwort für die Sicherung: ") : T(L"Passwort der Sicherung: "), a, _countof(a), an);
+    if (!prompt) prompt = forBackup ? T(L"Passwort für die Sicherung: ") : T(L"Passwort der Sicherung: ");
+    bool ok = PromptPassword(prompt, a, _countof(a), an);
     if (ok && an == 0) {
         Err(T(L"Fehler: Kein Passwort angegeben.\n"));
         ok = false;
@@ -3240,6 +3258,9 @@ bool GetBackupPassword(const wchar_t* pwfile, bool forBackup, Password& pw) {
         ok = false;
     } else if (ok && forBackup && CountChars(a, an) < kMinBackupPasswordChars) {
         Err(T(L"Fehler: Das Passwort muss mindestens %d Zeichen lang sein.\n"), kMinBackupPasswordChars);
+        ok = false;
+    } else if (ok && asciiOnly && !PasswordAsciiOk(a, an)) {
+        ErrZipPasswordAscii();
         ok = false;
     }
     if (ok && forBackup) {
@@ -3292,6 +3313,46 @@ void ListUnsavedTunnels(const wchar_t (*saved)[kNameLen], int n, wchar_t* out, s
     }
 }
 
+// Namen der von WG-AutoSwitch gespeicherten Tunnel: Dateien <name>.conf.dpapi bzw. Altbestand <name>.conf im
+// Tunnelordner, je Name einmal. Kein Tunnelordner = keine Tunnel. false = Meldung ist ausgegeben.
+bool ListSavedTunnels(wchar_t (*names)[kNameLen], int cap, int& n) {
+    n = 0;
+    wchar_t pattern[MAX_PATH];
+    if (!FormatExact(pattern, _countof(pattern), L"%ls\\*", g_paths.tunDir)) { PrintError(g_paths.tunDir, ERROR_FILENAME_EXCED_RANGE); return false; }
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return true;
+        PrintError(g_paths.tunDir, e);
+        return false;
+    }
+    bool ok = true;
+    do {
+        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        const int fl = StrLen(fd.cFileName);
+        const int dn = StrLen(kDpapiSuffix), pn = StrLen(kPlainSuffix);
+        int stemLen = 0;
+        if (fl > dn && StrIEq(fd.cFileName + fl - dn, kDpapiSuffix)) stemLen = fl - dn;
+        else if (fl > pn && StrIEq(fd.cFileName + fl - pn, kPlainSuffix)) stemLen = fl - pn;
+        if (stemLen <= 0 || stemLen >= kNameLen) continue;
+        wchar_t stem[kNameLen];
+        StrCopy(stem, static_cast<SizeT>(stemLen + 1), fd.cFileName);
+        if (!IsValidTunnelName(stem)) continue;
+        bool dup = false;
+        for (int i = 0; i < n && !dup; ++i) dup = StrIEq(names[i], stem);
+        if (dup) continue;
+        if (n >= cap) {
+            Err(T(L"Fehler: Zu viele Tunnel (höchstens %d).\n"), cap);
+            ok = false;
+            break;
+        }
+        StrCopy(names[n++], kNameLen, stem);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok;
+}
+
 // Liest config.ini und alle von WG-AutoSwitch gespeicherten Tunnel (entschluesselt) in den Container.
 // notSaved: Tunnel, die nicht hineinkommen (siehe ListUnsavedTunnels). false = Meldung ist ausgegeben.
 bool CollectBackup(BackupBuf& b, int& tunnels, wchar_t* notSaved, size_t notSavedCap) {
@@ -3312,45 +3373,10 @@ bool CollectBackup(BackupBuf& b, int& tunnels, wchar_t* notSaved, size_t notSave
     LocalFree(cfg);
     if (!cfgOk) { PrintError(g_paths.cfg, ce); return false; }
 
-    // Tunnel = Dateien <name>.conf.dpapi bzw. Altbestand <name>.conf im Tunnelordner (je Name einmal).
     static wchar_t names[kBackupMaxEntries][kNameLen];
     int n = 0;
-    wchar_t pattern[MAX_PATH];
-    if (!FormatExact(pattern, _countof(pattern), L"%ls\\*", g_paths.tunDir)) { PrintError(g_paths.tunDir, ERROR_FILENAME_EXCED_RANGE); return false; }
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) {
-        const DWORD e = GetLastError();
-        if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) {
-            PrintError(g_paths.tunDir, e);
-            return false;
-        }
-        ListUnsavedTunnels(names, 0, notSaved, notSavedCap);   // noch keine eigenen Tunnel
-        return true;
-    }
+    if (!ListSavedTunnels(names, kBackupMaxEntries - 1, n)) return false;
     bool ok = true;
-    do {
-        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
-        const int fl = StrLen(fd.cFileName);
-        const int dn = StrLen(kDpapiSuffix), pn = StrLen(kPlainSuffix);
-        int stemLen = 0;
-        if (fl > dn && StrIEq(fd.cFileName + fl - dn, kDpapiSuffix)) stemLen = fl - dn;
-        else if (fl > pn && StrIEq(fd.cFileName + fl - pn, kPlainSuffix)) stemLen = fl - pn;
-        if (stemLen <= 0 || stemLen >= kNameLen) continue;
-        wchar_t stem[kNameLen];
-        StrCopy(stem, static_cast<SizeT>(stemLen + 1), fd.cFileName);
-        if (!IsValidTunnelName(stem)) continue;
-        bool dup = false;
-        for (int i = 0; i < n && !dup; ++i) dup = StrIEq(names[i], stem);
-        if (dup) continue;
-        if (n >= kBackupMaxEntries - 1) {
-            Err(T(L"Fehler: Zu viele Tunnel für eine Sicherung (höchstens %d).\n"), kBackupMaxEntries - 1);
-            ok = false;
-            break;
-        }
-        StrCopy(names[n++], kNameLen, stem);
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
     for (int i = 0; ok && i < n; ++i) {
         BYTE* plain = nullptr;
         DWORD len = 0;
@@ -3372,9 +3398,13 @@ bool CollectBackup(BackupBuf& b, int& tunnels, wchar_t* notSaved, size_t notSave
     return ok;
 }
 
-// Schreibt die Sicherung atomar: neue Nachbardatei, auf die Platte, zuruecklesen und mit dem Passwort pruefen,
-// dann per Umbenennen ersetzen. Bei jedem Fehler bleibt eine vorhandene Zieldatei unveraendert.
-bool WriteBackupFile(const wchar_t* target, const BYTE* data, DWORD len, const BackupBuf& plain, const Password& pw) {
+// Prueft die zurueckgelesene Datei (Inhalt, Laenge, Kontext des Aufrufers).
+using VerifyWritten = bool (*)(const BYTE* data, DWORD len, const void* ctx);
+
+// Schreibt atomar: neue Nachbardatei, auf die Platte, zuruecklesen und mit verify pruefen, dann per Umbenennen
+// ersetzen. Bei jedem Fehler bleibt eine vorhandene Zieldatei unveraendert. failFmt: Meldung mit %lu (Fehler).
+bool WriteVerifiedFile(const wchar_t* target, const BYTE* data, DWORD len, DWORD maxLen, VerifyWritten verify,
+                       const void* ctx, const wchar_t* failFmt) {
     wchar_t tmp[MAX_PATH + 32];
     if (!FormatExact(tmp, _countof(tmp), L"%ls.%lu.tmp", target, GetCurrentProcessId()) || StrLen(tmp) >= MAX_PATH) {
         PrintError(target, ERROR_FILENAME_EXCED_RANGE);
@@ -3390,20 +3420,16 @@ bool WriteBackupFile(const wchar_t* target, const BYTE* data, DWORD len, const B
     if (err == NO_ERROR) {
         BYTE* back = nullptr;
         DWORD backLen = 0;
-        if (!ReadSmallFile(tmp, kBackupMaxFileBytes, true, back, backLen)) {
+        if (!ReadSmallFile(tmp, maxLen, true, back, backLen)) {
             err = GetLastError();
         } else {
-            BYTE* check = nullptr;
-            DWORD checkLen = 0;
-            if (!BackupDecrypt(back, backLen, reinterpret_cast<const BYTE*>(pw.utf8), pw.len, check, checkLen) ||
-                checkLen != plain.len || memcmp(check, plain.p, plain.len) != 0)
-                err = ERROR_INVALID_DATA;
-            BackupFreeBytes(check, checkLen);
+            if (backLen != len || memcmp(back, data, len) != 0 || !verify(back, backLen, ctx)) err = ERROR_INVALID_DATA;
+            SecureZeroMemory(back, backLen);
             LocalFree(back);
         }
         if (err != NO_ERROR) {
             DeleteFileW(tmp);
-            Err(T(L"Fehler: Die geschriebene Sicherung liess sich nicht prüfen (Fehler %lu) und wurde verworfen.\n"), err);
+            Err(failFmt, err);
             return false;
         }
     }
@@ -3414,6 +3440,27 @@ bool WriteBackupFile(const wchar_t* target, const BYTE* data, DWORD len, const B
         return false;
     }
     return true;
+}
+
+// Sicherung: zuruecklesen, mit dem Passwort entschluesseln und mit dem Klartext vergleichen.
+struct BackupCheck {
+    const BackupBuf* plain;
+    const Password*  pw;
+};
+
+bool WriteBackupFile(const wchar_t* target, const BYTE* data, DWORD len, const BackupBuf& plain, const Password& pw) {
+    const BackupCheck c = { &plain, &pw };
+    auto verify = [](const BYTE* d, DWORD n, const void* ctx) {
+        const BackupCheck& k = *static_cast<const BackupCheck*>(ctx);
+        BYTE* check = nullptr;
+        DWORD checkLen = 0;
+        const bool ok = BackupDecrypt(d, n, reinterpret_cast<const BYTE*>(k.pw->utf8), k.pw->len, check, checkLen) &&
+                        checkLen == k.plain->len && memcmp(check, k.plain->p, k.plain->len) == 0;
+        BackupFreeBytes(check, checkLen);
+        return ok;
+    };
+    return WriteVerifiedFile(target, data, len, kBackupMaxFileBytes, verify, &c,
+                             T(L"Fehler: Die geschriebene Sicherung liess sich nicht prüfen (Fehler %lu) und wurde verworfen.\n"));
 }
 
 int CmdBackup(const wchar_t* file, const Password& pw) {
@@ -3441,6 +3488,83 @@ int CmdBackup(const wchar_t* file, const Password& pw) {
         BackupFreeBytes(enc, encLen);
     }
     BackupBufFree(b);
+    return rc;
+}
+
+// Tunnel-Export: alle gespeicherten Tunnel als <name>.conf in einem ZIP mit AES-256 (oeffnen mit 7-Zip, WinRAR,
+// Keka). Geschrieben wird atomar mit Rueckleseprobe (Passwort, HMAC, Inhalt jeder Datei).
+struct ExportCheck {
+    const ZipFileIn* files;
+    int              n;
+    const Password*  pw;
+};
+
+int CmdExport(const wchar_t* file, const Password& pw) {
+    if (!ZipAesPasswordOk(reinterpret_cast<const BYTE*>(pw.utf8), pw.len)) {
+        ErrZipPasswordAscii();
+        return 1;
+    }
+    static wchar_t names[kZipAesMaxFiles][kNameLen];
+    static wchar_t zipNames[kZipAesMaxFiles][kNameLen + 8];
+    static ZipFileIn files[kZipAesMaxFiles];
+    BYTE* plains[kZipAesMaxFiles] = {};
+    DWORD lens[kZipAesMaxFiles] = {};
+    int n = 0;
+    if (!ListSavedTunnels(names, static_cast<int>(kZipAesMaxFiles), n)) return 1;
+    if (n == 0) {
+        Err(T(L"Fehler: In WG-AutoSwitch sind keine Tunnel gespeichert – es gibt nichts zu exportieren.\n"));
+        return 1;
+    }
+    int rc = 1;
+    bool ok = true;
+    for (int i = 0; ok && i < n; ++i) {
+        DWORD e = NO_ERROR;
+        if (!ReadTunnelConfig(g_paths, names[i], plains[i], lens[i])) e = GetLastError() ? GetLastError() : ERROR_INVALID_DATA;
+        else if (lens[i] == 0) e = ERROR_INVALID_DATA;
+        else if (lens[i] > kMaxTunnelBytes) e = ERROR_FILE_TOO_LARGE;
+        else if (!FormatExact(zipNames[i], _countof(zipNames[i]), L"%ls.conf", names[i])) e = ERROR_FILENAME_EXCED_RANGE;
+        if (e != NO_ERROR) {
+            Err(T(L"Fehler: Tunnel «%ls» lässt sich nicht exportieren (Fehler %lu). Der Export wurde abgebrochen.\n"), names[i], e);
+            ok = false;
+            break;
+        }
+        files[i] = { zipNames[i], plains[i], lens[i] };
+    }
+    if (ok) {
+        BYTE* zip = nullptr;
+        DWORD zipLen = 0;
+        if (!ZipAesBuild(files, n, reinterpret_cast<const BYTE*>(pw.utf8), pw.len, zip, zipLen)) {
+            PrintError(T(L"ZIP-Archiv verschlüsseln"), GetLastError());
+        } else {
+            const ExportCheck c = { files, n, &pw };
+            auto verify = [](const BYTE* d, DWORD len, const void* ctx) {
+                const ExportCheck& k = *static_cast<const ExportCheck*>(ctx);
+                return ZipAesVerify(d, len, k.files, k.n, reinterpret_cast<const BYTE*>(k.pw->utf8), k.pw->len);
+            };
+            if (WriteVerifiedFile(file, zip, zipLen, kBackupMaxFileBytes, verify, &c,
+                                  T(L"Fehler: Das geschriebene ZIP-Archiv liess sich nicht prüfen (Fehler %lu) und wurde verworfen.\n"))) {
+                wchar_t full[MAX_PATH];
+                const DWORD fn = GetFullPathNameW(file, MAX_PATH, full, nullptr);
+                Out(T(L"Tunnel exportiert: %ls\nInhalt: %d Tunnel als .conf-Dateien, verschlüsselt mit AES-256 (ZIP). Öffnen mit 7-Zip, WinRAR oder Keka – der Windows-Explorer kann solche ZIP-Archive nicht entpacken.\n"),
+                    fn && fn < MAX_PATH ? full : file, n);
+                Out(T(L"WICHTIG: Das Archiv enthält die privaten Schlüssel der Tunnel und ist nur durch das Passwort geschützt. Die Dateinamen (Tunnelnamen) sind darin lesbar.\n"));
+                wchar_t notSaved[kMaxKnown * (kNameLen + 4)];
+                ListUnsavedTunnels(names, n, notSaved, _countof(notSaved));
+                if (notSaved[0])
+                    Warn(T(L"WARNUNG: Nicht im Export: %ls. Diese Tunnel sind nicht in WG-AutoSwitch gespeichert (zum Beispiel in der WireGuard-App angelegt) oder fehlen.\n"),
+                         notSaved);
+                rc = 0;
+            }
+            BackupFreeBytes(zip, zipLen);
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        if (plains[i]) {
+            SecureZeroMemory(plains[i], lens[i]);
+            LocalFree(plains[i]);
+        }
+    }
+    SecureZeroMemory(files, sizeof files);
     return rc;
 }
 
@@ -3634,6 +3758,23 @@ int DispatchBackup(bool backup, const wchar_t* file, const wchar_t* pwfile) {
         ReleaseMutex(lock);
         CloseHandle(lock);
         AuditAdmin(backup ? L"backup" : L"restore", 1, &file, rc == 0);
+    }
+    SecureZeroMemory(&pw, sizeof pw);
+    return rc;
+}
+
+// export: wie backup (Passwort zweimal, mindestens 8 Zeichen, VOR der Admin-Sperre), dazu nur ASCII (CmdExport).
+int DispatchExport(const wchar_t* file, const wchar_t* pwfile) {
+    if (!RequireAdmin()) return 1;
+    static Password pw;
+    if (!GetBackupPassword(pwfile, true, pw, T(L"Passwort für das ZIP-Archiv (ohne Umlaute): "), true)) return 1;
+    int rc = 1;
+    HANDLE lock = AcquireAdminLock();
+    if (lock) {
+        rc = CmdExport(file, pw);
+        ReleaseMutex(lock);
+        CloseHandle(lock);
+        AuditAdmin(L"export", 1, &file, rc == 0);
     }
     SecureZeroMemory(&pw, sizeof pw);
     return rc;
@@ -4165,7 +4306,7 @@ int CmdReload() {
 
 void Usage() {
     Out(L"WG-AutoSwitch %ls\n\n", WGAS_VERSION_WSTR);
-    Out(T(L"Oberfläche: wgas-gui.exe (Tray). Kommandozeile:\n  wgas install                 Dienst installieren und starten (Admin)\n  wgas uninstall [/purge] [/nofiles]  Dienst entfernen; /purge auch Tunnel und Konfiguration,\n                               /nofiles Programmdateien behalten (Admin)\n  wgas import <a.conf> [...]   Tunnel importieren (.conf, oder gesicherte .conf.dpapi) (Admin)\n  wgas remove <tunnel> [/force]  Tunnel entfernen; /force auch bei ungültiger config.ini (Admin)\n  wgas status                  Zustand, Netze und Soll-Zustand anzeigen\n  wgas check                   config.ini prüfen, Merkmale des Netzes zeigen (Admin)\n  wgas reload                  config.ini neu laden (Admin)\n  wgas connect <tunnel>        manuell verbinden (bis zum nächsten Netzwechsel)\n  wgas disconnect              manuell trennen (bis zum nächsten Netzwechsel)\n  wgas auto                    manuelle Wahl aufheben\n  wgas pause <minuten>         Automatik anhalten (0 = fortsetzen)\n  wgas resume                  Automatik fortsetzen\n  wgas portal [stop]           Portal-Anmeldung: Tunnel aus, nur der Browser kurz im Netz (max. 5 Min.)\n  wgas backup <datei>          Regeln, Einstellungen und Tunnel verschlüsselt sichern (Admin)\n  wgas restore <datei>         Sicherung einspielen: Regeln/Einstellungen ersetzen, Tunnel ergänzen (Admin)\n                               Passwort: Abfrage, oder /pwfile:<datei> (UTF-8, wird danach gelöscht)\n  wgas version                 Version anzeigen\n\nKonfiguration: %ls\n"), g_paths.cfg);
+    Out(T(L"Oberfläche: wgas-gui.exe (Tray). Kommandozeile:\n  wgas install                 Dienst installieren und starten (Admin)\n  wgas uninstall [/purge] [/nofiles]  Dienst entfernen; /purge auch Tunnel und Konfiguration,\n                               /nofiles Programmdateien behalten (Admin)\n  wgas import <a.conf> [...]   Tunnel importieren (.conf, oder gesicherte .conf.dpapi) (Admin)\n  wgas remove <tunnel> [/force]  Tunnel entfernen; /force auch bei ungültiger config.ini (Admin)\n  wgas status                  Zustand, Netze und Soll-Zustand anzeigen\n  wgas check                   config.ini prüfen, Merkmale des Netzes zeigen (Admin)\n  wgas reload                  config.ini neu laden (Admin)\n  wgas connect <tunnel>        manuell verbinden (bis zum nächsten Netzwechsel)\n  wgas disconnect              manuell trennen (bis zum nächsten Netzwechsel)\n  wgas auto                    manuelle Wahl aufheben\n  wgas pause <minuten>         Automatik anhalten (0 = fortsetzen)\n  wgas resume                  Automatik fortsetzen\n  wgas portal [stop]           Portal-Anmeldung: Tunnel aus, nur der Browser kurz im Netz (max. 5 Min.)\n  wgas backup <datei>          Regeln, Einstellungen und Tunnel verschlüsselt sichern (Admin)\n  wgas restore <datei>         Sicherung einspielen: Regeln/Einstellungen ersetzen, Tunnel ergänzen (Admin)\n  wgas export <datei.zip>      Tunnel als ZIP mit AES-256 exportieren (für 7-Zip, WinRAR) (Admin)\n                               Passwort: Abfrage, oder /pwfile:<datei> (UTF-8, wird danach gelöscht)\n  wgas version                 Version anzeigen\n\nKonfiguration: %ls\n"), g_paths.cfg);
 }
 
 // Per Doppelklick gestartet? Dann gehoert die Konsole nur diesem Prozess.
@@ -4237,12 +4378,13 @@ int Dispatch(int argc, wchar_t** argv) {
         return 2;
     }
     const wchar_t* cmd = argv[0];
-    if ((StrIEq(cmd, L"backup") || StrIEq(cmd, L"restore")) && (argc == 2 || argc == 3)) {
+    if ((StrIEq(cmd, L"backup") || StrIEq(cmd, L"restore") || StrIEq(cmd, L"export")) && (argc == 2 || argc == 3)) {
         const wchar_t* pwfile = nullptr;
         if (argc == 3) {
             if (!StartsWithI(argv[2], L"/pwfile:") || !argv[2][8]) { Usage(); return 2; }
             pwfile = argv[2] + 8;
         }
+        if (StrIEq(cmd, L"export")) return DispatchExport(argv[1], pwfile);
         return DispatchBackup(StrIEq(cmd, L"backup"), argv[1], pwfile);
     }
     if (const AdminCmdInfo* admin = FindAdminCmd(argc, argv)) {

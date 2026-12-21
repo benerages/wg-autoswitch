@@ -1397,6 +1397,125 @@ static void TestReadSmallFileStrict() {
     DeleteFileW(file);
 }
 
+// 1.9.2: Tunnel-Export als ZIP mit AES-256 (WinZip AE-2). Aufbau, Rundweg, falsches Passwort, Manipulation,
+// ungueltige Namen; dazu Dateien fuer die Gegenprobe mit 7-Zip (build.cmd test).
+namespace {
+unsigned U16At(const BYTE* p) { return p[0] | (p[1] << 8); }
+DWORD U32At(const BYTE* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (static_cast<DWORD>(p[3]) << 24); }
+const char kZipPw[] = "WG-AutoSwitch test 9";
+const char kZipPwUmlaut[] = "P\xC3\xA4sswort-\xC3\xBC 1";   // "Pässwort-ü 1" als UTF-8
+
+bool WriteBytes(const wchar_t* path, const void* data, DWORD len) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    const bool ok = WriteFile(f, data, len, &w, nullptr) && w == len;
+    CloseHandle(f);
+    return ok;
+}
+} // namespace
+
+static void TestZipAes() {
+    const DWORD l1 = static_cast<DWORD>(sizeof kTun1 - 1), l2 = static_cast<DWORD>(sizeof kTun2 - 1);
+    const ZipFileIn files[] = { { L"wg-home.conf", Bytes(kTun1), l1 }, { L"wg-office.conf", Bytes(kTun2), l2 } };
+    BYTE salt[2 * kZipAesSaltBytes];
+    for (DWORD i = 0; i < sizeof salt; ++i) salt[i] = static_cast<BYTE>(i);
+    BYTE* z = nullptr;
+    DWORD zl = 0;
+    CHECK(ZipAesBuild(files, 2, Bytes(kZipPw), PwLen(kZipPw), z, zl, salt));
+    CHECK(z && zl > 30);
+    if (!z || zl <= 30) return;
+    // Lokaler Kopf der ersten Datei: verschluesselt, Methode 99 (AES), AE-2 ohne CRC, Groessen, Name, Extrafeld 0x9901
+    CHECK(U32At(z) == 0x04034b50u);
+    CHECK((U16At(z + 6) & 1u) == 1u);
+    CHECK(U16At(z + 8) == 99u);
+    CHECK(U32At(z + 14) == 0u);
+    CHECK(U32At(z + 18) == l1 + kZipAesSaltBytes + 2 + 10);
+    CHECK(U32At(z + 22) == l1);
+    CHECK(U16At(z + 26) == 12u && U16At(z + 28) == 11u);
+    CHECK(std::memcmp(z + 30, "wg-home.conf", 12) == 0);
+    const BYTE* ex = z + 42;
+    CHECK(U16At(ex) == 0x9901u && U16At(ex + 2) == 7u && U16At(ex + 4) == 2u && ex[6] == 'A' && ex[7] == 'E' && ex[8] == 3 &&
+          U16At(ex + 9) == 0u);
+    CHECK(std::memcmp(z + 53, salt, kZipAesSaltBytes) == 0);   // Salz der ersten Datei
+    CHECK(std::memcmp(z + 53 + kZipAesSaltBytes + 2, kTun1, 16) != 0);   // Inhalt nicht im Klartext
+    // Ende des zentralen Verzeichnisses: 2 Eintraege, keine Kommentare
+    CHECK(U32At(z + zl - 22) == 0x06054b50u && U16At(z + zl - 12) == 2u && U16At(z + zl - 2) == 0u);
+    // Rundweg, falsches Passwort, Manipulation
+    CHECK(ZipAesVerify(z, zl, files, 2, Bytes(kZipPw), PwLen(kZipPw)));
+    SetLastError(0);
+    CHECK(!ZipAesVerify(z, zl, files, 2, Bytes(kPw), PwLen(kPw)) && GetLastError() == ERROR_INVALID_PASSWORD);
+    CHECK(!ZipAesVerify(z, zl, files, 1, Bytes(kZipPw), PwLen(kZipPw)));   // Anzahl stimmt nicht
+    CHECK(!ZipAesVerify(z, zl, files, 2, nullptr, 8));                     // kein Passwort
+    // Zentrales Verzeichnis wird mitgeprueft: Name, Offset und Extrafeld je Eintrag
+    const DWORD cd = U32At(z + zl - 6);
+    CHECK(cd < zl && U32At(z + cd) == 0x02014b50u);
+    const DWORD cdChecks[] = { cd + 46, cd + 42, cd + 46 + 12, cd + 16 };   // Name, Offset, Extrafeld, CRC
+    for (DWORD off : cdChecks) {
+        z[off] ^= 1;
+        SetLastError(0);
+        CHECK(!ZipAesVerify(z, zl, files, 2, Bytes(kZipPw), PwLen(kZipPw)) && GetLastError() == ERROR_INVALID_DATA);
+        z[off] ^= 1;
+    }
+    CHECK(ZipAesVerify(z, zl, files, 2, Bytes(kZipPw), PwLen(kZipPw)));
+    z[53 + kZipAesSaltBytes + 2 + 5] ^= 1;
+    SetLastError(0);
+    CHECK(!ZipAesVerify(z, zl, files, 2, Bytes(kZipPw), PwLen(kZipPw)) && GetLastError() == ERROR_INVALID_DATA);
+    BackupFreeBytes(z, zl);
+    // Festes Salz: gleiche Ausgabe; zufaelliges Salz: verschieden, beide gueltig
+    BYTE *a = nullptr, *b = nullptr;
+    DWORD al = 0, bl = 0;
+    CHECK(ZipAesBuild(files, 2, Bytes(kZipPw), PwLen(kZipPw), a, al, salt) && ZipAesBuild(files, 2, Bytes(kZipPw), PwLen(kZipPw), b, bl, salt));
+    CHECK(al == bl && al > 0 && std::memcmp(a, b, al) == 0);
+    BackupFreeBytes(a, al);
+    BackupFreeBytes(b, bl);
+    CHECK(ZipAesBuild(files, 2, Bytes(kZipPw), PwLen(kZipPw), a, al) && ZipAesBuild(files, 2, Bytes(kZipPw), PwLen(kZipPw), b, bl));
+    CHECK(al == bl && std::memcmp(a, b, al) != 0);
+    CHECK(ZipAesVerify(a, al, files, 2, Bytes(kZipPw), PwLen(kZipPw)) && ZipAesVerify(b, bl, files, 2, Bytes(kZipPw), PwLen(kZipPw)));
+    BackupFreeBytes(a, al);
+    BackupFreeBytes(b, bl);
+    // Ungueltig: Pfad, Nicht-ASCII, leerer Name, kein Passwort, keine Datei, leere Datei
+    const ZipFileIn badPath[] = { { L"..\\x.conf", Bytes(kTun1), l1 } };
+    const ZipFileIn badChar[] = { { L"B\xFCro.conf", Bytes(kTun1), l1 } };
+    const ZipFileIn badEmpty[] = { { L"", Bytes(kTun1), l1 } };
+    const ZipFileIn noData[] = { { L"x.conf", nullptr, 0 } };
+    CHECK(!ZipAesBuild(badPath, 1, Bytes(kZipPw), PwLen(kZipPw), a, al) && !a);
+    CHECK(!ZipAesBuild(badChar, 1, Bytes(kZipPw), PwLen(kZipPw), a, al) && !a);
+    CHECK(!ZipAesBuild(badEmpty, 1, Bytes(kZipPw), PwLen(kZipPw), a, al) && !a);
+    CHECK(!ZipAesBuild(noData, 1, Bytes(kZipPw), PwLen(kZipPw), a, al) && !a);
+    CHECK(!ZipAesBuild(files, 2, Bytes(kZipPw), 0, a, al) && !a);
+    CHECK(!ZipAesBuild(files, 0, Bytes(kZipPw), PwLen(kZipPw), a, al) && !a);
+    // Tunnelnamen duerfen mit "." beginnen (WireGuard erlaubt das); "." und ".." und doppelte Namen nicht.
+    const ZipFileIn dotName[] = { { L".home.conf", Bytes(kTun1), l1 } };
+    const ZipFileIn dot1[] = { { L".", Bytes(kTun1), l1 } };
+    const ZipFileIn dot2[] = { { L"..", Bytes(kTun1), l1 } };
+    const ZipFileIn dup[] = { { L"wg-home.conf", Bytes(kTun1), l1 }, { L"WG-Home.conf", Bytes(kTun2), l2 } };
+    CHECK(ZipAesBuild(dotName, 1, Bytes(kZipPw), PwLen(kZipPw), a, al) && ZipAesVerify(a, al, dotName, 1, Bytes(kZipPw), PwLen(kZipPw)));
+    BackupFreeBytes(a, al);
+    CHECK(!ZipAesBuild(dot1, 1, Bytes(kZipPw), PwLen(kZipPw), a, al) && !a);
+    CHECK(!ZipAesBuild(dot2, 1, Bytes(kZipPw), PwLen(kZipPw), a, al) && !a);
+    CHECK(!ZipAesBuild(dup, 2, Bytes(kZipPw), PwLen(kZipPw), a, al) && !a);
+    // Gegenprobe mit 7-Zip (build.cmd test): Archiv plus erwartete Inhalte nach build\zip-interop\.
+    // Die dritte Datei ist laenger als 4096 Byte: der AES-Zaehler laeuft ueber das erste Byte hinaus.
+    static BYTE big[5000];
+    for (DWORD i = 0; i < sizeof big; ++i) big[i] = static_cast<BYTE>(i % 61 == 60 ? '\n' : 'A' + i % 26);
+    const ZipFileIn interop[] = { files[0], files[1], { L"wg-big.conf", big, static_cast<DWORD>(sizeof big) } };
+    CreateDirectoryW(L"build\\zip-interop", nullptr);
+    CHECK(ZipAesBuild(interop, 3, Bytes(kZipPw), PwLen(kZipPw), a, al) && ZipAesVerify(a, al, interop, 3, Bytes(kZipPw), PwLen(kZipPw)));
+    CHECK(WriteBytes(L"build\\zip-interop\\expected-wg-big.conf", big, static_cast<DWORD>(sizeof big)));
+    CHECK(WriteBytes(L"build\\zip-interop\\tunnels.zip", a, al));
+    BackupFreeBytes(a, al);
+    // Passwort nur druckbares ASCII: 7-Zip kodiert es in der Windows-Codepage des Rechners (geprueft: CP1252), andere
+    // Programme in UTF-8 - Umlaute wuerden nur auf manchen Rechnern passen.
+    SetLastError(0);
+    CHECK(!ZipAesBuild(files, 2, Bytes(kZipPwUmlaut), PwLen(kZipPwUmlaut), a, al) && !a && GetLastError() == ERROR_INVALID_PARAMETER);
+    const char ctrl[] = "abc\tdefgh";
+    CHECK(!ZipAesBuild(files, 2, Bytes(ctrl), PwLen(ctrl), a, al) && !a);
+    CHECK(ZipAesPasswordOk(Bytes(kZipPw), PwLen(kZipPw)) && !ZipAesPasswordOk(Bytes(kZipPwUmlaut), PwLen(kZipPwUmlaut)));
+    CHECK(WriteBytes(L"build\\zip-interop\\expected-wg-home.conf", kTun1, l1));
+    CHECK(WriteBytes(L"build\\zip-interop\\expected-wg-office.conf", kTun2, l2));
+}
+
 int main() {
     // Sprache bewusst NICHT aus Registry/System lesen (InitLanguage): die Tests laufen fest auf Englisch
     // (Voreinstellung in i18n.cpp) und haengen so nicht von der Rechnereinstellung ab.
@@ -1427,6 +1546,7 @@ int main() {
     TestHiddenKeys();
     TestBackupContainer();
     TestBackupCrypto();
+    TestZipAes();
     TestTunnelFilePath();
     TestSanitizeField();
     TestNextField();

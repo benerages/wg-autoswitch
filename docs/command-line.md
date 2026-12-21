@@ -13,11 +13,12 @@
 | `wgas portal` / `portal stop` | start portal sign-in (only the browser gets network access for at most 5 minutes; it opens in a private window) or end it early |
 | `wgas backup <file> [/pwfile:<path>]` | save rules, settings and all tunnels stored by WG-AutoSwitch to an encrypted `.wgasbackup` file (admin); asks for the password twice (at least 8 characters). Tunnels it cannot include (created in the WireGuard app, or missing) are named in a warning |
 | `wgas restore <file> [/pwfile:<path>]` | restore a backup (admin): replaces rules and settings, adds tunnels and overwrites those with the same name, keeps all others, then reloads the service. All or nothing: if a tunnel or `config.ini` fails, the tunnels already restored are reset to their previous state |
+| `wgas export <file.zip> [/pwfile:<path>]` | export all tunnels stored by WG-AutoSwitch as `<name>.conf` files into a ZIP archive encrypted with AES-256 (WinZip AE-2, opens in 7-Zip, WinRAR, Keka; not in Windows Explorer) (admin); asks for the password twice (at least 8 characters, printable ASCII only) |
 | `wgas version` | show the version |
 
 Configuration file: `%ProgramData%\WgAutoSwitch\config.ini` (normally edited through the GUI; see `config.example.ini`).
-Without `/pwfile`, `backup` and `restore` ask for the password on the console without echo. `/pwfile:<path>` reads it from a UTF-8 file instead (one line; a final line break is ignored); `wgas` overwrites and deletes that file right after reading it if it belongs to your account, otherwise it warns and leaves it alone.
-Event log: *Windows Logs › Application*, source `WgAutoSwitch`. Logged are state changes, errors and the admin actions `install`, `import`, `remove`, `setconfig`, `backup` and `restore` (with arguments, result and the Windows account that ran them).
+Without `/pwfile`, `backup`, `restore` and `export` ask for the password on the console without echo. `/pwfile:<path>` reads it from a UTF-8 file instead (one line; a final line break is ignored); `wgas` overwrites and deletes that file right after reading it if it belongs to your account, otherwise it warns and leaves it alone.
+Event log: *Windows Logs › Application*, source `WgAutoSwitch`. Logged are state changes, errors and the admin actions `install`, `import`, `remove`, `setconfig`, `backup`, `restore` and `export` (with arguments, result and the Windows account that ran them).
 
 ---
 
