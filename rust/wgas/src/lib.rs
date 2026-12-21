@@ -17,7 +17,6 @@ pub mod engine;
 pub mod i18n;
 #[cfg(windows)]
 pub mod net;
-#[cfg(windows)]
 pub mod pipe;
 #[cfg(windows)]
 pub mod process;

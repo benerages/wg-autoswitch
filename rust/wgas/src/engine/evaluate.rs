@@ -96,6 +96,7 @@ impl Engine {
         // Schaltdauer: ab dem ersten Netzereignis seit der letzten Bewertung (sonst ab jetzt)
         let t0 = std::mem::take(&mut self.st.switch_t0);
         self.st.last_why = self.describe(&snap, conn);
+        self.last_snap = snap.clone();
 
         // Captive Portal: Windows-Meldung unabhaengig vom Modus merken; mit "wait" den Tunnel hoechstens
         // CAPTIVE_TIMEOUT_MS je Netz-Episode zurueckhalten, danach bleibt er an.

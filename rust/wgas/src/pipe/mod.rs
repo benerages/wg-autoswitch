@@ -1,5 +1,9 @@
-//! Named Pipe `\\.\pipe\WgAutoSwitch` (Protokoll V2). Der Client entsteht vor dem Server (Task 10), weil die
-//! Befehle status/connect/pause/portal ihn brauchen.
-#![cfg(windows)]
+//! Named Pipe `\\.\pipe\WgAutoSwitch` (Protokoll V2): Anfragen, Statusblock, Server und Client.
 
+#[cfg(windows)]
 pub mod client;
+pub mod request;
+#[cfg(windows)]
+pub mod server;
+#[cfg(windows)]
+pub mod status;

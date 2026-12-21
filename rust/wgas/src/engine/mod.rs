@@ -42,26 +42,7 @@ pub enum Timer {
     PipeIdle,
 }
 
-/// Anfrage ueber die Pipe (Feld 1 der Anfrage) samt anfragendem Benutzer (fuer das Protokoll).
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum ReqKind {
-    Status,
-    Connect(String),
-    Disconnect,
-    Auto,
-    /// Minuten, roh wie uebermittelt
-    Pause(String),
-    Resume,
-    PortalStart(String),
-    PortalStop,
-    Unknown,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Request {
-    pub kind: ReqKind,
-    pub who: String,
-}
+pub use crate::pipe::request::{ReqKind, Request};
 
 pub enum Event {
     /// Netz-Benachrichtigung (Schnittstelle, Adresse, Konnektivitaet)
@@ -209,6 +190,8 @@ pub struct Engine {
     pub cfg: Box<Config>,
     pending: Option<Pending>,
     platform: Box<dyn Platform>,
+    /// Netzabfrage der letzten Auswertung (`g_snap`, fuer den Status)
+    last_snap: Snapshot,
 }
 
 impl Default for Engine {
@@ -232,6 +215,7 @@ impl Engine {
             cfg: Box::new(Config::zeroed()),
             pending: None,
             platform,
+            last_snap: Snapshot { ok: false, ifs: Vec::new() },
         }
     }
 
@@ -343,6 +327,21 @@ impl Engine {
             Event::HealthTick => self.health_tick(w, &mut a),
         }
         a
+    }
+
+    /// Netzabfrage der letzten Auswertung.
+    pub fn last_snap(&self) -> &Snapshot {
+        &self.last_snap
+    }
+
+    /// Sperre des Leckschutzes aktiv (GUARD).
+    pub fn guard_active(&self) -> bool {
+        self.platform.guard_active()
+    }
+
+    /// Name des Tunnels `idx` der Konfiguration ("" ausserhalb).
+    pub fn tunnel_name(&self, idx: i32) -> String {
+        self.tunnel(idx)
     }
 
     /// Name des Tunnels `idx` der Konfiguration ("" ausserhalb).

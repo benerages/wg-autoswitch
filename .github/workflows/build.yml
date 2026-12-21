@@ -437,7 +437,12 @@ jobs:
           seed sha256sums sha256sums 0
           seed backup backup-container 0
           seed tunnel_keys tunnel-conf 1
-          for t in config status release_json sha256sums backup tunnel_keys; do
+          # pipe_request: rohe Nachrichten (UTF-16 LE) wie die Pipe des Dienstes sie empfaengt
+          mkdir -p seeds/pipe_request
+          for r in status 'connect\twg-home' 'pause\t1441' 'portal\tstart\tmsedge.exe' 'portal\tstop'; do
+            printf "$r" | iconv -f UTF-8 -t UTF-16LE > "seeds/pipe_request/$(printf '%s' "$r" | tr -c 'a-z0-9' '_')"
+          done
+          for t in config status release_json sha256sums backup tunnel_keys pipe_request; do
             mkdir -p "corpus/$t"
             # erster Ordner: neue Eingaben (verworfen), zweiter: Startkorpus (nur lesen)
             cargo +nightly-2026-12-20 fuzz run "$t" "corpus/$t" "seeds/$t" -- -max_total_time=60
