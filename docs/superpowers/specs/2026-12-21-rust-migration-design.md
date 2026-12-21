@@ -152,6 +152,33 @@ Danach ist kein C++ mehr im Projekt; `build.cmd` und MSVC-Abhängigkeiten werden
   danach der bestehende Build- und MSI-Testablauf.
 - Lokal: Rust wird per `rustup` installiert (einmalig, mit Zustimmung des Benutzers).
 
+## WireGuard integrieren? (geprüft 21.12.2026, Entscheidung in Etappe 2)
+
+Heute setzt WG-AutoSwitch eine installierte „WireGuard für Windows“-App voraus und steuert deren Tunneldienste
+(`WireGuardTunnel$<Name>`). Geprüfte Fakten:
+- **wireguard-nt** (Treiber + `wireguard.dll`): fertige Pakete von download.wireguard.com, je Architektur eine
+  DLL (ARM64 ~680 KB, x64 ~1,35 MB), **signiert von WireGuard LLC** (Treiber in der DLL, keine eigene
+  Treibersignierung nötig). Lizenz der fertigen DLL („Prebuilt Binaries License“): Weitergabe zusammen mit
+  eigener Software erlaubt, **solange diese die DLL nur über die API in `wireguard.h` nutzt**; DLL unverändert,
+  Dateien nicht „WireGuard“ nennen, Name nicht zur Werbung verwenden. Quelltext ist GPLv2.
+- **embeddable-dll-service** aus wireguard-windows (MIT): `tunnel.dll`, die einen Tunnel als eigener Windows-Dienst
+  betreibt (Export `WireGuardTunnelService(conf)`), muss selbst gebaut werden (Go), braucht `wireguard.dll`.
+
+Optionen:
+1. **Wie heute** – WireGuard-App bleibt Voraussetzung. Kein Mehraufwand.
+2. **`tunnel.dll` + `wireguard.dll` mitliefern** – kein separates WireGuard nötig; Tunneldienste laufen wie heute
+   als eigene SYSTEM-Dienste, WG-AutoSwitch bleibt unprivilegiert (virtuelles Dienstkonto). Mehraufwand: Go im
+   CI-Build, Umgang mit gleichnamigen Diensten einer zusätzlich installierten WireGuard-App, Update-
+   Verantwortung für die WireGuard-Teile.
+3. **`wireguard.dll` direkt aus Rust** – ein Adapter, Konfiguration wird beim Umschalten nur getauscht (sehr
+   schnelles Umschalten), Handshake-Zeit direkt lesbar (bessere Tunnel-Überwachung). Aber: Routen, Adressen,
+   DNS, Endpunkt-Auflösung und Roaming selbst umsetzen (heute macht das wireguard-windows), und der Dienst müsste
+   als **SYSTEM** laufen (Adapter-Zugriff nur SYSTEM/Administratoren) – Abkehr vom minimalen Dienstkonto.
+
+Empfehlung: nicht in Etappe 1 (betrifft nur Dienst und Installation). Im Design von Etappe 2 entscheiden; Neigung
+zu Option 2 als erstem Schritt (kein separates WireGuard nötig, Rechte-Trennung bleibt), Option 3 später nur,
+wenn schnelleres Umschalten bzw. die Handshake-Überwachung den Rechte-Verlust aufwiegen.
+
 ## Offen für den Umsetzenden
 
 - Aufteilung von `wgas-core` in Module; ob `bindgen`/`cbindgen` oder handgeschriebene C-Header.
