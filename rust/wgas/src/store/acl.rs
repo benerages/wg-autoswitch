@@ -356,3 +356,16 @@ pub fn service_sid() -> Option<String> {
     }
     sid_to_string(sid.as_mut_ptr().cast())
 }
+
+/// `SecureDataDir`: Datenordner SYSTEM + Administratoren Vollzugriff, Dienstkonto nur Lesen; config.ini ebenso
+/// (falls vorhanden); Tunnelordner (private Schluessel) nur SYSTEM + Administratoren.
+pub fn secure_data_dir(p: &Paths, svc_sid: &str) -> bool {
+    if svc_sid.is_empty() {
+        return false;
+    }
+    let mut ok = apply_sddl(&p.data_dir, &admin_sddl(true, Some(svc_sid))).is_ok();
+    if super::files::file_exists(&p.cfg) {
+        ok = apply_sddl(&p.cfg, &admin_sddl(false, Some(svc_sid))).is_ok() && ok;
+    }
+    apply_sddl(&p.tun_dir, SDDL_ADMIN_DIR).is_ok() && ok
+}

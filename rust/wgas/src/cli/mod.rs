@@ -8,7 +8,15 @@
     clippy::arithmetic_side_effects
 )]
 
+#[cfg(windows)]
+mod check;
+#[cfg(windows)]
+pub mod common;
 pub mod out;
+#[cfg(windows)]
+mod pipecmd;
+#[cfg(windows)]
+mod status;
 
 use crate::cfmt::{Arg, cfmt};
 use crate::i18n::t;
@@ -61,12 +69,133 @@ fn dispatch(ctx: &Ctx, args: &[String]) -> i32 {
         }
         return 2;
     };
+    #[cfg(windows)]
+    if let Some(admin) = find_admin_cmd(args) {
+        return run_admin(ctx, admin, args);
+    }
     if is(cmd, "version") || is(cmd, "--version") {
         out(&format!("WG-AutoSwitch {}\n", crate::VERSION));
         return 0;
     }
+    #[cfg(windows)]
+    if let Some(rc) = dispatch_user(ctx, args) {
+        return rc;
+    }
     usage(ctx);
     2
+}
+
+/// Befehle ohne Adminrechte (status, check, Pipe-Befehle); `None` = keiner davon.
+#[cfg(windows)]
+fn dispatch_user(ctx: &Ctx, args: &[String]) -> Option<i32> {
+    let cmd = args.first()?.as_str();
+    let n = args.len();
+    let arg1 = args.get(1).map(String::as_str);
+    Some(if is(cmd, "status") {
+        status::run(ctx)
+    } else if is(cmd, "check") {
+        check::check(ctx)
+    } else if is(cmd, "disconnect") {
+        pipecmd::pipe_command("disconnect")
+    } else if is(cmd, "auto") {
+        pipecmd::pipe_command("auto")
+    } else if is(cmd, "resume") {
+        pipecmd::pipe_command("resume")
+    } else if is(cmd, "portal") && (n == 1 || (n == 2 && arg1.is_some_and(|a| is(a, "stop")))) {
+        pipecmd::portal(n == 2)
+    } else if (is(cmd, "connect") || is(cmd, "pause")) && n == 2 {
+        let verb = if is(cmd, "connect") { "connect" } else { "pause" };
+        pipecmd::with_arg(verb, arg1.unwrap_or(""))
+    } else {
+        return None;
+    })
+}
+
+/// Aendernde Admin-Befehle (`kAdminCmds`): laufen unter der systemweiten Sperre; eine Tabelle fuer Erkennung und
+/// Ausfuehrung, damit ein Befehl nicht an einer Stelle fehlen und still etwas anderes ausfuehren kann.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AdminCmd {
+    Install,
+    Uninstall,
+    Import,
+    Remove,
+    SetConfig,
+    Update,
+    Reload,
+}
+
+#[cfg(windows)]
+struct AdminCmdInfo {
+    name: &'static str,
+    id: AdminCmd,
+    min_args: usize,
+    /// `None` = beliebig viele
+    max_args: Option<usize>,
+    /// Ergebnis ins Ereignisprotokoll (wer hat was geaendert)
+    audit: bool,
+}
+
+#[cfg(windows)]
+const ADMIN_CMDS: [AdminCmdInfo; 7] = [
+    AdminCmdInfo { name: "install", id: AdminCmd::Install, min_args: 0, max_args: None, audit: true },
+    AdminCmdInfo { name: "uninstall", id: AdminCmd::Uninstall, min_args: 0, max_args: None, audit: false },
+    AdminCmdInfo { name: "import", id: AdminCmd::Import, min_args: 1, max_args: None, audit: true },
+    AdminCmdInfo { name: "remove", id: AdminCmd::Remove, min_args: 1, max_args: Some(2), audit: true },
+    AdminCmdInfo { name: "setconfig", id: AdminCmd::SetConfig, min_args: 1, max_args: Some(2), audit: true },
+    AdminCmdInfo { name: "update", id: AdminCmd::Update, min_args: 1, max_args: Some(1), audit: false },
+    AdminCmdInfo { name: "reload", id: AdminCmd::Reload, min_args: 0, max_args: None, audit: false },
+];
+
+#[cfg(windows)]
+fn is_force_arg(a: &str) -> bool {
+    is(a, "/force") || is(a, "--force")
+}
+
+/// `FindAdminCmd`: `None` = kein Admin-Befehl bzw. falsche Argumente.
+#[cfg(windows)]
+fn find_admin_cmd(args: &[String]) -> Option<&'static AdminCmdInfo> {
+    let cmd = args.first()?;
+    let c = ADMIN_CMDS.iter().find(|c| is(cmd, c.name))?;
+    let n = args.len().saturating_sub(1);
+    if n < c.min_args || c.max_args.is_some_and(|m| n > m) {
+        return None;
+    }
+    if matches!(c.id, AdminCmd::Remove | AdminCmd::SetConfig) && n == 2 && !args.get(2).is_some_and(|a| is_force_arg(a))
+    {
+        return None;
+    }
+    // install, uninstall und update entstehen in Task 13-15; bis dahin Hilfetext wie ein unbekannter Befehl.
+    if matches!(c.id, AdminCmd::Install | AdminCmd::Uninstall | AdminCmd::Update) {
+        return None;
+    }
+    Some(c)
+}
+
+#[cfg(windows)]
+fn run_admin(ctx: &Ctx, c: &AdminCmdInfo, args: &[String]) -> i32 {
+    if !common::require_admin() {
+        return 1;
+    }
+    let Some(lock) = common::acquire_admin_lock() else { return 1 };
+    let rest = args.get(1..).unwrap_or(&[]);
+    let rc = match c.id {
+        AdminCmd::Reload => check::reload(ctx),
+        AdminCmd::Import
+        | AdminCmd::Remove
+        | AdminCmd::SetConfig
+        | AdminCmd::Install
+        | AdminCmd::Uninstall
+        | AdminCmd::Update => {
+            err(t("Ungültiges Argument.\n"));
+            2
+        }
+    };
+    drop(lock);
+    if c.audit {
+        common::audit_admin(c.name, rest, rc == 0);
+    }
+    rc
 }
 
 /// Hilfetext (`Usage` in src/wgas.cpp).

@@ -6,6 +6,8 @@
 /// Version aus src/version.h (einzige Quelle, siehe build.rs).
 pub const VERSION: &str = env!("WGAS_VERSION");
 
+#[cfg(windows)]
+pub mod browser;
 pub mod cfmt;
 pub mod cli;
 #[cfg(windows)]
@@ -14,7 +16,11 @@ pub mod i18n;
 #[cfg(windows)]
 pub mod net;
 #[cfg(windows)]
+pub mod pipe;
+#[cfg(windows)]
 pub mod scm;
 pub mod store;
+#[cfg(windows)]
+pub mod tunnels;
 #[cfg(windows)]
 pub mod win;

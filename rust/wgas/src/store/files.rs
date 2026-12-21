@@ -121,3 +121,14 @@ pub fn wipe_file(path: &str) -> bool {
     }
     matches!(last_error(), ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
 }
+
+/// `FileExists`: vorhandene Datei (kein Ordner).
+pub fn file_exists(path: &str) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    };
+    let w = wide(path);
+    // SAFETY: w nullterminiert.
+    let a = unsafe { GetFileAttributesW(w.as_ptr()) };
+    a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_DIRECTORY == 0
+}
