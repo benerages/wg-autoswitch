@@ -21,6 +21,8 @@ mod pipecmd;
 pub mod setconfig;
 #[cfg(windows)]
 mod status;
+#[cfg(windows)]
+pub use status::format_local_time as status_time;
 
 use crate::cfmt::{Arg, cfmt};
 use crate::i18n::t;

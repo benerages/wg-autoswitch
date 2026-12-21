@@ -1,0 +1,427 @@
+//! Ablaufsteuerung des Dienstes als reine Logik: Ereignisse rein, Aktionen raus (src/wgas.cpp: `Evaluate`,
+//! `SetPause`, `HandleRequest`, Hauptschleife von `ServiceMain`). Keine Windows-Aufrufe: Messwerte kommen ueber
+//! `World`, Wirkungen (Schalten, Zeitgeber, Protokoll) gehen als `Action` an die Hauptschleife.
+#![cfg(windows)]
+#![deny(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects
+)]
+
+mod evaluate;
+pub mod state;
+
+use crate::cfmt::{Arg, cfmt};
+use crate::i18n::t;
+use crate::net::Snapshot;
+use crate::scm::TState;
+use crate::store::eventlog::Level;
+use state::SvcState;
+use std::net::IpAddr;
+use wgas_core::types::{Config, Connectivity};
+
+/// Wiederholungen nach einem Startfehler (`kRetryMs`): 30 s, 2 min, 10 min.
+pub const RETRY_MS: [u64; 3] = [30_000, 120_000, 600_000];
+/// Hoechstens so lange auf eine Captive-Portal-Anmeldung warten (`kCaptiveTimeoutMs`).
+pub const CAPTIVE_TIMEOUT_MS: u64 = 5 * 60 * 1000;
+
+/// Zeitgeber der Hauptschleife.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Timer {
+    Debounce,
+    Retry,
+    Pause,
+    Captive,
+    Portal,
+    Health,
+    Guard,
+    PipeIdle,
+}
+
+/// Anfrage ueber die Pipe (Feld 1 der Anfrage) samt anfragendem Benutzer (fuer das Protokoll).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ReqKind {
+    Status,
+    Connect(String),
+    Disconnect,
+    Auto,
+    /// Minuten, roh wie uebermittelt
+    Pause(String),
+    Resume,
+    PortalStart(String),
+    PortalStop,
+    Unknown,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Request {
+    pub kind: ReqKind,
+    pub who: String,
+}
+
+pub enum Event {
+    /// Netz-Benachrichtigung (Schnittstelle, Adresse, Konnektivitaet)
+    NetChanged,
+    Debounce,
+    Retry,
+    PauseEnd,
+    Captive,
+    PortalTick,
+    HealthTick,
+    GuardTimer,
+    /// Konfiguration neu geladen: Konfiguration (bzw. Fail-safe), gueltig, Fehlertext
+    Reload(Box<Config>, bool, String),
+    /// Rueckkehr aus dem Standby (wie ein Netzereignis)
+    Resume,
+    /// Standby beginnt
+    Suspend,
+    Request(Request),
+    /// Ergebnis einer `Action::Apply`: `ok` = Dienstliste vollstaendig, `err` = Fehler beim Schalten (0 = keiner)
+    Applied {
+        ok: bool,
+        err: u32,
+    },
+}
+
+/// Messwerte zum Zeitpunkt des Ereignisses.
+pub struct World {
+    /// GetTickCount64
+    pub now_ms: u64,
+    /// FILETIME (UTC)
+    pub now_ft: u64,
+    pub snap: Snapshot,
+    pub conn: Connectivity,
+    /// bekannte Tunnel (`EnumTunnels`) mit Zustand
+    pub tunnels: Vec<(String, TState)>,
+    /// Zaehler des ueberwachten Tunnels (rx, tx, verworfen)
+    pub traffic: Option<(u64, u64, u64)>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum GuardCmd {
+    Apply { luid: Option<u64>, dns: Vec<IpAddr> },
+    Remove,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PortalCmd {
+    Start { browser: String, dns: Vec<IpAddr> },
+    Stop,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Action {
+    /// Tunnel schalten (`ApplyTunnel`): `target` an, alle anderen aus (`None` = alle aus). `why` und `t0_ms`
+    /// (Ausloeser, 0 = jetzt) fuer das Protokoll. Die Hauptschleife antwortet mit `Event::Applied`.
+    Apply {
+        target: Option<String>,
+        why: String,
+        t0_ms: u64,
+    },
+    Restart(String),
+    SetTimer(Timer, u64),
+    /// absolute Zeit (FILETIME, UTC)
+    SetTimerAbs(Timer, u64),
+    Cancel(Timer),
+    Log(Level, String),
+    Guard(GuardCmd),
+    Portal(PortalCmd),
+    /// Zustandssignal fuer die Oberflaeche
+    Pulse,
+    /// Antwort auf die laufende Pipe-Anfrage
+    Reply(String),
+}
+
+/// Was nach dem laufenden `Apply` noch zu tun ist.
+#[derive(Clone, Debug)]
+enum Pending {
+    /// Auswertung; danach ggf. Antwort an die Pipe
+    Evaluate { reply: Option<String> },
+    /// manuelles Verbinden/Trennen; Antwort haengt vom Ergebnis ab
+    Manual,
+}
+
+pub struct Engine {
+    pub st: SvcState,
+    pub cfg: Box<Config>,
+    pending: Option<Pending>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn log(a: &mut Vec<Action>, level: Level, text: String) {
+    a.push(Action::Log(level, text));
+}
+
+impl Engine {
+    pub fn new() -> Engine {
+        Engine {
+            st: SvcState { tun_list_ok: true, ..SvcState::default() },
+            cfg: Box::new(Config::zeroed()),
+            pending: None,
+        }
+    }
+
+    /// `LoadState`: Ergebnis des Ladens uebernehmen und Fehler protokollieren. Eine ungueltige Datei kommt mit
+    /// der Fail-safe-Konfiguration (nur Standardtunnel) oder ganz ohne Tunnel.
+    fn load(&mut self, cfg: Box<Config>, valid: bool, err: String, a: &mut Vec<Action>) {
+        self.cfg = cfg;
+        self.st.cfg_err = err;
+        self.st.cfg_valid = valid;
+        if valid {
+            return;
+        }
+        if self.cfg.tunnel_count > 0 {
+            let def = self.label(self.cfg.default_tunnel);
+            log(
+                a,
+                Level::Error,
+                cfmt(
+                    t("Konfiguration nicht verwendbar: %ls Fail-safe: Tunnel «%ls» bleibt an."),
+                    &[Arg::S(&self.st.cfg_err), Arg::S(&def)],
+                ),
+            );
+        } else {
+            // Ohne gespeicherten Fail-safe-Tunnel kein Schutz vortaeuschen; Grund geht ueber CFG an die Oberflaeche.
+            let mut e = std::mem::take(&mut self.st.cfg_err);
+            e.push_str(t(
+                " Kein Fail-safe-Tunnel gespeichert – ohne Tunnel! (Sicherung wiederherstellen oder als Administrator «wgas setconfig <Datei> /force» bzw. «wgas install» ausführen.)",
+            ));
+            // wie Appendf in wchar_t cfgErr[512]
+            self.st.cfg_err = truncate_units(&e, 511);
+            log(a, Level::Error, cfmt(t("Konfiguration nicht verwendbar: %ls"), &[Arg::S(&self.st.cfg_err)]));
+        }
+    }
+
+    /// Dienststart: Konfiguration uebernehmen, Start protokollieren, erste Auswertung.
+    pub fn start(&mut self, cfg: Box<Config>, valid: bool, err: String, w: &World) -> Vec<Action> {
+        let mut a = Vec::new();
+        self.load(cfg, valid, err, &mut a);
+        log(
+            &mut a,
+            Level::Info,
+            cfmt(
+                t("WG-AutoSwitch gestartet. Regeln: %d, Standardtunnel «%ls»."),
+                &[Arg::I(self.cfg.rule_count.into()), Arg::S(&self.label(self.cfg.default_tunnel))],
+            ),
+        );
+        self.evaluate(false, None, w, &mut a);
+        a
+    }
+
+    pub fn handle(&mut self, ev: Event, w: &World) -> Vec<Action> {
+        let mut a = Vec::new();
+        let paused = self.st.paused_until != 0;
+        match ev {
+            Event::NetChanged | Event::Resume => {
+                if !paused {
+                    if self.st.switch_t0 == 0 {
+                        self.st.switch_t0 = w.now_ms.max(1); // Beginn fuer die Schaltdauer im Protokoll
+                    }
+                    a.push(Action::SetTimer(Timer::Debounce, u64::from(self.cfg.debounce_ms)));
+                }
+            }
+            Event::Suspend => a.push(Action::Cancel(Timer::Debounce)), // im Standby nichts tun
+            Event::Debounce | Event::Captive => {
+                if !paused {
+                    self.evaluate(false, None, w, &mut a);
+                }
+            }
+            Event::Retry => {
+                if !paused {
+                    self.evaluate(true, None, w, &mut a);
+                }
+            }
+            Event::PauseEnd => {
+                self.st.paused_until = 0;
+                self.st.manual = false;
+                log(&mut a, Level::Info, t("Pause beendet.").to_string());
+                self.evaluate(false, None, w, &mut a);
+            }
+            Event::Reload(cfg, valid, err) => {
+                self.load(cfg, valid, err, &mut a);
+                if self.st.cfg_valid {
+                    log(
+                        &mut a,
+                        Level::Info,
+                        cfmt(
+                            t("Konfiguration neu geladen. Regeln: %d, Standardtunnel «%ls»."),
+                            &[Arg::I(self.cfg.rule_count.into()), Arg::S(&self.label(self.cfg.default_tunnel))],
+                        ),
+                    );
+                }
+                self.st.manual = false; // neue Regeln/Konfiguration direkt anwenden
+                self.fallback_clear(&mut a);
+                a.push(Action::Cancel(Timer::Debounce));
+                if !paused {
+                    self.evaluate(false, None, w, &mut a);
+                } else {
+                    a.push(Action::Pulse);
+                }
+            }
+            Event::Request(r) => self.request(r, w, &mut a),
+            Event::Applied { ok, err } => self.applied(ok, err, &mut a),
+            // Ueberwachung (Task 8), Leckschutz und Portal-Anmeldung (Task 9)
+            Event::PortalTick | Event::HealthTick | Event::GuardTimer => {}
+        }
+        a
+    }
+
+    /// Name des Tunnels `idx` der Konfiguration ("" ausserhalb).
+    fn tunnel(&self, idx: i32) -> String {
+        match usize::try_from(idx) {
+            Ok(i) if idx < self.cfg.tunnel_count => {
+                self.cfg.tunnels.get(i).map(|n| crate::cli::common::ws(n)).unwrap_or_default()
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// `TunnelLabel`: Name oder "kein Tunnel".
+    fn label(&self, idx: i32) -> String {
+        crate::cli::common::tunnel_label(&self.cfg, idx)
+    }
+
+    /// `FallbackClear`: Ersatztunnel aufheben.
+    fn fallback_clear(&mut self, a: &mut Vec<Action>) {
+        if !self.st.fallback_active {
+            return;
+        }
+        self.st.fallback_active = false;
+        log(
+            a,
+            Level::Info,
+            cfmt(
+                t("Ersatztunnel aufgehoben (statt «%ls»): Automatik entscheidet wieder."),
+                &[Arg::S(&self.st.fallback_from)],
+            ),
+        );
+        self.st.fallback_from.clear();
+    }
+
+    fn request(&mut self, r: Request, w: &World, a: &mut Vec<Action>) {
+        let who = r.who.as_str();
+        let switching = matches!(
+            r.kind,
+            ReqKind::Connect(_) | ReqKind::Disconnect | ReqKind::Auto | ReqKind::Pause(_) | ReqKind::Resume
+        );
+        // Waehrend der Portal-Anmeldung keine anderen Schaltbefehle: der Tunnel muss aus bleiben.
+        if self.st.portal_active && switching {
+            a.push(Action::Reply(t("ERR\tDie Portal-Anmeldung läuft noch. Bitte zuerst beenden.").to_string()));
+            return;
+        }
+        match r.kind {
+            ReqKind::Connect(name) => self.manual_switch(Some(name), who, w, a),
+            ReqKind::Disconnect => self.manual_switch(None, who, w, a),
+            ReqKind::Auto => {
+                log(a, Level::Info, cfmt(t("Zurück zur Automatik. Benutzer: %ls"), &[Arg::S(who)]));
+                self.fallback_clear(a);
+                self.st.manual = false;
+                if self.st.paused_until == 0 {
+                    self.evaluate(false, Some("OK".to_string()), w, a);
+                } else {
+                    a.push(Action::Pulse);
+                    a.push(Action::Reply("OK".to_string()));
+                }
+            }
+            ReqKind::Pause(arg) => {
+                let w16: Vec<u16> = arg.encode_utf16().collect();
+                match wgas_core::validate::parse_uint(&w16).filter(|&m| m <= 1440) {
+                    Some(m) => self.pause(m, who, w, a),
+                    None => a.push(Action::Reply(t("ERR\tMinuten 0..1440.").to_string())),
+                }
+            }
+            ReqKind::Resume => self.pause(0, who, w, a),
+            ReqKind::PortalStop if !self.st.portal_active => a.push(Action::Reply("OK".to_string())),
+            // Status (Task 10), Portal-Anmeldung (Task 9)
+            ReqKind::Status | ReqKind::PortalStart(_) | ReqKind::PortalStop | ReqKind::Unknown => {
+                a.push(Action::Reply(t("ERR\tUnbekannter Befehl.").to_string()))
+            }
+        }
+    }
+
+    /// connect/disconnect: manuelle Wahl gilt bis zum naechsten echten Netzwechsel.
+    fn manual_switch(&mut self, name: Option<String>, who: &str, w: &World, a: &mut Vec<Action>) {
+        if let Some(n) = &name {
+            let nw: Vec<u16> = n.encode_utf16().collect();
+            let known = w.tunnels.iter().any(|(k, _)| {
+                let kw: Vec<u16> = k.encode_utf16().collect();
+                wgas_core::validate::str_ieq(&kw, &nw)
+            });
+            if !wgas_core::validate::is_valid_tunnel_name(&nw) || !known {
+                a.push(Action::Reply(t("ERR\tUnbekannter Tunnel.").to_string()));
+                return;
+            }
+        }
+        self.fallback_clear(a);
+        self.st.manual = true;
+        self.st.manual_fp = self.st.last_fp;
+        self.st.manual_fp_pending = !self.st.last_fp_valid;
+        self.st.manual_tunnel = name.unwrap_or_default();
+        self.st.last_target = self.st.manual_tunnel.clone();
+        if self.st.manual_tunnel.is_empty() {
+            log(
+                a,
+                Level::Info,
+                cfmt(t("Manuell getrennt (gilt bis zum nächsten Netzwechsel). Benutzer: %ls"), &[Arg::S(who)]),
+            );
+        } else {
+            log(
+                a,
+                Level::Info,
+                cfmt(
+                    t("Manuell verbunden: «%ls» (gilt bis zum nächsten Netzwechsel). Benutzer: %ls"),
+                    &[Arg::S(&self.st.manual_tunnel), Arg::S(who)],
+                ),
+            );
+        }
+        a.push(Action::Cancel(Timer::Captive));
+        let target = Some(self.st.manual_tunnel.clone()).filter(|s| !s.is_empty());
+        a.push(Action::Apply { target, why: t("(manuell)").to_string(), t0_ms: w.now_ms });
+        self.pending = Some(Pending::Manual);
+    }
+
+    /// `SetPause` (0 = fortsetzen) und anschliessende Auswertung wie in `HandleRequest`.
+    fn pause(&mut self, minutes: u32, who: &str, w: &World, a: &mut Vec<Action>) {
+        if minutes == 0 {
+            self.fallback_clear(a); // Fortsetzen ist eine Benutzeraktion
+            a.push(Action::Cancel(Timer::Pause));
+            if self.st.paused_until != 0 {
+                log(a, Level::Info, cfmt(t("Pause aufgehoben. Benutzer: %ls"), &[Arg::S(who)]));
+            }
+            self.st.paused_until = 0;
+            self.st.manual = false; // Automatik fortsetzen hebt auch eine manuelle Wahl auf
+            self.evaluate(false, Some("OK".to_string()), w, a);
+            return;
+        }
+        let until = w.now_ft.saturating_add(u64::from(minutes).saturating_mul(60 * 10_000_000));
+        a.push(Action::SetTimerAbs(Timer::Pause, until));
+        self.st.paused_until = until;
+        a.push(Action::Cancel(Timer::Debounce));
+        a.push(Action::Cancel(Timer::Retry));
+        a.push(Action::Cancel(Timer::Captive));
+        self.fallback_clear(a);
+        log(
+            a,
+            Level::Info,
+            cfmt(
+                t("Automatik pausiert bis %ls. Benutzer: %ls"),
+                &[Arg::S(&crate::cli::status_time(until)), Arg::S(who)],
+            ),
+        );
+        a.push(Action::Pulse);
+        a.push(Action::Reply("OK".to_string()));
+    }
+}
+
+/// Text auf hoechstens `max` UTF-16-Einheiten kuerzen (wie `_TRUNCATE` in einem festen Puffer).
+pub(crate) fn truncate_units(s: &str, max: usize) -> String {
+    let w: Vec<u16> = s.encode_utf16().take(max).collect();
+    String::from_utf16_lossy(&w)
+}
