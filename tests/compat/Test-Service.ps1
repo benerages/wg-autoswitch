@@ -256,3 +256,5 @@ try {
 }
 if ($script:failed) { throw "$($script:failed) Pruefungen fehlgeschlagen" }
 Write-Host 'Alle Pruefungen ok'
+# Sonst gaebe pwsh den Exitcode des letzten Programms weiter (uninstall der Referenz beim Aufraeumen, siehe oben)
+exit 0
