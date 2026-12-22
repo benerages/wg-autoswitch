@@ -121,6 +121,27 @@ jobs:
             build/fuzz/oom-*
           if-no-files-found: ignore
 
+      # WireGuard-Bestandteile des Pakets aus festen Quellen (packaging/wireguard/versions.json). Bewusst ohne
+      # Zwischenspeicher: ein Cache koennte ein fremdes Zwischenergebnis ins Release bringen.
+      - name: Build WireGuard runtime
+        shell: pwsh
+        run: |
+          ./packaging/wireguard/Build-Runtime.ps1 -OutDir build/wireguard -WorkDir "$env:RUNNER_TEMP/wgas-runtime"
+          "WGAS_REQUIRE_RUNTIME=1" >> $env:GITHUB_ENV
+
+      # Gegenstelle fuer die Tunnel-Tests (wird nie ausgeliefert), mit demselben Go wie tunnel.dll.
+      - name: Build test peer
+        shell: pwsh
+        working-directory: tests/tunnel/peer
+        run: |
+          $env:PATH = "$env:RUNNER_TEMP\wgas-runtime\go\go\bin;$env:PATH"
+          $env:GOTOOLCHAIN = 'local'; $env:CGO_ENABLED = '0'; $env:GOFLAGS = '-mod=readonly'
+          foreach ($a in @(@('amd64', 'x64'), @('arm64', 'arm64'))) {
+            $env:GOARCH = $a[0]
+            go build -trimpath -o "../../../build/peer/$($a[1])/peer.exe" .
+            if ($LASTEXITCODE -ne 0) { throw "go build $($a[0]) fehlgeschlagen ($LASTEXITCODE)" }
+          }
+
       - name: Build ARM64
         shell: cmd
         run: build.cmd
@@ -128,6 +149,24 @@ jobs:
       - name: Build x64
         shell: cmd
         run: build.cmd x64
+
+      # Eigener Tunneldienst ohne WireGuard-App, mit echtem Verkehr. Vor der Installation der App. ARM64: Job test-arm64.
+      - name: Test tunnel host (x64)
+        shell: pwsh
+        timeout-minutes: 10
+        run: ./tests/tunnel/Test-Host.ps1 -BinDir build/x64 -Peer build/peer/x64/peer.exe
+
+      - name: Upload tunnel host (ARM64)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: tunnel-host-arm64
+          path: |
+            build/arm64/wgas-tunnel.exe
+            build/arm64/tunnel.dll
+            build/arm64/wireguard.dll
+            build/peer/arm64/peer.exe
+          if-no-files-found: error
+          retention-days: 7
 
       # Offizielle WireGuard-App fuer die Vergleiche von import/remove (und spaeter die Ende-zu-Ende-Tests):
       # feste Version, SHA-256 und gueltige Authenticode-Signatur geprueft, ohne Start der Oberflaeche.
@@ -389,6 +428,16 @@ jobs:
         with:
           name: test-packages
           path: test-msi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: tunnel-host-arm64
+          path: tunnel-host
+
+      - name: Test tunnel host (ARM64)
+        shell: pwsh
+        timeout-minutes: 10
+        run: ./tests/tunnel/Test-Host.ps1 -BinDir tunnel-host/arm64 -Peer tunnel-host/peer/arm64/peer.exe
 
       - name: Test MSI install (ARM64)
         shell: pwsh

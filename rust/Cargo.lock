@@ -15,6 +15,14 @@ name = "wgas-core"
 version = "2.0.0"
 
 [[package]]
+name = "wgas-tunnel"
+version = "2.1.0"
+dependencies = [
+ "wgas-core",
+ "windows-sys",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
