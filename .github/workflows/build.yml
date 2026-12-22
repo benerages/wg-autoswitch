@@ -153,12 +153,16 @@ jobs:
 
       # Eigener Tunneldienst ohne WireGuard-App, mit echtem Verkehr. Vor der Installation der App. ARM64: Job test-arm64.
       - name: Test tunnel host (x64)
+        id: t_host
+        continue-on-error: true
         shell: pwsh
         timeout-minutes: 10
         run: ./tests/tunnel/Test-Host.ps1 -BinDir build/x64 -Peer build/peer/x64/peer.exe
 
       # wgas.exe ohne WireGuard-App: importieren, schalten, sichern, wiederherstellen, entfernen.
       - name: Test own tunnels (x64)
+        id: t_own
+        continue-on-error: true
         shell: pwsh
         timeout-minutes: 15
         run: ./tests/tunnel/Test-Own.ps1 -BinDir build/x64 -Peer build/peer/x64/peer.exe
@@ -224,11 +228,15 @@ jobs:
 
       # wgas.exe (Rust) gegen 1.10.0 (C++) - gleiche Ausgabe und gleicher Exitcode je Aufruf.
       - name: Compare CLI (1.10.0 vs this build)
+        id: t_cli
+        continue-on-error: true
         shell: pwsh
         run: tests/compat/Compare-Cli.ps1 -Cpp $env:WGAS_REFERENCE -Rust build/x64/wgas.exe -Cases tests/compat/cli-basic.txt, tests/compat/cli-admin.txt
 
       # wgas.exe als echter Dienst, verglichen mit 1.10.0: Tunnel schalten, Pause, Neustarts, Stopp waehrend des Schaltens.
       - name: Test service
+        id: t_service
+        continue-on-error: true
         shell: pwsh
         timeout-minutes: 25
         run: tests/compat/Test-Service.ps1 -Cpp $env:WGAS_REFERENCE -Rust build/x64/wgas.exe
@@ -355,28 +363,42 @@ jobs:
       # Upgrade bei laufender Oberflaeche (von Hand und wie "wgas update" aus der Oberflaeche) und ein echtes
       # "wgas update" mit dem signierten Testpaket. ARM64: Job test-arm64.
       - name: Test MSI install (x64)
+        id: t_msi
+        continue-on-error: true
         shell: pwsh
         run: ./packaging/msi/Test-Msi.ps1 -Arch x64 -DistDir dist -UpgradeMsi test-msi/upgrade-x64.msi -TestPkgDir test-msi/inapp-x64 -LogDir msi-logs
 
       # Upgrade der veroeffentlichten Versionen 1.7.2, 1.9.2 und 1.10.0 auf dieses Paket.
       - name: Test upgrades (x64)
+        id: t_upgrades
+        continue-on-error: true
         shell: pwsh
         timeout-minutes: 20
         run: ./tests/compat/Test-Upgrade.ps1 -Arch x64 -DistDir dist -LogDir msi-logs
 
       # Paket mit eigenen Tunneln: Updates bei laufendem Tunnel, Abbruch, Deinstallation, Neuinstallation.
       - name: Test package with tunnels (x64)
+        id: t_package
+        continue-on-error: true
         shell: pwsh
         timeout-minutes: 15
         run: ./tests/tunnel/Test-Package.ps1 -Arch x64 -DistDir dist -TestMsiDir test-msi -Peer build/peer/x64/peer.exe -LogDir msi-logs
 
       # Tunnel von 2.0.0 (WireGuard-App) uebernehmen. Zuletzt: Der Test deinstalliert die WireGuard-App.
       - name: Test take-over (x64)
+        id: t_takeover
+        continue-on-error: true
         shell: pwsh
         timeout-minutes: 15
         run: |
           $old = tests/compat/Get-Release.ps1 -Version 2.0.0 -Arch x64 -Kind zip -OutDir "$env:RUNNER_TEMP/reference" -Expand
           ./tests/tunnel/Test-Takeover.ps1 -Old "$old\wgas.exe" -BinDir build/x64 -Peer build/peer/x64/peer.exe
+
+      # Die Tests oben laufen alle, auch wenn einer scheitert; hier bricht der Job dann ab, bevor etwas veroeffentlicht wird.
+      - name: Test results
+        if: contains(steps.*.outcome, 'failure')
+        shell: pwsh
+        run: throw 'Mindestens ein Test ist fehlgeschlagen (siehe oben).'
 
       - name: Upload MSI logs
         if: failure()

@@ -50,7 +50,8 @@ func serve(port, private, public, address, allowed string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelVerbose, "peer: "))
+	// Nicht NewDefaultBind: dessen Empfang endet unter Windows, sobald der Tunnel einmal weg ist (WSAECONNRESET).
+	dev := device.NewDevice(tun, conn.NewStdNetBind(), device.NewLogger(device.LogLevelVerbose, "peer: "))
 	config := fmt.Sprintf("private_key=%s\nlisten_port=%s\npublic_key=%s\nallowed_ip=%s\n", toHex(private), port, toHex(public), allowed)
 	if err := dev.IpcSet(config); err != nil {
 		log.Fatal(err)
