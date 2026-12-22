@@ -145,6 +145,8 @@ function Invoke-InstallRun([string] $label, [string] $exe, [string] $ini) {
         Set-Content "$dataDir\config.ini" 'fremd'
         $r = Wgas $new @('uninstall', '/purge')
         Check "${label}: uninstall /purge laesst fremden Ordner stehen" ($r.Code -eq 1 -and (Test-Path "$dataDir\config.ini")) $r.Out
+        # Dienst wie nach dem abgebrochenen install wieder anlegen: gleicher Stand wie im C++-Durchgang
+        $null = Wgas $new @('install')
     }
     Remove-Item $dataDir -Recurse -Force
     # leerer Ordner statt keinem: 1.10 meldet ohne Datenordner faelschlich einen Fehler, Rust nicht (deploy_parts.rs)
