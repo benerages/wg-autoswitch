@@ -155,9 +155,24 @@ pub fn stop_tunnel(scm: &Scm, tunnel: &str, wait_ms: u32) -> u32 {
             _ => return e,
         }
     }
-    let stopped = wait_while(&h, SERVICE_STOP_PENDING, left)
-        && service_status(&h).is_some_and(|s| s.dwCurrentState == SERVICE_STOPPED);
-    if stopped { 0 } else { ERROR_TIMEOUT }
+    // Ein angenommener Stopp kann noch START_PENDING oder RUNNING melden: auf STOPPED selbst warten.
+    let state = || service_status(&h).map(|s| s.dwCurrentState);
+    // SAFETY: einfacher Systemaufruf.
+    if becomes_stopped(state, left, |ms| unsafe { Sleep(ms) }) { 0 } else { ERROR_TIMEOUT }
+}
+
+/// Wartet bis `left` ms, bis `state` STOPPED meldet; `false` auch, wenn der Zustand nicht mehr abfragbar ist.
+pub fn becomes_stopped(mut state: impl FnMut() -> Option<u32>, mut left: u32, mut sleep: impl FnMut(u32)) -> bool {
+    loop {
+        match state() {
+            Some(SERVICE_STOPPED) => return true,
+            Some(_) if left > 0 => {
+                sleep(100);
+                left = left.saturating_sub(100);
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Tunnel starten und bis `TUNNEL_WAIT_MS` auf RUNNING warten. 0 = laeuft, sonst Win32-Code (Exitcode des Dienstes).
