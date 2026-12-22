@@ -4,8 +4,8 @@
 
 | File | Role |
 |---|---|
-| `wgas.exe` | Windows service (virtual account, event-driven) and command line |
-| `wgas-gui.exe` | Tray icon and window; runs without admin rights and asks via UAC only for keys and rules |
+| `wgas.exe` | Windows service (virtual account, event-driven) and command line; written in Rust since 2.0.0 |
+| `wgas-gui.exe` | Tray icon and window (C++); runs without admin rights and asks via UAC only for keys and rules |
 | WireGuard for Windows | The official installation (ARM64 MSI) provides the driver and the tunnel services |
 
 ## Build from source
@@ -15,30 +15,30 @@ Requirements: [Build Tools for Visual Studio 2026](https://visualstudio.microsof
 - *MSVC ARM64 build tools* (for ARM64) and *MSVC x64/x86 build tools* (for x64)
 - Windows 11 SDK (10.0.22621 or newer)
 
-and [Rust](https://rustup.rs) via `rustup` (since 1.10.0: the decision logic and all parsers are in the Rust crate `rust/wgas-core`, linked statically into both programs). `rustup` installs the pinned version and targets from `rust/rust-toolchain.toml` on the first build; `build.cmd` also finds `cargo` in `%USERPROFILE%\.cargo\bin`. The crate has no dependencies besides the Rust standard library.
+and [Rust](https://rustup.rs) via `rustup` (`wgas.exe` is the Rust program `rust/wgas`; the decision logic and all parsers are in the crate `rust/wgas-core`, which is also linked statically into `wgas-gui.exe`). `rustup` installs the pinned version and targets from `rust/rust-toolchain.toml` on the first build; `build.cmd` also finds `cargo` in `%USERPROFILE%\.cargo\bin`. `wgas-core` has no dependencies besides the Rust standard library; `wgas` only uses Microsoft's `windows-sys` (declarations of the Windows API), pinned to an exact version.
 
 No other dependencies: C++20, Rust and Win32 only, no frameworks. `build.cmd` finds the newest installed Visual Studio / Build Tools via `vswhere` and works from a plain command prompt. Building from the Visual Studio IDE also works: open the folder and use the tasks from `tasks.vs.json` (right-click the root folder).
 
 ```bat
 build.cmd test      & rem unit tests (decision logic, translation table and coverage, parsers)
 build.cmd test asan & rem the same tests with AddressSanitizer (x64 only) -> build\asan\
-build.cmd analyze   & rem static analysis (/analyze) of all sources; fails on format string errors
+build.cmd analyze   & rem static analysis (/analyze) of the C++ sources; fails on format string errors
 build.cmd fuzz      & rem fuzz the parsers for 60 s with libFuzzer + AddressSanitizer (x64 only) -> build\fuzz\
 build.cmd           & rem -> build\arm64\wgas.exe and build\arm64\wgas-gui.exe
 build.cmd x64       & rem x64 build
 ```
 
-Release builds use `/GS /guard:cf /sdl`, `/DYNAMICBASE /NXCOMPAT` and on x64 `/CETCOMPAT`; warnings are errors. Tests, analysis and fuzzing use the same language, warning and hardening options and defines as the release (`BASEFLAGS` in `build.cmd`: among others no C++ exceptions, no RTTI, `/sdl`), so they check the code as it ships; the unit tests are also optimized (`/O1`), the AddressSanitizer tests run with `ASAN_OPTIONS=windows_hook_rtl_allocators=true` so that `HeapAlloc`/`LocalAlloc` memory is checked too. `set WGAS_SPECTRE=1` adds `/Qspectre` (opt-in until it has been verified in CI for both architectures). `build.cmd test` also checks that every `T(L"…")` text in `src\` has an entry in `src\i18n_table.h`. CI also installs, upgrades and uninstalls the MSI packages on x64 and ARM64 runners and runs a real `wgas update` with a test package ([`packaging/msi/Test-Msi.ps1`](../packaging/msi/Test-Msi.ps1)).
+Release builds use `/GS /guard:cf /sdl`, `/DYNAMICBASE /NXCOMPAT` and on x64 `/CETCOMPAT`; warnings are errors. Tests, analysis and fuzzing use the same language, warning and hardening options and defines as the release (`BASEFLAGS` in `build.cmd`: among others no C++ exceptions, no RTTI, `/sdl`), so they check the code as it ships; the unit tests are also optimized (`/O1`), the AddressSanitizer tests run with `ASAN_OPTIONS=windows_hook_rtl_allocators=true` so that `HeapAlloc`/`LocalAlloc` memory is checked too. `set WGAS_SPECTRE=1` adds `/Qspectre` (opt-in until it has been verified in CI for both architectures). `build.cmd test` also checks that every `T(L"…")` text in `src\` and every `t("…")` text in `rust\wgas\src\` has an entry in `src\i18n_table.h`. The Rust code is checked with `cargo test` and `cargo clippy` (warnings are errors) in `rust\`. `rust\wgas` is built with a static C runtime, Control Flow Guard and on x64 CET compatibility; `build.cmd` checks this in the finished programs. CI also compares `wgas.exe` with the published 1.10.0, the last C++ version ([`tests/compat/`](../tests/compat)): output, exit codes, event log, firewall filters and the complete system state after install, uninstall, backup and restore. These scripts install and remove the service: never run them on a PC you use. CI also upgrades 1.7.2, 1.9.2 and 1.10.0 to the new package, installs, upgrades and uninstalls the MSI packages on x64 and ARM64 runners and runs a real `wgas update` with a test package ([`packaging/msi/Test-Msi.ps1`](../packaging/msi/Test-Msi.ps1)).
 
-Each binary is about 360–410 KB. If `wgas-gui.exe` is still running, the linker cannot overwrite it, so choose **Exit** in the tray menu first. Optionally `set WGAS_SIGN_THUMB=<certificate thumbprint>` signs both binaries.
+`wgas.exe` is about 640 KB, `wgas-gui.exe` about 400 KB. If `wgas-gui.exe` is still running, the linker cannot overwrite it, so choose **Exit** in the tray menu first. Optionally `set WGAS_SIGN_THUMB=<certificate thumbprint>` signs both binaries.
 
 ### Static analysis
 
-`build.cmd analyze` compiles all sources of both programs with MSVC `/analyze` (no linking; output and log in `build\analyze\`). The printf-style helpers (`FormatBuf`, `FormatExact`, `Appendf` in `src/common.h`, `Out`, `Err`, `Warn`, `Log` in `src/wgas.cpp`) are annotated with `_Printf_format_string_`, and `WGAS_FMTCHECK` turns `T(L"…")` into the literal itself (`src/i18n.h`), so the analyzer can compare each format string with its arguments. The step fails only on format errors (missing or extra arguments, wrong type, narrow/wide mix-up, wrong size: C6063, C6064, C6066, C6067, C6270–C6274, C6284, C6302, C6303, C6328) and on ordinary compiler errors. All other analysis warnings are only listed in the log (`/analyze:WX-`): the existing code has never been analyzed, so making them all errors would block every build until each one is reviewed. The format check uses the log rather than `/we6064` and similar, because that works the same with every MSVC version.
+`build.cmd analyze` compiles the C++ sources with MSVC `/analyze` (no linking; output and log in `build\analyze\`). The printf-style helpers (`FormatBuf`, `FormatExact`, `Appendf` in `src/common.h`) are annotated with `_Printf_format_string_`, and `WGAS_FMTCHECK` turns `T(L"…")` into the literal itself (`src/i18n.h`), so the analyzer can compare each format string with its arguments. The step fails only on format errors (missing or extra arguments, wrong type, narrow/wide mix-up, wrong size: C6063, C6064, C6066, C6067, C6270–C6274, C6284, C6302, C6303, C6328) and on ordinary compiler errors. All other analysis warnings are only listed in the log (`/analyze:WX-`): the existing code has never been analyzed, so making them all errors would block every build until each one is reviewed. The format check uses the log rather than `/we6064` and similar, because that works the same with every MSVC version.
 
 ### Fuzzing
 
-The Rust parsers are also fuzzed directly with `cargo-fuzz` (CI job `fuzz-core`, Linux, nightly toolchain; targets in `rust/fuzz/fuzz_targets/`, 60 s each, seeded from `tests/fuzz_corpus/`). `build.cmd` fails if the Rust panic runtime is linked into `wgas.exe` or `wgas-gui.exe`: a panic would end the service, so `wgas-core` must handle every input without one.
+The Rust parsers are also fuzzed directly with `cargo-fuzz` (CI job `fuzz-core`, Linux, nightly toolchain; targets in `rust/fuzz/fuzz_targets/`, 60 s each, seeded from `tests/fuzz_corpus/`). `build.cmd` fails if the Rust panic runtime is linked into `wgas-gui.exe`: `wgas-core` must handle every input without a panic. In `rust/wgas`, clippy forbids `unwrap`, `expect`, indexing and unchecked arithmetic in the modules that handle outside input.
 
 `build.cmd fuzz [seconds]` builds [`tests/fuzz_parsers.cpp`](../tests/fuzz_parsers.cpp) with `/fsanitize=fuzzer /fsanitize=address` and runs it (default 60 s). The first input byte selects the parser: decrypted backup container, release JSON, `SHA256SUMS.txt`, the service's status reply, hiding/restoring tunnel keys, pipe fields. Seed inputs are in `tests/fuzz_corpus/`; new inputs go to `build\fuzz\corpus\`. A crash leaves `build\fuzz\crash-*` (CI: artifact `fuzz-crashes`); reproduce it with `build\fuzz\fuzz_parsers.exe build\fuzz\crash-…`.
 
@@ -71,8 +71,9 @@ rust/wgas-core/  Rust crate: decision logic and all parsers (config, status, upd
 rust/fuzz/       cargo-fuzz targets for the Rust parsers (CI job fuzz-core)
 src/i18n.*       language selection; src/i18n_table.h holds the German/English texts
 src/common.*     paths, config read/write, network features, tunnel services, pipe client
-src/wgas.cpp     service (event loop, pipe server) and command line
-src/portal_fw.*  firewall rules for portal sign-in (Windows Filtering Platform, service only)
+rust/wgas/       wgas.exe: service (service/, engine/, pipe/), firewall rules (wfp/), command line (cli/),
+                 backup and signature checks (crypto/), in-app update (update/)
+tests/compat/    comparison with the published 1.10.0 and upgrade tests (CI only)
 src/gui.cpp      tray, main window, rule editor, tunnel editor (elevated mode)
 src/update.*     update check and download (WinHTTP, release signature, SHA-256)
 src/release_key.h  public key for the release signature

@@ -301,6 +301,12 @@ jobs:
         shell: pwsh
         run: ./packaging/msi/Test-Msi.ps1 -Arch x64 -DistDir dist -UpgradeMsi test-msi/upgrade-x64.msi -TestPkgDir test-msi/inapp-x64 -LogDir msi-logs
 
+      # Upgrade der veroeffentlichten Versionen 1.7.2, 1.9.2 und 1.10.0 auf dieses Paket.
+      - name: Test upgrades (x64)
+        shell: pwsh
+        timeout-minutes: 20
+        run: ./tests/compat/Test-Upgrade.ps1 -Arch x64 -DistDir dist -LogDir msi-logs
+
       - name: Upload MSI logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -387,6 +393,12 @@ jobs:
       - name: Test MSI install (ARM64)
         shell: pwsh
         run: ./packaging/msi/Test-Msi.ps1 -Arch arm64 -DistDir dist -UpgradeMsi test-msi/upgrade-arm64.msi -TestPkgDir test-msi/inapp-arm64 -LogDir msi-logs
+
+      # Ohne WireGuard-App: Upgrade mit Konfiguration, aber ohne Tunnel (mit Tunneln: x64).
+      - name: Test upgrades (ARM64)
+        shell: pwsh
+        timeout-minutes: 20
+        run: ./tests/compat/Test-Upgrade.ps1 -Arch arm64 -DistDir dist -LogDir msi-logs
 
       - name: Upload MSI logs
         if: failure()

@@ -67,7 +67,7 @@ static void Specs(const wchar_t* s, wchar_t* out, int cap) {
     }
 }
 
-// Anfang der config.ini-Vorlage (kExampleConfig in wgas.cpp), von der Schreibweise-Pruefung ausgenommen.
+// Anfang der config.ini-Vorlage (EXAMPLE_CONFIG in rust/wgas/src/cli/install.rs), von der Schreibweise-Pruefung ausgenommen.
 static const wchar_t kConfigTemplatePrefix[] = L"; WG-AutoSwitch - Konfiguration\r\n";
 
 static int CheckTable() {
