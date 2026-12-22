@@ -31,9 +31,9 @@ static LUIDS: [AtomicU64; MAX_KNOWN] = [const { AtomicU64::new(0) }; MAX_KNOWN];
 static APPLYING: AtomicBool = AtomicBool::new(false);
 
 /// `RefreshWireGuardLuids`: nur gefundene Adapter eintragen (ein verschwundener behaelt seine LUID).
-pub fn refresh_luids(known: &[String]) {
-    for (slot, name) in LUIDS.iter().zip(known) {
-        if let Some(l) = crate::net::tunnel_luid(name)
+pub fn refresh_luids(known: &[crate::scm::Known]) {
+    for (slot, k) in LUIDS.iter().zip(known) {
+        if let Some(l) = crate::net::tunnel_luid(&k.name)
             && l != 0
         {
             slot.store(l, Ordering::Release);

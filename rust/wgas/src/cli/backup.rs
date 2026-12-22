@@ -113,7 +113,7 @@ fn unsaved_tunnels(p: &Paths, saved: &[String]) -> Vec<String> {
             &[Arg::S(t("Tunnel-Dienste auflisten")), Arg::U(if e != 0 { e } else { ERROR_NOT_ENOUGH_MEMORY }.into())],
         ));
     }
-    known.into_iter().filter(|k| !saved.iter().any(|s| s.eq_ignore_ascii_case(k))).collect()
+    known.into_iter().map(|k| k.name).filter(|k| !saved.iter().any(|s| s.eq_ignore_ascii_case(k))).collect()
 }
 
 /// `WriteVerifiedFile`: neue Nachbardatei schreiben, auf die Platte bringen, zuruecklesen und mit `verify` pruefen, dann

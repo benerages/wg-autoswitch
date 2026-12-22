@@ -11,7 +11,7 @@
 
 use crate::win::{from_wide_ptr, last_error, wide};
 use wgas_core::types::Config;
-use wgas_core::validate::{is_valid_tunnel_name, str_ieq};
+use wgas_core::validate::is_valid_tunnel_name;
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_SERVICE_CONTROL, ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
     ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_REQUEST_TIMEOUT, ERROR_TIMEOUT,
@@ -25,8 +25,9 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::Win32::System::Threading::Sleep;
 
-/// Praefix der Tunneldienste von WireGuard fuer Windows (`kTunnelPrefix`).
-pub const TUNNEL_PREFIX: &str = "WireGuardTunnel$";
+/// Praefix der Tunneldienste der WireGuard-App (`kTunnelPrefix`) und der eigenen (wgas-tunnel.exe).
+const APP_PREFIX: &str = "WireGuardTunnel$";
+const OWN_PREFIX: &str = "WgAutoSwitchTunnel$";
 /// Warten auf STOPPED bzw. RUNNING je Phase (`kTunnelWaitMs`).
 pub const TUNNEL_WAIT_MS: u32 = 10_000;
 /// Warten auf den eigenen Dienst (`kSvcWaitMs`): laengster Umschaltvorgang + 20 s.
@@ -43,6 +44,25 @@ pub enum TState {
     Running = 3,
     StopPending = 4,
     Error = 5,
+}
+
+/// Wem ein Tunneldienst gehoert.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Owner {
+    /// WG-AutoSwitch (wgas-tunnel.exe)
+    Own,
+    /// WireGuard-App (wireguard.exe)
+    App,
+}
+
+/// Ein bekannter Tunnel. Regeln und Oberflaeche nennen nur den Namen; gibt es ihn doppelt, gilt der eigene.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Known {
+    pub name: String,
+    /// massgebender Dienst (ohne Dienst: `Own`, denn ein neuer waere ein eigener)
+    pub owner: Owner,
+    /// Die App hat einen gleichnamigen Tunnel; er wird nie gestartet, nur angehalten.
+    pub shadowed: bool,
 }
 
 /// Handle des Dienststeuerungs-Managers oder eines Dienstes, wird beim Verlassen geschlossen.
@@ -77,8 +97,63 @@ impl Scm {
     }
 }
 
-pub fn svc_name(tunnel: &str) -> String {
-    format!("{TUNNEL_PREFIX}{tunnel}")
+pub fn svc_name(owner: Owner, tunnel: &str) -> String {
+    let prefix = if owner == Owner::Own { OWN_PREFIX } else { APP_PREFIX };
+    format!("{prefix}{tunnel}")
+}
+
+/// Tunneldienst? Eigentuemer und Tunnelname (nur gueltige Namen).
+pub fn parse_svc_name(service: &str) -> Option<(Owner, String)> {
+    [(Owner::Own, OWN_PREFIX), (Owner::App, APP_PREFIX)].into_iter().find_map(|(owner, prefix)| {
+        let (head, name) = service.split_at_checked(prefix.len())?;
+        let units: Vec<u16> = name.encode_utf16().collect();
+        (head.eq_ignore_ascii_case(prefix) && is_valid_tunnel_name(&units)).then(|| (owner, name.to_string()))
+    })
+}
+
+/// Tunnel aus der Konfiguration, dann alle Tunneldienste (ohne Doppelte, hoechstens `MAX_KNOWN`).
+pub fn merge_known(cfg: &[String], services: &[String]) -> Vec<Known> {
+    let mut k: Vec<Known> = Vec::new();
+    for name in cfg {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        if k.len() < MAX_KNOWN && is_valid_tunnel_name(&units) && !k.iter().any(|e| e.name.eq_ignore_ascii_case(name)) {
+            k.push(Known { name: name.clone(), owner: Owner::Own, shadowed: false });
+        }
+    }
+    let found: Vec<(Owner, String)> = services.iter().filter_map(|s| parse_svc_name(s)).collect();
+    for (owner, name) in &found {
+        if k.len() < MAX_KNOWN && !k.iter().any(|e| e.name.eq_ignore_ascii_case(name)) {
+            k.push(Known { name: name.clone(), owner: *owner, shadowed: false });
+        }
+    }
+    for e in &mut k {
+        let has = |owner: Owner| found.iter().any(|(o, n)| *o == owner && n.eq_ignore_ascii_case(&e.name));
+        let (own, app) = (has(Owner::Own), has(Owner::App));
+        e.owner = if app && !own { Owner::App } else { Owner::Own };
+        e.shadowed = own && app;
+    }
+    k
+}
+
+/// Dienste, die beim Umschalten auf `want` (`None` = kein Tunnel) stehen muessen: alle ausser dem massgebenden von
+/// `want`. Hoechstens ein Tunnel laeuft, ueber beide Arten.
+pub fn services_to_stop(known: &[Known], want: Option<&str>) -> Vec<(Owner, String)> {
+    let mut out = Vec::new();
+    for k in known {
+        if !want.is_some_and(|w| w.eq_ignore_ascii_case(&k.name)) {
+            out.push((k.owner, k.name.clone()));
+        }
+        if k.shadowed {
+            out.push((Owner::App, k.name.clone()));
+        }
+    }
+    out
+}
+
+/// Massgebender Dienst zum Tunnelnamen: der eigene, wenn es ihn gibt, sonst der der App; ohne Dienst `Own`.
+pub fn owner_of(scm: &Scm, tunnel: &str) -> Owner {
+    let missing = |owner| query_service(scm, owner, tunnel) == TState::Missing;
+    if missing(Owner::Own) && !missing(Owner::App) { Owner::App } else { Owner::Own }
 }
 
 pub fn service_status(h: &Scm) -> Option<SERVICE_STATUS> {
@@ -96,8 +171,17 @@ fn state_of(s: u32) -> TState {
     }
 }
 
+/// Zustand des massgebenden Dienstes.
 pub fn query_tunnel(scm: &Scm, tunnel: &str) -> TState {
-    match scm.service(&svc_name(tunnel), SERVICE_QUERY_STATUS) {
+    match query_service(scm, Owner::Own, tunnel) {
+        TState::Missing => query_service(scm, Owner::App, tunnel),
+        state => state,
+    }
+}
+
+/// Zustand genau dieses Dienstes.
+pub fn query_service(scm: &Scm, owner: Owner, tunnel: &str) -> TState {
+    match scm.service(&svc_name(owner, tunnel), SERVICE_QUERY_STATUS) {
         Err(e) if e == ERROR_SERVICE_DOES_NOT_EXIST => TState::Missing,
         Err(_) => TState::Error,
         Ok(h) => service_status(&h).map_or(TState::Error, |ss| state_of(ss.dwCurrentState)),
@@ -125,7 +209,12 @@ pub fn wait_while(h: &Scm, pending: u32, timeout_ms: u32) -> bool {
 /// auf; WireGuard merkte den laufenden Dienst beim Deinstallieren nur zum Loeschen vor, und ein abgebrochenes restore
 /// konnte den bisherigen Tunnel nicht zuruecksetzen. Hier wird der Stopp innerhalb der Frist wiederholt.
 pub fn stop_tunnel(scm: &Scm, tunnel: &str, wait_ms: u32) -> u32 {
-    let h = match scm.service(&svc_name(tunnel), SERVICE_STOP | SERVICE_QUERY_STATUS) {
+    stop_service(scm, owner_of(scm, tunnel), tunnel, wait_ms)
+}
+
+/// Wie `stop_tunnel`, fuer genau diesen Dienst.
+pub fn stop_service(scm: &Scm, owner: Owner, tunnel: &str, wait_ms: u32) -> u32 {
+    let h = match scm.service(&svc_name(owner, tunnel), SERVICE_STOP | SERVICE_QUERY_STATUS) {
         Ok(h) => h,
         Err(e) => return e,
     };
@@ -177,7 +266,7 @@ pub fn becomes_stopped(mut state: impl FnMut() -> Option<u32>, mut left: u32, mu
 
 /// Tunnel starten und bis `TUNNEL_WAIT_MS` auf RUNNING warten. 0 = laeuft, sonst Win32-Code (Exitcode des Dienstes).
 pub fn start_tunnel(scm: &Scm, tunnel: &str) -> u32 {
-    let h = match scm.service(&svc_name(tunnel), SERVICE_START | SERVICE_QUERY_STATUS) {
+    let h = match scm.service(&svc_name(owner_of(scm, tunnel), tunnel), SERVICE_START | SERVICE_QUERY_STATUS) {
         Ok(h) => h,
         Err(e) => return e,
     };
@@ -207,26 +296,25 @@ pub fn start_tunnel(scm: &Scm, tunnel: &str) -> u32 {
     }
 }
 
-fn add_known(k: &mut Vec<String>, name: &[u16]) {
-    if k.len() < MAX_KNOWN && is_valid_tunnel_name(name) {
-        let n: Vec<u16> = name.iter().copied().take_while(|&c| c != 0).collect();
-        if !k.iter().any(|e| str_ieq(&e.encode_utf16().collect::<Vec<u16>>(), &n)) {
-            k.push(String::from_utf16_lossy(&n));
-        }
-    }
-}
-
 /// `EnumTunnels`: Tunnel aus der Konfiguration, dann alle installierten Tunneldienste (ohne Doppelte, hoechstens
 /// 32). `false`, wenn die Dienste nicht aufgezaehlt werden konnten (die Konfigurations-Tunnel stehen trotzdem drin).
-pub fn enum_tunnels(scm: Option<&Scm>, cfg: Option<&Config>) -> (Vec<String>, bool) {
-    let mut k = Vec::new();
+pub fn enum_tunnels(scm: Option<&Scm>, cfg: Option<&Config>) -> (Vec<Known>, bool) {
+    let mut configured = Vec::new();
     if let Some(c) = cfg {
         let n = usize::try_from(c.tunnel_count).unwrap_or(0).min(c.tunnels.len());
         for t in c.tunnels.iter().take(n) {
-            add_known(&mut k, t);
+            configured.push(String::from_utf16_lossy(wgas_core::text::wstr(t)));
         }
     }
-    let Some(scm) = scm else { return (k, false) };
+    match scm.map(service_names) {
+        Some((services, ok)) => (merge_known(&configured, &services), ok),
+        None => (merge_known(&configured, &[]), false),
+    }
+}
+
+/// Namen aller Tunneldienste; `false`, wenn die Dienste nicht aufgezaehlt werden konnten.
+fn service_names(scm: &Scm) -> (Vec<String>, bool) {
+    let mut k = Vec::new();
     let (mut need, mut count, mut resume) = (0u32, 0u32, 0u32);
     let mut probe = [0u8; 8];
     // SAFETY: Groesse 0 fragt die noetige Groesse ab.
@@ -274,13 +362,11 @@ pub fn enum_tunnels(scm: Option<&Scm>, cfg: Option<&Config>) -> (Vec<String>, bo
         };
         if ok != 0 {
             let entries = buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW;
-            let prefix: Vec<u16> = TUNNEL_PREFIX.encode_utf16().collect();
             for i in 0..count as usize {
                 // SAFETY: count Eintraege im Puffer; Namen zeigen in denselben Puffer.
                 let name = unsafe { from_wide_ptr((*entries.add(i)).lpServiceName) };
-                let w: Vec<u16> = name.encode_utf16().collect();
-                if wgas_core::validate::starts_with_i(&w, &prefix) {
-                    add_known(&mut k, w.get(prefix.len()..).unwrap_or(&[]));
+                if parse_svc_name(&name).is_some() {
+                    k.push(name);
                 }
             }
             return (k, true);

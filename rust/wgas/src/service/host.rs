@@ -21,7 +21,10 @@ use crate::pipe::client::PIPE_NAME;
 use crate::pipe::request::parse_request;
 use crate::pipe::server::{PIPE_IDLE_MS, PIPE_RETRY_MS, PipeServer, Step, squatter_pid};
 use crate::pipe::status::{StatusInputs, TunStatus, build_status};
-use crate::scm::{Scm, TState, TUNNEL_WAIT_MS, enum_tunnels, query_tunnel, start_tunnel, stop_tunnel};
+use crate::scm::{
+    Known, Owner, Scm, TState, TUNNEL_WAIT_MS, enum_tunnels, query_service, query_tunnel, services_to_stop,
+    start_tunnel, stop_service, stop_tunnel,
+};
 use crate::store::eventlog::{self, Level};
 use crate::store::paths::Paths;
 use crate::wfp::Firewall;
@@ -245,7 +248,7 @@ struct Host {
     /// Konfiguration der Ablaufsteuerung fuer Netzabfragen (`collect_interfaces` laesst verwaltete Tunnel aus)
     cfg: Rc<Config>,
     /// bekannte Tunneldienste (`g_known`) und Zeitpunkt der Liste (0 = neu lesen)
-    known: Vec<String>,
+    known: Vec<Known>,
     known_at: u64,
     pipe_err_logged: bool,
 }
@@ -346,21 +349,18 @@ impl Host {
         notify::refresh_luids(&self.known);
         let applying = Applying::begin();
         // Erst alle Stopps anfordern (ohne Warten), dann mit EINER gemeinsamen Frist auf STOPPED warten.
-        let mut stopping: Vec<&str> = Vec::new();
-        for name in &self.known {
-            if want.is_some_and(|w| ieq(w, name)) {
-                continue;
-            }
-            if matches!(query_tunnel(&scm, name), TState::Running | TState::StartPending | TState::StopPending) {
-                stopping.push(name);
-                let _ = stop_tunnel(&scm, name, 0);
-            }
+        let mut stopping: Vec<(Owner, String)> = services_to_stop(&self.known, want);
+        stopping.retain(|(owner, name)| {
+            matches!(query_service(&scm, *owner, name), TState::Running | TState::StartPending | TState::StopPending)
+        });
+        for (owner, name) in &stopping {
+            let _ = stop_service(&scm, *owner, name, 0);
         }
         let deadline = now_ms().saturating_add(u64::from(TUNNEL_WAIT_MS));
         let mut err = 0u32;
-        for name in stopping {
+        for (owner, name) in &stopping {
             let left = u32::try_from(deadline.saturating_sub(now_ms())).unwrap_or(0);
-            let e = stop_tunnel(&scm, name, left);
+            let e = stop_service(&scm, *owner, name, left);
             if e == 0 {
                 log(Level::Info, &cfmt(t("Tunnel «%ls» ausgeschaltet. %ls"), &[Arg::S(name), Arg::S(why)]));
             } else {
@@ -445,7 +445,8 @@ impl Host {
         let tunnels = self
             .known
             .iter()
-            .map(|n| {
+            .map(|k| {
+                let n = &k.name;
                 let state = scm.as_ref().map_or(TState::Error, |s| query_tunnel(s, n));
                 let (rx, tx) = if state == TState::Running {
                     crate::net::traffic(n).map_or((0, 0), |(rx, tx, _)| (rx, tx))
@@ -473,7 +474,7 @@ impl Host {
             let mut w = self.world(true);
             if matches!(kind, ReqKind::Connect(_)) {
                 let (known, _) = enum_tunnels(open_scm().ok().as_ref(), Some(&self.cfg));
-                w.tunnels = known.iter().map(|n| (n.clone(), TState::Stopped)).collect();
+                w.tunnels = known.iter().map(|k| (k.name.clone(), TState::Stopped)).collect();
                 self.known = known;
             }
             if !self.dispatch(Event::Request(Request { kind, who }), &w) {

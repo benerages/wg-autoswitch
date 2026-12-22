@@ -14,7 +14,7 @@ use crate::cfmt::{Arg, cfmt};
 use crate::cli::out::warn;
 use crate::config::load_config;
 use crate::i18n::t;
-use crate::scm::{Scm, TState, enum_tunnels, query_tunnel, svc_name};
+use crate::scm::{Scm, TState, enum_tunnels, owner_of, query_tunnel, svc_name};
 use crate::store::paths::Paths;
 use crate::win::{Local, Secret, last_error, wide};
 use windows_sys::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, ERROR_SUCCESS};
@@ -97,7 +97,8 @@ fn grant_service_control(svc: &Scm, sid: &str) -> bool {
 
 /// `PrepareTunnelService`: Starttyp "Manuell" + Rechte fuer den Dienst (falls `svc_sid` bekannt).
 pub fn prepare_tunnel_service(scm: &Scm, tunnel: &str, svc_sid: Option<&str>) -> bool {
-    let Ok(h) = scm.service(&svc_name(tunnel), READ_CONTROL | WRITE_DAC | SERVICE_CHANGE_CONFIG) else {
+    let Ok(h) = scm.service(&svc_name(owner_of(scm, tunnel), tunnel), READ_CONTROL | WRITE_DAC | SERVICE_CHANGE_CONFIG)
+    else {
         return false;
     };
     // SAFETY: gueltiges Handle; null = unveraendert.
@@ -138,7 +139,7 @@ pub fn prepare_all_tunnels(paths: &Paths, svc_sid: Option<&str>) -> bool {
         let e = last_error();
         warn_failed(t("Tunnel-Dienste auflisten"), if e != 0 { e } else { ERROR_NOT_ENOUGH_MEMORY });
     }
-    for name in &known {
+    for name in known.iter().map(|k| &k.name) {
         if query_tunnel(&scm, name) != TState::Missing && !prepare_tunnel_service(&scm, name, svc_sid) {
             warn(&cfmt(
                 t("WARNUNG: Rechte für «%ls» nicht vollständig gesetzt (erst «wgas install»?).\n"),
@@ -211,7 +212,7 @@ pub fn wait_service_exists(scm: &Scm, tunnel: &str, exists: bool) -> bool {
 
 /// `TunnelServiceConfPath`: Konfigurationspfad aus dem Startbefehl ("...wireguard.exe" /tunnelservice <pfad>).
 pub fn tunnel_service_conf_path(scm: &Scm, tunnel: &str) -> Option<String> {
-    let h = scm.service(&svc_name(tunnel), SERVICE_QUERY_CONFIG).ok()?;
+    let h = scm.service(&svc_name(owner_of(scm, tunnel), tunnel), SERVICE_QUERY_CONFIG).ok()?;
     let mut need = 0u32;
     // SAFETY: Groesse 0 fragt die noetige Groesse ab.
     unsafe { QueryServiceConfigW(h.raw(), std::ptr::null_mut(), 0, &mut need) };
