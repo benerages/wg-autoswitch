@@ -104,7 +104,10 @@ pub fn run(ctx: &Ctx) -> i32 {
     let mut svc = scm.service(SVC_NAME, SERVICE_ALL_ACCESS).ok();
     // lief die alte Version, startet ein Abbruch sie wieder
     let was_active = svc.as_ref().and_then(scm::service_status).is_some_and(|ss| ss.dwCurrentState != SERVICE_STOPPED);
-    let Some(done) = set_up(p, &scm, &mut svc) else {
+    // Hat das MSI bzw. "wgas update" ihn angehalten, bleibt er nach einem Fehler aus: ein laufender neuer Dienst sperrte
+    // wgas.exe, und die alte Version kaeme nicht zurueck
+    let start_anyway = was_active || svc.is_none();
+    let Some(done) = set_up(p, &scm, &mut svc, start_anyway) else {
         if let Some(s) = svc.as_ref().filter(|_| was_active) {
             let _ = scm::start_service(s);
         }
@@ -128,7 +131,8 @@ struct Done {
 }
 
 /// Alle Schritte; `None` = abgebrochen (Meldung ausgegeben). `svc` ist danach der Dienst, falls es ihn gibt.
-fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>) -> Option<Done> {
+/// `start_anyway`: den Dienst auch dann starten, wenn vorher etwas fehlschlug.
+fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>, start_anyway: bool) -> Option<Done> {
     // Aktualisierung: alte Version anhalten - Dateien erst ersetzen, wenn sie wirklich steht.
     if let Some(s) = svc.as_ref() {
         step(t("Dienst anhalten"), scm::stop_and_wait(s, SVC_WAIT_MS))?;
@@ -190,6 +194,9 @@ fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>) -> Option<Done> {
     // Gescheitert heisst: das MSI stellt die alte Version wieder her. Vor dem Start, damit der Dienst nicht dazwischenschaltet
     if had_fail {
         takeover::undo(p, scm, &sid, &changes, &guard);
+        if !start_anyway {
+            return None;
+        }
     }
     // Starten - Erfolg erst, wenn der Dienst wirklich laeuft
     match scm::start_and_wait(s, SVC_WAIT_MS) {
@@ -208,8 +215,8 @@ fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>) -> Option<Done> {
             guard.hand_over();
         }
     }
-    if let Some(h) = host.filter(|_| !had_fail) {
-        takeover::clean_up(p, scm, &h);
+    if !had_fail {
+        takeover::clean_up(p, scm);
     }
     Some(Done { had_fail, tunnels_ok })
 }
@@ -232,9 +239,11 @@ fn copy_programs(p: &Paths) -> Option<()> {
     step(t("Kopieren nach Programme"), copy_file(&own, &p.exe))?;
     // Oberflaeche und WireGuard-Bestandteile aus demselben Ordner mitnehmen, falls vorhanden.
     if let Some((folder, _)) = own.rsplit_once('\\') {
-        for f in crate::runtime::FILES.iter().chain(&[crate::runtime::LICENSES]) {
-            let from = format!(r"{folder}\{f}");
-            if crate::runtime::trusted(&own, &from) {
+        // nur alle zusammen: nie verschiedene Staende mischen
+        let files = || crate::runtime::FILES.iter().chain(&[crate::runtime::LICENSES]);
+        if files().all(|f| crate::runtime::trusted(&own, &format!(r"{folder}\{f}"))) {
+            for f in files() {
+                let from = format!(r"{folder}\{f}");
                 step(t("Kopieren nach Programme"), copy_file(&from, &format!(r"{}\{f}", p.prog_dir)))?;
             }
         }

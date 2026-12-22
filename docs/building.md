@@ -69,7 +69,7 @@ To release, raise the version in [`src/version.h`](../src/version.h) (the only p
 - **`WGAS_RELEASE_SIGNING_KEY`** signs `SHA256SUMS.txt`; every installed copy trusts this key for in-app updates. The job that uses it (`release`) runs in the GitHub environment `release`. Set it up once in *Settings › Environments › release*: deployment branches and tags limited to the tag pattern `v*`, *Required reviewers* = the owner, then move the secret from the repository secrets to this environment's secrets (and delete the repository secret). After that, a workflow run from any branch or pull request cannot read the key, and each release waits for the owner's approval before signing. Until the environment is configured, GitHub creates it without protection on the first tag run and the repository secret keeps working.
 - **`WINGET_TOKEN`** ([`winget.yml`](../.github/workflows/winget.yml)) must be a classic personal access token with `public_repo`, because winget-releaser needs one. A classic token is valid for every public repository of its account. Create it on a separate bot account that has no rights on this repository and owns the fork of `microsoft/winget-pkgs`, not on the owner's account.
 
-Each release ZIP contains `wgas.exe`, `wgas-gui.exe`, `INSTALLATION.txt` (English/German), `README.md`, `PRIVACY.md`, `CODE_SIGNING.md`, the pages in `docs/`, `config.example.ini` and the license. The MSI ([`packaging/msi/WgAutoSwitch.wxs`](../packaging/msi/WgAutoSwitch.wxs), WiX Toolset 5) installs the two programs, `INSTALLATION.txt`, `config.example.ini` and the license, without the README and the other pages. The workflow also writes the winget manifests as a build artifact (for the first submission by hand); [`.github/workflows/winget.yml`](../.github/workflows/winget.yml) submits each published release to winget once the secret `WINGET_TOKEN` is set. Once the package has been accepted in `microsoft/winget-pkgs`, the manifest steps in `build.yml` and `packaging/winget/New-WingetManifests.ps1` can be removed.
+Each release ZIP contains `wgas.exe`, `wgas-gui.exe`, `wgas-tunnel.exe`, WireGuard's `tunnel.dll` and `wireguard.dll` with their licenses (`LICENSES-WireGuard.txt`), `INSTALLATION.txt` (English/German), `README.md`, `PRIVACY.md`, `CODE_SIGNING.md`, the pages in `docs/`, `config.example.ini` and the license. The MSI ([`packaging/msi/WgAutoSwitch.wxs`](../packaging/msi/WgAutoSwitch.wxs), WiX Toolset 5) installs the three programs, WireGuard's files and licenses, `INSTALLATION.txt`, `config.example.ini` and the license, without the README and the other pages. The workflow also writes the winget manifests as a build artifact (for the first submission by hand); [`.github/workflows/winget.yml`](../.github/workflows/winget.yml) submits each published release to winget once the secret `WINGET_TOKEN` is set. Once the package has been accepted in `microsoft/winget-pkgs`, the manifest steps in `build.yml` and `packaging/winget/New-WingetManifests.ps1` can be removed.
 
 The WiX version for the tool and both extensions is set once (`WIX_VERSION` in `build.yml`); Renovate updates it within WiX 5 ([`renovate.json`](../renovate.json)). Moving to WiX 6 or newer is left to the owner because the license terms changed.
 
@@ -84,13 +84,15 @@ src/i18n.*       language selection; src/i18n_table.h holds the German/English t
 src/common.*     paths, config read/write, network features, tunnel services, pipe client
 rust/wgas/       wgas.exe: service (service/, engine/, pipe/), firewall rules (wfp/), command line (cli/),
                  backup and signature checks (crypto/), in-app update (update/)
+rust/wgas-tunnel/  wgas-tunnel.exe: runs one tunnel as a service, loads tunnel.dll
+tests/tunnel/    tunnels with real traffic, take-over, package tests (CI only); peer/ is the test peer (Go)
 tests/compat/    comparison with the published 1.10.0 and upgrade tests (CI only)
 src/gui.cpp      tray, main window, rule editor, tunnel editor (elevated mode)
 src/update.*     update check and download (WinHTTP, release signature, SHA-256)
 src/release_key.h  public key for the release signature
 src/version.h    version number and repository (single source for code, resources and CI)
 build.cmd        reproducible build (MSVC, ARM64/x64)
-packaging/       MSI (WiX), winget manifests, signing of SHA256SUMS.txt
+packaging/       MSI (WiX), WireGuard components (wireguard/), winget manifests, signing of SHA256SUMS.txt
 ```
 
 ---

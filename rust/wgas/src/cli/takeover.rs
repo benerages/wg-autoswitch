@@ -192,6 +192,8 @@ pub enum Change {
     TakenOver(String, bool),
     /// eigener Dienst, vorher mit diesem Startprogramm
     Moved(String, String),
+    /// neu angelegt fuer eine gespeicherte Datei ohne Dienst
+    Added(String),
 }
 
 /// `wgas install` ist gescheitert: Das Paket stellt die alte Version wieder her, und die (bis 2.0) kennt eigene Dienste
@@ -199,17 +201,24 @@ pub enum Change {
 pub fn undo(p: &Paths, scm: &Scm, sid: &str, changes: &[Change], guard: &InstallGuard) {
     let mut real = Real { p, scm, sid };
     for c in changes.iter().rev() {
-        let (name, e) = match c {
-            Change::TakenOver(name, running) => (
-                name,
-                match real.delete_own(name) {
-                    0 => real.restore_old(name, *running),
-                    e => e,
-                },
-            ),
-            Change::Moved(name, old) => (name, move_to(p, scm, name, old, guard).err().map_or(0, |(_, e)| e)),
+        let (name, step, e) = match c {
+            Change::TakenOver(name, running) => match real.delete_own(name) {
+                0 => {
+                    let e = real.restore_old(name, *running);
+                    // nur fuer den laufenden Tunnel: ein stehender hat keinen Adapter, und der des laufenden wuerde gesperrt
+                    if *running {
+                        guard.refresh(name);
+                    }
+                    (name, CREATE, e)
+                }
+                e => (name, REMOVE, e),
+            },
+            Change::Moved(name, old) => {
+                let (step, e) = move_to(p, scm, name, old, guard).err().unwrap_or((CREATE, 0));
+                (name, step, e)
+            }
+            Change::Added(name) => (name, REMOVE, real.delete_own(name)),
         };
-        guard.refresh(name);
         if e == 0 {
             out(&cfmt(t("Der bisherige Stand von «%ls» wurde wiederhergestellt.\n"), &[Arg::S(name)]));
             continue;
@@ -218,15 +227,16 @@ pub fn undo(p: &Paths, scm: &Scm, sid: &str, changes: &[Change], guard: &Install
             let _ = real.create_own(name); // nie ein Tunnel ohne Dienst
         }
         let n = Arg::S(name);
-        warn(&cfmt(t(INCOMPLETE), &[n, Arg::S(t(CREATE)), Arg::U(e.into())]));
+        warn(&cfmt(t(INCOMPLETE), &[n, Arg::S(t(step)), Arg::U(e.into())]));
     }
+    clean_up(p, scm); // die eben bereitgestellte Laufzeitkopie
 }
 
-/// Nicht mehr gebrauchte Laufzeitkopien entfernen. Erst, wenn `wgas install` ganz gelungen ist: vorher koennte ein
-/// Rueckweg die alte noch brauchen.
-pub fn clean_up(p: &Paths, scm: &Scm, host: &str) {
+/// Laufzeitkopien entfernen, auf die kein Dienst zeigt. Erst, wenn `wgas install` ganz gelungen oder zurueckgenommen ist:
+/// vorher koennte ein Rueckweg die alte noch brauchen.
+pub fn clean_up(p: &Paths, scm: &Scm) {
     let (names, complete) = own_tunnels(scm);
-    let mut used = vec![host.to_string()];
+    let mut used = Vec::new();
     for name in names {
         match own_host(scm, &name) {
             Some(h) => used.push(h),
@@ -267,7 +277,7 @@ pub fn run(p: &Paths, scm: &Scm, sid: &str, host: &str, guard: &InstallGuard, mu
             guard.refresh(&name);
         }
     }
-    add_missing(p, scm, sid);
+    add_missing(p, scm, sid, &mut changes);
     for name in own_tunnels(scm).0 {
         let old = own_host(scm, &name).filter(|o| !o.eq_ignore_ascii_case(host));
         match move_to(p, scm, &name, host, guard) {
@@ -282,7 +292,7 @@ pub fn run(p: &Paths, scm: &Scm, sid: &str, host: &str, guard: &InstallGuard, mu
 }
 
 /// Gespeicherte Tunnel ohne Dienst (WireGuard-App entfernt, Neuinstallation): Dienst anlegen.
-fn add_missing(p: &Paths, scm: &Scm, sid: &str) {
+fn add_missing(p: &Paths, scm: &Scm, sid: &str, changes: &mut Vec<Change>) {
     for name in stored(p, &[DPAPI_SUFFIX]) {
         if !matches!(existing(scm, p, &name), Existing::None | Existing::Foreign)
             || read_tunnel_config(p, &name).is_err()
@@ -290,7 +300,10 @@ fn add_missing(p: &Paths, scm: &Scm, sid: &str) {
             continue;
         }
         match create_own_service(scm, p, &name, Some(sid)) {
-            Ok(()) => out(&cfmt(t("Tunnel «%ls» wieder eingerichtet.\n"), &[Arg::S(&name)])),
+            Ok(()) => {
+                out(&cfmt(t("Tunnel «%ls» wieder eingerichtet.\n"), &[Arg::S(&name)]));
+                changes.push(Change::Added(name));
+            }
             Err(e) => warn(&cfmt(
                 t("WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"),
                 &[Arg::S(&format!("{} «{name}»", t(CREATE))), Arg::U(e.into())],

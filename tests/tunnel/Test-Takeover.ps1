@@ -1,10 +1,12 @@
 # Test-Takeover.ps1 - Tunnel, die 2.0.0 ueber die WireGuard-App angelegt hat, mit "wgas install" uebernehmen (nur CI, x64):
 # ohne Verkehr am Tunnel vorbei, auch nach einem harten Abbruch, und danach ohne WireGuard-App lauffaehig.
 # Muss als letzter Test laufen: Er deinstalliert die WireGuard-App.
-#   -Old: wgas.exe 2.0.0; -BinDir: Ordner mit der neuen wgas.exe und den mitgelieferten Dateien; -Peer: peer.exe
+#   -Old, -OldMsi: wgas.exe und Paket 2.0.0; -NewMsi: das neue Paket; -BinDir: Ordner mit der neuen wgas.exe und den mitgelieferten Dateien; -Peer: peer.exe
 param(
     [Parameter(Mandatory)] [string] $Old,
     [Parameter(Mandatory)] [string] $BinDir,
+    [Parameter(Mandatory)] [string] $OldMsi,
+    [Parameter(Mandatory)] [string] $NewMsi,
     [Parameter(Mandatory)] [string] $Peer
 )
 $ErrorActionPreference = 'Stop'
@@ -40,6 +42,22 @@ function Set-OldState([string] $leak) {
     $null = Run '2.0.0: setconfig' $Old @('setconfig', "$work\t.ini", '/force')
     $null = Run '2.0.0: install' $Old @('install')
     Check '2.0.0: Tunnel a laeuft ueber die WireGuard-App' ((Wait-Until { (App 'wgas-ci-a') -eq 'Running' } 60) -and (Wait-Until { Test-Traffic $a.Address }) -and -not (Own 'wgas-ci-a'))
+}
+
+# Schreiben in unseren Registry-Schluessel verbieten bzw. wieder erlauben: so scheitert "wgas install" erst nach der
+# Umstellung der Tunnel (Fail-safe nicht speicherbar), auch als SYSTEM im MSI
+function Set-RegistryLock([bool] $on) {
+    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\WgAutoSwitch', 'ReadWriteSubTree', 'ChangePermissions, ReadPermissions')
+    $acl = $k.GetAccessControl('Access')
+    foreach ($sid in 'S-1-5-32-544', 'S-1-5-18') {
+        $rule = [Security.AccessControl.RegistryAccessRule]::new([Security.Principal.SecurityIdentifier]$sid, 'SetValue', 'Deny')
+        if ($on) { $acl.AddAccessRule($rule) } else { $null = $acl.RemoveAccessRule($rule) }
+    }
+    $k.SetAccessControl($acl)
+    $k.Dispose()
+}
+function Test-OldTunnels {
+    (Wait-Until { (App 'wgas-ci-a') -eq 'Running' }) -and (App 'wgas-ci-b') -eq 'Stopped' -and -not (Own 'wgas-ci-a') -and -not (Own 'wgas-ci-b') -and (Wait-Until { Test-Traffic $a.Address })
 }
 
 # Versucht laufend eine Verbindung am Tunnel vorbei und haelt fest, ob davor und danach ein Tunneldienst lief
@@ -95,20 +113,32 @@ try {
 
     # --- install scheitert nach der Umstellung (Fail-safe nicht speicherbar): zurueck, denn 2.0.0 kennt nur Dienste der App
     Set-OldState 'switching'
-    $key = 'HKLM:\SOFTWARE\WgAutoSwitch'
-    $acl = Get-Acl $key
-    $rule = [Security.AccessControl.RegistryAccessRule]::new([Security.Principal.SecurityIdentifier]'S-1-5-32-544', 'SetValue', 'Deny')
-    $acl.AddAccessRule($rule)
-    Set-Acl $key $acl
+    Set-RegistryLock $true
     $out = & $new --silent install 2>&1 | Out-String
     Check 'install scheitert' ($LASTEXITCODE -eq 1) $out
-    $null = $acl.RemoveAccessRule($rule)
-    # nicht Set-Acl: das verlangt auch das eben entzogene Schreibrecht
-    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE/WgAutoSwitch'.Replace('/', [char]92), 'ReadWriteSubTree', 'ChangePermissions, ReadPermissions')
-    $k.SetAccessControl($acl)
-    $k.Dispose()
-    Check 'Tunnel laufen wieder ueber die App' ((Wait-Until { (App 'wgas-ci-a') -eq 'Running' }) -and (App 'wgas-ci-b') -eq 'Stopped' -and -not (Own 'wgas-ci-a') -and -not (Own 'wgas-ci-b') -and (Wait-Until { Test-Traffic $a.Address })) $out
+    Set-RegistryLock $false
+    Check 'Tunnel laufen wieder ueber die App' (Test-OldTunnels) $out
+    Check 'keine Laufzeitkopie uebrig' (-not (Get-ChildItem "$env:ProgramFiles\WgAutoSwitch\runtime" -ErrorAction SilentlyContinue))
     $null = Run 'uninstall /purge' $new @('uninstall', '/purge')
+
+    # --- dasselbe im MSI: Windows Installer stellt 2.0.0 wieder her, und sie bedient ihre Tunnel wieder
+    $prog = "$env:ProgramFiles\WgAutoSwitch"
+    $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$OldMsi`"", '/qn', '/norestart' -PassThru -Wait
+    Check 'MSI 2.0.0 installiert' ($p.ExitCode -eq 0)
+    Set-OldState 'switching'
+    Set-RegistryLock $true
+    $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$NewMsi`"", '/qn', '/norestart', '/l*v', "`"$work\rollback.log`"" -PassThru -Wait
+    Set-RegistryLock $false
+    Check 'MSI scheitert und verlangt keinen Neustart' ($p.ExitCode -eq 1603) "Exitcode $($p.ExitCode)"
+    $v = & "$prog\wgas.exe" --silent version | Out-String
+    Check '2.0.0 ist wieder da' ($v -match '\b2\.0\.0\b') $v
+    Check 'Tunnel laufen wieder ueber die App (MSI)' (Test-OldTunnels)
+    Write-Host "        Dienst nach dem Rueckweg: $(State 'WgAutoSwitch')"
+    Start-Service WgAutoSwitch -ErrorAction SilentlyContinue
+    $null = Run '2.0.0 schaltet ihre Tunnel' "$prog\wgas.exe" @('connect', 'wgas-ci-b')
+    Check 'b laeuft ueber die App' ((App 'wgas-ci-b') -eq 'Running' -and (Wait-Until { Test-Traffic $b.Address }))
+    $p = Start-Process msiexec.exe -ArgumentList '/x', "`"$OldMsi`"", '/qn', '/norestart' -PassThru -Wait
+    $null = Run 'uninstall /purge danach' $new @('uninstall', '/purge')
 
     # --- hart beendet, waehrend der alte Tunnel schon steht; strenger Leckschutz
     Set-OldState 'strict'

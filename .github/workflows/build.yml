@@ -405,7 +405,9 @@ jobs:
         timeout-minutes: 15
         run: |
           $old = tests/compat/Get-Release.ps1 -Version 2.0.0 -Arch x64 -Kind zip -OutDir "$env:RUNNER_TEMP/reference" -Expand
-          ./tests/tunnel/Test-Takeover.ps1 -Old "$old\wgas.exe" -BinDir build/x64 -Peer build/peer/x64/peer.exe
+          $oldMsi = tests/compat/Get-Release.ps1 -Version 2.0.0 -Arch x64 -Kind msi -OutDir "$env:RUNNER_TEMP/reference"
+          $newMsi = (Get-Item dist/*-windows-x64.msi).FullName
+          ./tests/tunnel/Test-Takeover.ps1 -Old "$old\wgas.exe" -OldMsi $oldMsi -NewMsi $newMsi -BinDir build/x64 -Peer build/peer/x64/peer.exe
 
       # Die Tests oben laufen alle, auch wenn einer scheitert; hier bricht der Job dann ab, bevor etwas veroeffentlicht wird.
       - name: Test results

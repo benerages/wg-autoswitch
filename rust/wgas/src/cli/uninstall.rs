@@ -297,12 +297,13 @@ fn remove_own_tunnels(p: &Paths, scm: &Scm) -> bool {
             ok = false;
         }
     }
-    if ok {
-        crate::runtime::delete_driver(p);
-    }
     if let Err(e) = crate::runtime::remove_all(p) {
         print_error(&format!(r"{}\runtime", p.prog_dir), e);
         ok = false;
+    }
+    // erst danach: sind die Kopien weg, laeuft sicher kein Tunnelprozess mehr, der den Treiber noch benutzt
+    if ok {
+        crate::runtime::delete_driver(p);
     }
     ok
 }

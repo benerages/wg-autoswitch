@@ -35,6 +35,18 @@ function PwFile([string] $text) {
     & icacls.exe "$work\pw.txt" /setowner $env:USERNAME /q | Out-Null
     "/pwfile:$work\pw.txt"
 }
+# Anfrage an den Dienst wie von der Oberflaeche
+function Send-Request([string] $text) {
+    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', 'WgAutoSwitch', 'InOut', 'None', 'Identification')
+    try {
+        $pipe.Connect(10000)
+        $pipe.ReadMode = 'Message'
+        $q = [Text.Encoding]::Unicode.GetBytes($text)
+        $pipe.Write($q, 0, $q.Length)
+        $buf = [byte[]]::new(65536)
+        [Text.Encoding]::Unicode.GetString($buf, 0, $pipe.Read($buf, 0, $buf.Length))
+    } finally { $pipe.Dispose() }
+}
 function Test-Reachable([string] $ip) {
     $t = [Net.Sockets.TcpClient]::new()
     try { $t.ConnectAsync($ip, 443).Wait(4000) -and $t.Connected } catch { $false } finally { $t.Dispose() }
@@ -116,6 +128,17 @@ try {
         $null = Run 'setconfig ohne Leckschutz' 0 @('setconfig', "$work\own.ini")
         Check 'Ziel wieder erreichbar' (Wait-Until { Test-Reachable $outside })
         $null = Run 'remove x' 0 @('remove', 'wgas-ci-x')
+
+        # Portal-Anmeldung: Tunnel aus, nur der Browser im Netz, danach Tunnel wieder an. Sie endet von selbst, sobald die
+        # Probe des Dienstes (alle 5 s) das Internet erreicht: deshalb sofort messen.
+        Check 'Standardtunnel laeuft vor der Portal-Anmeldung' (Wait-Until { (State 'wgas-ci-a') -eq 'Running' })
+        $rsp = Send-Request "portal`tstart"
+        $during = "$(State 'wgas-ci-a') $(Test-Reachable $outside)"
+        $filters = @(Get-Wfp 'filters' '//filters/item' | Where-Object { $_.InnerText -match 'WG-AutoSwitch portal' -and (Get-AppName $_) -match 'wgas-tunnelexe' })
+        $null = Send-Request "portal`tstop"
+        Check 'Portal-Anmeldung: Tunnel aus, andere Programme gesperrt' ($rsp.StartsWith("OK`t") -and $during -eq 'Stopped False') "$rsp | $during"
+        Check 'Portal-Anmeldung: wgas-tunnel.exe nur als SYSTEM freigegeben' ($filters.Count -eq 4 -and -not ($filters | Where-Object { $_.InnerXml -notmatch 'FWPM_CONDITION_ALE_USER_ID' })) "$($filters.Count) Filter"
+        Check 'danach Tunnel an, Netz frei' ((Wait-Until { (State 'wgas-ci-a') -eq 'Running' }) -and (Wait-Until { Test-Traffic $a.Address }) -and (Wait-Until { Test-Reachable $outside }))
     } finally {
         Stop-Process -Id $watchdog.Id -Force -ErrorAction SilentlyContinue
     }
