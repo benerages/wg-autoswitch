@@ -103,7 +103,10 @@ try {
     $out = & $new --silent install 2>&1 | Out-String
     Check 'install scheitert' ($LASTEXITCODE -eq 1) $out
     $null = $acl.RemoveAccessRule($rule)
-    Set-Acl $key $acl
+    # nicht Set-Acl: das verlangt auch das eben entzogene Schreibrecht
+    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE/WgAutoSwitch'.Replace('/', [char]92), 'ReadWriteSubTree', 'ChangePermissions, ReadPermissions')
+    $k.SetAccessControl($acl)
+    $k.Dispose()
     Check 'Tunnel laufen wieder ueber die App' ((Wait-Until { (App 'wgas-ci-a') -eq 'Running' }) -and (App 'wgas-ci-b') -eq 'Stopped' -and -not (Own 'wgas-ci-a') -and -not (Own 'wgas-ci-b') -and (Wait-Until { Test-Traffic $a.Address })) $out
     $null = Run 'uninstall /purge' $new @('uninstall', '/purge')
 
@@ -119,6 +122,18 @@ try {
     $out = Run 'install danach' $new @('install')
     Check 'Uebernahme beendet' ((Wait-Until { (Own 'wgas-ci-a') -eq 'Running' }) -and (Own 'wgas-ci-b') -eq 'Stopped' -and -not (App 'wgas-ci-a') -and -not (App 'wgas-ci-b')) $out
     Check 'Verkehr durch a, streng gesperrt daneben' ((Wait-Until { Test-Traffic $a.Address }) -and -not (Test-Reachable $outside))
+
+    # --- gleichnamiger Tunnel, den der Benutzer in der App anlegt: der eigene gilt, der andere wird nur angehalten
+    New-Item -ItemType Directory -Force "$work\app" | Out-Null
+    Set-Content -Encoding ascii "$work\app\wgas-ci-b.conf" ($f.Conf -replace '10\.215\.13\.', '10.215.21.')
+    Start-Process $wireguard -ArgumentList '/installtunnelservice', "`"$work\app\wgas-ci-b.conf`"" -Wait
+    $null = Wait-Until { (App 'wgas-ci-b') -eq 'Running' }
+    $out = Run 'install mit gleichnamigem App-Tunnel' $new @('install')
+    $qc = (& sc.exe qc 'WireGuardTunnel$wgas-ci-b') -join ' '
+    Check 'App-Tunnel bleibt mit seiner Datei' ($qc.Contains("$work\app\wgas-ci-b.conf")) $qc
+    $null = Run 'connect b' $new @('connect', 'wgas-ci-b')
+    Check 'eigener Tunnel laeuft, der der App steht' ((Own 'wgas-ci-b') -eq 'Running' -and (App 'wgas-ci-b') -eq 'Stopped' -and (Wait-Until { Test-Traffic $b.Address }))
+    $null = Run 'connect a' $new @('connect', 'wgas-ci-a')
 
     # --- WireGuard-App deinstallieren: die eigenen Tunnel laufen weiter
     $app = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -eq 'WireGuard' } | Select-Object -First 1

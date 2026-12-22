@@ -78,7 +78,7 @@ try {
     $before = Tunnel
     Invoke-Msi 'Update mit neuem WireGuard' '/i' $wgMsi
     Check 'Tunnel laeuft mit dem neuen WireGuard' ((Wait-Until { (Tunnel).State -eq 'Running' }) -and (Tunnel).ProcessId -ne $before.ProcessId -and (Configured) -ne $next -and (Actual) -eq (Configured) -and (Runs))
-    Check 'alte Laufzeitordner entfernt' ((Folders).Count -eq 1 -and (Folders)[0] -eq (Configured)) "$(Folders)"
+    Check 'alte Laufzeitordner entfernt' ("$(Folders)" -eq (Configured)) "$(Folders)"
 
     # --- Deinstallation und Neuinstallation
     Invoke-Msi 'Deinstallation' '/x' $wgMsi

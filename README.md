@@ -37,7 +37,7 @@
 
 WG-AutoSwitch switches [WireGuard](https://www.wireguard.com/) tunnels on Windows, with WireGuard built in. It watches which network you are connected to and switches your tunnel by itself: no tunnel at home, tunnel on in the hotel, on the train, on a phone hotspot or at the office.
 
-Windows 11 on **ARM64** (Snapdragon, Surface) and **x64** · installer about 1 MB · English and German · MIT license
+Windows 11 on **ARM64** (Snapdragon, Surface) and **x64** · installer about 3 MB · English and German · MIT license
 
 - **Rules instead of clicks.** An ordered list of networks decides: trusted networks get no tunnel, everything else gets your default tunnel. *Save as trusted* creates a rule from the current network in one click.
 - **Not fooled by a Wi-Fi name.** A network counts as trusted only by its gateway MAC plus a second property; a Wi-Fi name alone can be spoofed by anyone. Trusted networks are recognised, not authenticated, so someone who copies all of these can still turn the tunnel off ([details](docs/security.md)).
