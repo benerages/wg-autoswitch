@@ -150,7 +150,9 @@ In der CI, zusätzlich zu den bestehenden Tests:
 - **Update** von 1.7.2, 1.9.2, 1.10.0 und 2.0.0 mit laufendem Tunnel; danach WireGuard-App entfernen, Tunnel laufen weiter.
 - **Übernahme mit eingebautem Fehler** in jedem Schritt: Der Tunnel läuft danach auf dem alten Dienst.
 - **Update von 2.1.0 auf die nächste Version** bei laufendem Tunnel, auch abgebrochen.
-- **Keine Schutzlücke:** Während Übernahme und Update kommt mit eingeschaltetem Leckschutz kein Verkehr am Tunnel vorbei;
+- **Keine Schutzlücke durch den angehaltenen Tunnel:** Vom Anhalten des alten bis zum Start des neuen Tunnels kommt mit
+  eingeschaltetem Leckschutz kein Verkehr vorbei. Solange nur der Dienst für ein Update steht und der Tunnel läuft, gilt wie
+  heute der Schutz von WireGuard selbst (vom Benutzer am 22.12.2026 so freigegeben);
   wird das installierende Programm mittendrin beendet, ist das Netz sofort wieder frei.
 - **Gemischt:** eigener und App-Tunnel, auch mit gleichem Namen.
 - **Startprogramm:** falsche Aufrufe, fremde Pfade, untergeschobene DLL im Arbeitsordner werden abgewiesen.
