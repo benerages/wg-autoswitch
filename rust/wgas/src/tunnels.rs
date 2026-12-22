@@ -339,6 +339,8 @@ pub fn set_own_command(scm: &Scm, p: &Paths, tunnel: &str) -> Result<(), u32> {
 pub fn set_own_host(scm: &Scm, p: &Paths, tunnel: &str, host: &str) -> Result<(), u32> {
     let conf = tunnel_file_path(p, tunnel, true).ok_or(ERROR_FILENAME_EXCED_RANGE)?;
     let svc = scm.service(&svc_name(Owner::Own, tunnel), SERVICE_CHANGE_CONFIG)?;
+    // auch fuer einen Dienst, dessen Anlegen unterbrochen wurde: ohne diesen SID-Typ startet WireGuard nicht
+    crate::scm::set_unrestricted_sid(&svc)?;
     crate::scm::set_command(&svc, &own_command(host, &conf))
 }
 

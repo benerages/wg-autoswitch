@@ -45,6 +45,9 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/benerages/wg-autoswitch" />
     <Property Id="ARPHELPLINK" Value="https://github.com/benerages/wg-autoswitch/issues" />
 
+    <!-- "a": jede Datei ersetzen. Sonst behielte Windows Installer Dateien ohne Versionsangabe (tunnel.dll), die eine
+         Installation aus dem ZIP dorthin kopiert hat, und WireGuard bliebe unbemerkt veraltet. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
     <Property Id="WGAS_INAPP_UPDATE" Value="0" Secure="yes" />
 
     <!-- Gab es den Dienst schon (z. B. Installation aus dem ZIP)? Dann entfernt ein Abbruch ihn nicht. -->

@@ -150,20 +150,22 @@ fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>) -> Option<Done> {
     // Der Dienst steht und kann nicht sperren: das uebernimmt dieses Programm, solange ein laufender Tunnel wechselt
     let mode = config_is_secure(p).and_then(|()| crate::config::load_config(&p.cfg));
     let mode = mode.map_or(LeakMode::SWITCHING, |c| c.leak_mode);
-    let guard = match host.as_ref().and_then(|h| takeover::running_to_switch(p, scm, h)) {
-        Some(name) => InstallGuard::hold(mode, p, &name),
+    let running = host.as_ref().and_then(|h| takeover::running_to_switch(p, scm, h));
+    let guard = match &running {
+        Some(name) => InstallGuard::hold(mode, p, name),
         None => InstallGuard::default(),
     };
     // Tunnel: Klartext-Altbestand verschluesseln, Starttyp Manuell + Start/Stop-Recht fuer den Dienst
-    if !migrate_legacy_tunnels(p, &sid) {
+    let plain = takeover::plain_services(p, scm);
+    if host.is_some() && !migrate_legacy_tunnels(p, &sid) {
         warn(t(
             "WARNUNG: Nicht alle Tunnel wurden auf verschlüsselte Speicherung umgestellt; die betroffenen Dateien und Dienste sind unverändert.\n",
         ));
     }
-    if let Some(h) = &host {
-        takeover::run(p, scm, &sid, h, &guard);
+    if let Some(name) = &running {
+        guard.refresh(name);
     }
-    let guard = guard.switched();
+    let changes = host.as_ref().map_or_else(Vec::new, |h| takeover::run(p, scm, &sid, h, &guard, plain));
     prepare_all_tunnels(p, Some(&sid)); // meldet Probleme selbst als Warnung
     // Portal-Anmeldung: Das Dienstkonto darf WFP-Transaktionen oeffnen und eigene Filter anlegen
     // (die Standardrechte der Filter-Engine erlauben das nur Administratoren und Netzwerkdiensten).
@@ -185,18 +187,30 @@ fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>) -> Option<Done> {
         }
     }
 
+    // Gescheitert heisst: das MSI stellt die alte Version wieder her. Vor dem Start, damit der Dienst nicht dazwischenschaltet
+    if had_fail {
+        takeover::undo(p, scm, &sid, &changes, &guard);
+    }
     // Starten - Erfolg erst, wenn der Dienst wirklich laeuft
     match scm::start_and_wait(s, SVC_WAIT_MS) {
         Err(e) => {
             print_error(t("Dienst starten"), e);
+            if !had_fail {
+                takeover::undo(p, scm, &sid, &changes, &guard);
+            }
             had_fail = true;
         }
-        Ok(()) => out(&cfmt(
-            t("Dienst «%ls» installiert und gestartet (startet automatisch mit Windows).\n"),
-            &[Arg::S(SVC_NAME)],
-        )),
+        Ok(()) => {
+            out(&cfmt(
+                t("Dienst «%ls» installiert und gestartet (startet automatisch mit Windows).\n"),
+                &[Arg::S(SVC_NAME)],
+            ));
+            guard.hand_over();
+        }
     }
-    drop(guard); // "streng": ab hier sperrt wieder der Dienst
+    if let Some(h) = host.filter(|_| !had_fail) {
+        takeover::clean_up(p, scm, &h);
+    }
     Some(Done { had_fail, tunnels_ok })
 }
 
@@ -225,7 +239,7 @@ fn copy_programs(p: &Paths) -> Option<()> {
             }
         }
         let gui = format!(r"{folder}\wgas-gui.exe");
-        if file_exists(&gui) && copy_file(&gui, &p.gui_exe).is_err() {
+        if crate::runtime::trusted(&own, &gui) && copy_file(&gui, &p.gui_exe).is_err() {
             warn(t("WARNUNG: wgas-gui.exe liess sich nicht kopieren (läuft sie noch? Im Tray beenden).\n"));
         }
     }

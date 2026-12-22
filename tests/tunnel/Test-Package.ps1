@@ -99,6 +99,17 @@ try {
 
     Copy-Item $wgas "$work\wgas.exe" -Force
     Invoke-Msi 'Deinstallation nach wgas update' '/x' (Get-Item "$inapp\update\*.msi").FullName
+    # Installation aus dem ZIP mit anderer tunnel.dll: das Paket muss sie ersetzen, obwohl sie keine Versionsangabe hat
+    $zip = "$work\zip"
+    Expand-Archive (Get-Item "$DistDir\*-windows-$Arch.zip").FullName $zip -Force
+    $want = (Get-FileHash "$zip\tunnel.dll").Hash
+    $s = [IO.File]::Open("$zip\tunnel.dll", 'Append'); $s.WriteByte(0); $s.Dispose()
+    & "$zip\wgas.exe" --silent install
+    Check 'Installation aus dem ZIP' ($LASTEXITCODE -eq 0 -and (Get-FileHash "$prog\tunnel.dll").Hash -ne $want)
+    Invoke-Msi 'MSI ueber ZIP-Installation' '/i' $base
+    Check 'tunnel.dll ersetzt, Tunnel laeuft' ((Get-FileHash "$prog\tunnel.dll").Hash -eq $want -and (Wait-Until { (Tunnel).State -eq 'Running' } 30) -and (Runs))
+    Invoke-Msi 'Deinstallation danach' '/x' $base
+
     & "$work\wgas.exe" --silent uninstall /purge
     Check 'alles entfernt' ($LASTEXITCODE -eq 0 -and -not (Test-Path $data) -and -not (Get-Service 'WgAutoSwitch*' -ErrorAction SilentlyContinue))
 } catch {

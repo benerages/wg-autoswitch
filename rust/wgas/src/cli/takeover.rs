@@ -13,13 +13,13 @@ use super::out::{out, warn};
 use crate::cfmt::{Arg, cfmt};
 use crate::i18n::t;
 use crate::runtime;
-use crate::scm::{Owner, Scm, TState, enum_tunnels, query_service, start_tunnel, stop_service};
+use crate::scm::{MAX_KNOWN, Owner, Scm, TState, enum_tunnels, query_service, start_tunnel, stop_service};
 use crate::store::files::file_exists;
 use crate::store::paths::Paths;
 use crate::tunnels::{
-    DPAPI_SUFFIX, Existing, create_own_service, delete_own_service, delete_tunnel_service, existing, own_host,
-    read_tunnel_config, reinstall_app_service, service_conf_path, set_own_command, set_own_host, tunnel_file_path,
-    tunnel_stem_from_file,
+    DPAPI_SUFFIX, Existing, PLAIN_SUFFIX, create_own_service, delete_own_service, delete_tunnel_service, existing,
+    own_host, read_tunnel_config, reinstall_app_service, service_conf_path, set_own_command, set_own_host,
+    tunnel_file_path, tunnel_stem_from_file,
 };
 use crate::wfp::{Firewall, tunnel_hosts};
 use std::sync::mpsc::{Sender, channel};
@@ -48,6 +48,7 @@ pub struct Failed {
     pub back: bool,
 }
 
+const INCOMPLETE: &str = "WARNUNG: Tunnel «%ls» nicht vollständig umgestellt: %ls (Fehler %lu). Bitte prüfen und nötigenfalls neu importieren.\n";
 const CREATE: &str = "Tunnel-Dienst anlegen";
 const STOP: &str = "Tunnel anhalten";
 const REMOVE: &str = "Tunnel-Dienst entfernen";
@@ -101,12 +102,20 @@ impl Steps for Real<'_> {
             return if running { start_tunnel(self.scm, name) } else { 0 };
         }
         let conf = tunnel_file_path(self.p, name, true).unwrap_or_default();
-        u32::from(!reinstall_app_service(self.p, self.scm, name, &conf, running, Some(self.sid)))
+        if !reinstall_app_service(self.p, self.scm, name, &conf, running, Some(self.sid)) {
+            return 1;
+        }
+        if running { start_tunnel(self.scm, name) } else { 0 }
     }
 }
 
 fn is_running(s: TState) -> bool {
     matches!(s, TState::Running | TState::StartPending)
+}
+
+/// Laeuft der Tunnel, gleich ueber welchen Dienst?
+fn runs(scm: &Scm, name: &str) -> bool {
+    [Owner::App, Owner::Own].iter().any(|&o| is_running(query_service(scm, o, name)))
 }
 
 /// Dienste der WireGuard-App, die eine Datei aus unserem Tunnelordner benutzen, auch neben einem eigenen Dienst
@@ -123,12 +132,15 @@ fn app_services(p: &Paths, scm: &Scm, encrypted: bool) -> Vec<String> {
 /// Laufender Tunnel, den dieses `install` unterbrechen wird (Uebernahme oder neues WireGuard in `host`): dann braucht es
 /// die Sperre.
 pub fn running_to_switch(p: &Paths, scm: &Scm, host: &str) -> Option<String> {
-    let app = app_services(p, scm, false).into_iter().find(|n| is_running(query_service(scm, Owner::App, n)));
-    app.or_else(|| own_tunnels(scm).into_iter().find(|n| needs_restart(scm, n, host)))
+    let app = app_services(p, scm, false).into_iter().find(|n| runs(scm, n));
+    app.or_else(|| own_tunnels(scm).0.into_iter().find(|n| needs_restart(scm, n, host)))
 }
 
-fn own_tunnels(scm: &Scm) -> Vec<String> {
-    enum_tunnels(Some(scm), None).0.into_iter().filter(|k| k.owner == Owner::Own).map(|k| k.name).collect()
+/// Eigene Tunnel; `false` = Liste vielleicht unvollstaendig.
+fn own_tunnels(scm: &Scm) -> (Vec<String>, bool) {
+    let (known, ok) = enum_tunnels(Some(scm), None);
+    let complete = ok && known.len() < MAX_KNOWN;
+    (known.into_iter().filter(|k| k.owner == Owner::Own).map(|k| k.name).collect(), complete)
 }
 
 fn folder(host: &str) -> &str {
@@ -167,23 +179,86 @@ fn move_to(p: &Paths, scm: &Scm, name: &str, host: &str, guard: &InstallGuard) -
     done
 }
 
+/// Dienste der WireGuard-App mit Klartextdatei (<= 1.5.2): `migrate_legacy_tunnels` stellt sie um, vor `run`.
+pub fn plain_services(p: &Paths, scm: &Scm) -> Vec<Change> {
+    let done = app_services(p, scm, true);
+    let plain = app_services(p, scm, false).into_iter().filter(|n| !done.contains(n));
+    plain.map(|n| (runs(scm, &n), n)).map(|(running, n)| Change::TakenOver(n, running)).collect()
+}
+
+/// Was `wgas install` geaendert hat, fuer den Rueckweg.
+pub enum Change {
+    /// vom Dienst der WireGuard-App uebernommen; lief er?
+    TakenOver(String, bool),
+    /// eigener Dienst, vorher mit diesem Startprogramm
+    Moved(String, String),
+}
+
+/// `wgas install` ist gescheitert: Das Paket stellt die alte Version wieder her, und die (bis 2.0) kennt eigene Dienste
+/// nicht. Deshalb jeden Tunnel dorthin zurueck, wo er vorher war.
+pub fn undo(p: &Paths, scm: &Scm, sid: &str, changes: &[Change], guard: &InstallGuard) {
+    let mut real = Real { p, scm, sid };
+    for c in changes.iter().rev() {
+        let (name, e) = match c {
+            Change::TakenOver(name, running) => (
+                name,
+                match real.delete_own(name) {
+                    0 => real.restore_old(name, *running),
+                    e => e,
+                },
+            ),
+            Change::Moved(name, old) => (name, move_to(p, scm, name, old, guard).err().map_or(0, |(_, e)| e)),
+        };
+        guard.refresh(name);
+        if e == 0 {
+            out(&cfmt(t("Der bisherige Stand von «%ls» wurde wiederhergestellt.\n"), &[Arg::S(name)]));
+            continue;
+        }
+        if matches!(c, Change::TakenOver(..)) {
+            let _ = real.create_own(name); // nie ein Tunnel ohne Dienst
+        }
+        let n = Arg::S(name);
+        warn(&cfmt(t(INCOMPLETE), &[n, Arg::S(t(CREATE)), Arg::U(e.into())]));
+    }
+}
+
+/// Nicht mehr gebrauchte Laufzeitkopien entfernen. Erst, wenn `wgas install` ganz gelungen ist: vorher koennte ein
+/// Rueckweg die alte noch brauchen.
+pub fn clean_up(p: &Paths, scm: &Scm, host: &str) {
+    let (names, complete) = own_tunnels(scm);
+    let mut used = vec![host.to_string()];
+    for name in names {
+        match own_host(scm, &name) {
+            Some(h) => used.push(h),
+            None => return, // unbekannt, was noch gebraucht wird
+        }
+    }
+    if complete {
+        runtime::clean_unused(p, &used);
+    }
+}
+
 /// Alle Tunnel auf eigene Dienste bringen. Fehler betreffen nur den einzelnen Tunnel und erscheinen als Warnung.
-/// `host`: Startprogramm der aktuellen Laufzeitkopie.
-pub fn run(p: &Paths, scm: &Scm, sid: &str, host: &str, guard: &InstallGuard) {
+/// `host`: Startprogramm der aktuellen Laufzeitkopie; `changes`: was schon umgestellt sein koennte (`plain_services`).
+pub fn run(p: &Paths, scm: &Scm, sid: &str, host: &str, guard: &InstallGuard, mut changes: Vec<Change>) -> Vec<Change> {
+    changes.retain(|c| !matches!(c, Change::TakenOver(n, _) if query_service(scm, Owner::Own, n) == TState::Missing));
     let mut real = Real { p, scm, sid };
     for name in app_services(p, scm, true) {
         if !tunnel_file_path(p, &name, true).is_some_and(|f| file_exists(&f)) {
             continue; // Datei fehlt: nichts, womit ein eigener Dienst laufen koennte
         }
-        let was_running = [Owner::App, Owner::Own].iter().any(|&o| is_running(query_service(scm, o, &name)));
+        let was_running = runs(scm, &name);
         let n = Arg::S(&name);
         match take_over(&mut real, &name, was_running) {
-            Ok(()) => out(&cfmt(t("Tunnel «%ls» braucht die WireGuard-App nicht mehr.\n"), &[n])),
+            Ok(()) => {
+                out(&cfmt(t("Tunnel «%ls» braucht die WireGuard-App nicht mehr.\n"), &[n]));
+                changes.push(Change::TakenOver(name.clone(), was_running));
+            }
             Err(f) => {
                 let text = if f.back {
                     "WARNUNG: Tunnel «%ls» nicht umgestellt, er läuft weiter über die WireGuard-App: %ls (Fehler %lu).\n"
                 } else {
-                    "WARNUNG: Tunnel «%ls» nicht vollständig umgestellt: %ls (Fehler %lu). Bitte prüfen und nötigenfalls neu importieren.\n"
+                    INCOMPLETE
                 };
                 warn(&cfmt(t(text), &[n, Arg::S(t(f.step)), Arg::U(f.code.into())]));
             }
@@ -193,25 +268,22 @@ pub fn run(p: &Paths, scm: &Scm, sid: &str, host: &str, guard: &InstallGuard) {
         }
     }
     add_missing(p, scm, sid);
-    let mut used = Vec::new();
-    for name in own_tunnels(scm) {
-        if let Err((step, e)) = move_to(p, scm, &name, host, guard) {
-            warn(&cfmt(
+    for name in own_tunnels(scm).0 {
+        let old = own_host(scm, &name).filter(|o| !o.eq_ignore_ascii_case(host));
+        match move_to(p, scm, &name, host, guard) {
+            Ok(()) => changes.extend(old.map(|o| Change::Moved(name, o))),
+            Err((step, e)) => warn(&cfmt(
                 t("WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"),
                 &[Arg::S(&format!("{} «{name}»", t(step))), Arg::U(e.into())],
-            ));
-        }
-        match own_host(scm, &name) {
-            Some(h) => used.push(h),
-            None => return, // unbekannt, was noch gebraucht wird: nichts aufraeumen
+            )),
         }
     }
-    runtime::clean_unused(p, &used);
+    changes
 }
 
 /// Gespeicherte Tunnel ohne Dienst (WireGuard-App entfernt, Neuinstallation): Dienst anlegen.
 fn add_missing(p: &Paths, scm: &Scm, sid: &str) {
-    for name in stored(p) {
+    for name in stored(p, &[DPAPI_SUFFIX]) {
         if !matches!(existing(scm, p, &name), Existing::None | Existing::Foreign)
             || read_tunnel_config(p, &name).is_err()
         {
@@ -227,19 +299,19 @@ fn add_missing(p: &Paths, scm: &Scm, sid: &str) {
     }
 }
 
-/// Namen aller verschluesselt gespeicherten Tunnel.
-fn stored(p: &Paths) -> Vec<String> {
+/// Namen der gespeicherten Tunnel mit einer dieser Dateiendungen.
+fn stored(p: &Paths, suffixes: &[&str]) -> Vec<String> {
     let files = std::fs::read_dir(&p.tun_dir).into_iter().flatten().flatten();
     files
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.to_ascii_lowercase().ends_with(DPAPI_SUFFIX))
+        .filter(|n| suffixes.iter().any(|s| n.to_ascii_lowercase().ends_with(s)))
         .filter_map(|n| tunnel_stem_from_file(&n))
         .collect()
 }
 
 /// Gibt es ueberhaupt Tunnel, fuer die eigene Dienste noetig sind?
 pub fn needed(p: &Paths, scm: &Scm) -> bool {
-    !stored(p).is_empty() || !app_services(p, scm, false).is_empty()
+    !stored(p, &[DPAPI_SUFFIX, PLAIN_SUFFIX]).is_empty() || !app_services(p, scm, false).is_empty()
 }
 
 /// Leckschutz, solange `wgas install` einen laufenden Tunnel umstellt: Der Dienst steht dann und kann nicht sperren.
@@ -277,7 +349,15 @@ impl InstallGuard {
                 let next =
                     if strict { rx.recv().ok() } else { rx.recv_timeout(limit.saturating_sub(began.elapsed())).ok() };
                 let Some(name) = next else { return };
-                let _ = fw.guard_apply(&hosts, luid(&name));
+                let mut adapter = luid(&name);
+                for _ in 0..20 {
+                    if adapter != 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    adapter = luid(&name);
+                }
+                let _ = fw.guard_apply(&hosts, adapter);
             }
         };
         let thread = std::thread::Builder::new().spawn(work);
@@ -302,9 +382,18 @@ impl InstallGuard {
         }
     }
 
-    /// Umstellung fertig: "beim Umschalten" endet hier, "streng" erst, wenn der Dienst wieder laeuft (Drop).
-    pub fn switched(self) -> InstallGuard {
-        if self.strict { self } else { InstallGuard::default() }
+    /// Der Dienst laeuft wieder. "Streng": erst freigeben, wenn er seine eigene Sperre gesetzt hat - die Statusabfrage
+    /// beantwortet er erst nach der ersten Bewertung.
+    pub fn hand_over(self) {
+        if self.strict {
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_secs(15) {
+                if crate::pipe::client::transact("status", 65536).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
     }
 }
 

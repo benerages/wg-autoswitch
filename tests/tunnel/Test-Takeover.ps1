@@ -93,6 +93,20 @@ try {
     Check 'nichts mehr umzustellen' ($out -notmatch 'WireGuard app|WARN') $out
     $null = Run 'uninstall /purge' $new @('uninstall', '/purge')
 
+    # --- install scheitert nach der Umstellung (Fail-safe nicht speicherbar): zurueck, denn 2.0.0 kennt nur Dienste der App
+    Set-OldState 'switching'
+    $key = 'HKLM:\SOFTWARE\WgAutoSwitch'
+    $acl = Get-Acl $key
+    $rule = [Security.AccessControl.RegistryAccessRule]::new([Security.Principal.SecurityIdentifier]'S-1-5-32-544', 'SetValue', 'Deny')
+    $acl.AddAccessRule($rule)
+    Set-Acl $key $acl
+    $out = & $new --silent install 2>&1 | Out-String
+    Check 'install scheitert' ($LASTEXITCODE -eq 1) $out
+    $null = $acl.RemoveAccessRule($rule)
+    Set-Acl $key $acl
+    Check 'Tunnel laufen wieder ueber die App' ((Wait-Until { (App 'wgas-ci-a') -eq 'Running' }) -and (App 'wgas-ci-b') -eq 'Stopped' -and -not (Own 'wgas-ci-a') -and -not (Own 'wgas-ci-b') -and (Wait-Until { Test-Traffic $a.Address })) $out
+    $null = Run 'uninstall /purge' $new @('uninstall', '/purge')
+
     # --- hart beendet, waehrend der alte Tunnel schon steht; strenger Leckschutz
     Set-OldState 'strict'
     $p = Start-Process $new -ArgumentList '--silent', 'install' -PassThru -WindowStyle Hidden

@@ -397,9 +397,17 @@ jobs:
 
       # Die Tests oben laufen alle, auch wenn einer scheitert; hier bricht der Job dann ab, bevor etwas veroeffentlicht wird.
       - name: Test results
-        if: contains(steps.*.outcome, 'failure')
         shell: pwsh
-        run: throw 'Mindestens ein Test ist fehlgeschlagen (siehe oben).'
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          $steps = $env:STEPS | ConvertFrom-Json
+          $bad = foreach ($id in 't_host', 't_own', 't_cli', 't_service', 't_msi', 't_upgrades', 't_package', 't_takeover') {
+            $o = "$($steps.$id.outcome)"
+            Write-Host "$id $o"
+            if ($o -ne 'success') { $id }
+          }
+          if ($bad) { throw "Nicht bestanden: $($bad -join ', ')" }
 
       - name: Upload MSI logs
         if: failure()

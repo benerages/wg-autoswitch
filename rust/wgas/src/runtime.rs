@@ -97,18 +97,21 @@ pub fn deploy(p: &Paths) -> Result<String, u32> {
 pub fn delete_driver(p: &Paths) {
     use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, SetDefaultDllDirectories, SetDllDirectoryW,
     };
     let dll = format!(r"{}\wireguard.dll", p.prog_dir);
     if file_exists(&p.wg_exe) || !is_secure_object(&p.prog_dir) || !is_secure_object(&dll) {
         return;
     }
     let dll = wide(&dll);
-    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
     // SAFETY: voller, gepruefter Pfad; WireGuardDeleteDriver ist "BOOL WINAPI (VOID)" (wireguard.h). Ein Fehler heisst: noch
     // in Benutzung oder nicht vorhanden.
     unsafe {
-        let lib = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), flags);
+        // auch was wireguard.dll und SetupAPI selbst nachladen, nur aus System32: nie aus dem Ordner dieses Programms
+        if SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) == 0 || SetDllDirectoryW([0u16].as_ptr()) == 0 {
+            return;
+        }
+        let lib = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         if lib.is_null() {
             return;
         }
@@ -122,11 +125,17 @@ pub fn delete_driver(p: &Paths) {
 
 /// Alle Kopien entfernen (Deinstallation, nachdem die Dienste weg sind).
 pub fn remove_all(p: &Paths) -> Result<(), u32> {
-    clean_unused(p, &[]);
-    match std::fs::remove_dir(runtime_dir(p)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(code(&e)),
-        _ => Ok(()),
+    let mut left = Ok(());
+    // Ein eben angehaltener Dienstprozess gibt seine Dateien manchmal erst nach einem Moment frei
+    for _ in 0..15 {
+        clean_unused(p, &[]);
+        left = match std::fs::remove_dir(runtime_dir(p)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(code(&e)),
+            _ => return Ok(()),
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
+    left
 }
 
 /// Wie `deploy`, mit vorhandenem Zielordner. Erst nach vollstaendiger, geprueter Kopie erscheint der Ordner unter
