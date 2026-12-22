@@ -20,7 +20,7 @@ use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 use windows_sys::core::GUID;
 
-/// Benutzer fuer die Freigabe von wireguard.exe: nur LocalSystem. WFP prueft mit dem Recht FWP_ACTRL_MATCH_FILTER
+/// Benutzer fuer die Freigabe der Tunnelprogramme: nur LocalSystem. WFP prueft mit dem Recht FWP_ACTRL_MATCH_FILTER
 /// (0x1, in SDDL "CC"); GENERIC_ALL im ACE wuerde nicht abgebildet und passte dann nie.
 const SYSTEM_ONLY_SDDL: &str = "O:SYD:(A;;CC;;;SY)";
 
@@ -126,7 +126,7 @@ impl UserSd {
 /// Programme und Benutzer, auf die sich die Filter beziehen.
 pub struct Identities {
     pub browser: Option<AppId>,
-    pub wireguard: Option<AppId>,
+    pub tunnels: Vec<AppId>,
     pub service: Option<AppId>,
     pub system: UserSd,
     pub account: Option<UserSd>,
@@ -136,7 +136,7 @@ impl Identities {
     fn app(&self, a: App) -> Option<*mut FWP_BYTE_BLOB> {
         match a {
             App::Browser => self.browser.as_ref(),
-            App::WireGuard => self.wireguard.as_ref(),
+            App::Tunnel(i) => self.tunnels.get(i),
             App::Service => self.service.as_ref(),
         }
         .map(|a| a.0)

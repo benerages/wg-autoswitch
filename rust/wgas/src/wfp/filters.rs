@@ -20,14 +20,15 @@ pub enum Layer {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum App {
     Browser,
-    WireGuard,
+    /// Programm der Tunneldienste, Nummer in der Liste: wgas-tunnel.exe je Laufzeitordner, wireguard.exe
+    Tunnel(usize),
     /// diese Programmdatei (wgas.exe)
     Service,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum User {
-    /// LocalSystem (Tunneldienst von WireGuard)
+    /// LocalSystem (Tunneldienste)
     System,
     /// Konto dieses Prozesses (im Dienst: NT SERVICE\WgAutoSwitch)
     Service,
@@ -91,19 +92,22 @@ fn block_all(out: &mut Vec<FilterSpec>) {
     }
 }
 
-/// wireguard.exe nur als Tunneldienst (SYSTEM): Sie ist auch die Oberflaeche, die jeder Benutzer starten kann -
-/// eine Freigabe nur nach Programmdatei liesse jedes Programm des Benutzers ueber sie ins Netz.
-const WIREGUARD: [Cond; 2] = [Cond::App(App::WireGuard), Cond::User(User::System)];
+/// Die `hosts` Tunnelprogramme, nur als Dienst (SYSTEM): Jeder Benutzer kann sie starten (wireguard.exe ist auch die
+/// Oberflaeche) - eine Freigabe nur nach Programmdatei liesse jedes Programm des Benutzers ueber sie ins Netz.
+fn permit_tunnels(out: &mut Vec<FilterSpec>, hosts: usize) {
+    if hosts != 0 {
+        let c: Vec<Cond> = (0..hosts).map(|i| Cond::App(App::Tunnel(i))).chain([Cond::User(User::System)]).collect();
+        permit(out, &ALL, W_APP, &c);
+    }
+}
 
-/// Portal-Anmeldung: nur der Browser, wireguard.exe (falls installiert), die Internet-Probe des Dienstes und die
+/// Portal-Anmeldung: nur der Browser, die `hosts` Tunnelprogramme, die Internet-Probe des Dienstes und die
 /// Infrastruktur; alles andere gesperrt.
-pub fn portal_spec(wireguard: bool, dns: &DnsServers) -> Vec<FilterSpec> {
+pub fn portal_spec(hosts: usize, dns: &DnsServers) -> Vec<FilterSpec> {
     let mut o = Vec::new();
     permit(&mut o, &ALL, W_LOOPBACK, &[Cond::Loopback]);
     permit(&mut o, &ALL, W_APP, &[Cond::App(App::Browser)]);
-    if wireguard {
-        permit(&mut o, &ALL, W_APP, &WIREGUARD);
-    }
+    permit_tunnels(&mut o, hosts);
     permit(
         &mut o,
         &[Layer::ConnectV4, Layer::ConnectV6],
@@ -115,12 +119,12 @@ pub fn portal_spec(wireguard: bool, dns: &DnsServers) -> Vec<FilterSpec> {
     o
 }
 
-/// Leckschutz: nur wireguard.exe, der laufende Tunnel-Adapter (`luid`, 0 = keiner) und die Infrastruktur. Keine
+/// Leckschutz: nur die `hosts` Tunnelprogramme, der laufende Tunnel-Adapter (`luid`, 0 = keiner) und die Infrastruktur. Keine
 /// Freigabe fuer wgas.exe: der Dienst baut selbst keine Verbindungen auf, solange die Sperre aktiv ist.
-pub fn guard_spec(luid: u64, dns: &DnsServers) -> Vec<FilterSpec> {
+pub fn guard_spec(hosts: usize, luid: u64, dns: &DnsServers) -> Vec<FilterSpec> {
     let mut o = Vec::new();
     permit(&mut o, &ALL, W_LOOPBACK, &[Cond::Loopback]);
-    permit(&mut o, &ALL, W_APP, &WIREGUARD);
+    permit_tunnels(&mut o, hosts);
     if luid != 0 {
         permit(&mut o, &ALL, W_APP, &[Cond::LocalInterface(luid)]);
     }

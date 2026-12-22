@@ -694,7 +694,7 @@ pub(super) fn service_main() {
     let engine = Engine::with_platform(Box::new(WinPlatform {
         waits: Rc::clone(&waits),
         firewall: Firewall::default(),
-        wg_exe: paths.wg_exe.clone(),
+        paths: paths.clone(),
     }));
     let mut host = Host {
         engine,

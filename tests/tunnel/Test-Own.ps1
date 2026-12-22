@@ -33,6 +33,22 @@ function PwFile([string] $text) {
     & icacls.exe "$work\pw.txt" /setowner $env:USERNAME /q | Out-Null
     "/pwfile:$work\pw.txt"
 }
+function Test-Reachable([string] $ip) {
+    $t = [Net.Sockets.TcpClient]::new()
+    try { $t.ConnectAsync($ip, 443).Wait(4000) -and $t.Connected } catch { $false } finally { $t.Dispose() }
+}
+# Eintraege aus "netsh wfp show <what>" (Filter, Ereignisse)
+function Get-Wfp([string] $what, [string] $xpath) {
+    $file = "$work\wfp-$what.xml"
+    Remove-Item $file -ErrorAction SilentlyContinue
+    $more = if ($what -eq 'filters') { @('verbose=on') } else { @() }
+    $null = & netsh.exe wfp show $what "file=$file" @more
+    $x = [xml]::new()
+    $x.Load($file)
+    $x.SelectNodes($xpath)
+}
+# Programm eines Eintrags; netsh schreibt den Pfad mit Punkten zwischen den Zeichen
+function Get-AppName($node) { ($node.SelectNodes('.//asString') | ForEach-Object { $_.InnerText -replace '\.' }) -join ' ' }
 
 try {
     $a = New-TestTunnel $Peer 'wgas-ci-a' 11
@@ -44,6 +60,8 @@ try {
     Set-Content -Encoding ascii "$work\wgas-ci-b.conf" $b.Conf
     Set-Content -Encoding ascii "$work\neu\wgas-ci-b.conf" $b2.Conf
     [IO.File]::WriteAllText("$work\own.ini", "[general]`r`ndefault_tunnel = wgas-ci-a`r`ndebounce_ms = 500`r`n`r`n[network.ci]`r`ndns_suffix = wgas-ci.invalid`r`ntunnel = wgas-ci-b`r`n", [Text.Encoding]::Unicode)
+
+    [IO.File]::WriteAllText("$work\strict.ini", [IO.File]::ReadAllText("$work\own.ini").Replace('debounce_ms = 500', "debounce_ms = 500`r`nleak_protection = strict"), [Text.Encoding]::Unicode)
 
     # --- importieren und installieren
     $null = Run 'import ohne WireGuard-App' 0 @('import', "$work\wgas-ci-a.conf", "$work\wgas-ci-b.conf")
@@ -67,6 +85,34 @@ try {
     Check 'kein Tunnel laeuft' ((State 'wgas-ci-a') -eq 'Stopped' -and (State 'wgas-ci-b') -eq 'Stopped' -and -not (Test-Traffic $b.Address 2))
     $r = Run 'status' 0 @('status')
     Check 'status nennt beide Tunnel' ($r.Out.Contains('wgas-ci-a') -and $r.Out.Contains('wgas-ci-b')) $r.Out
+
+    # --- strenger Leckschutz mit eigenem Tunnel. Der Waechter gibt das Netz frei, falls das Skript haengt.
+    $watchdog = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', "Start-Sleep 150; & '$wgas' --silent uninstall /purge" -PassThru -WindowStyle Hidden
+    try {
+        $outside = ([Net.Dns]::GetHostAddresses('github.com') | Where-Object AddressFamily -eq 'InterNetwork' | Select-Object -First 1).ToString()
+        # Tunnel ins Leere: sein Verbindungsaufbau verlaesst den Rechner (Gegenstellen auf demselben Rechner sind immer frei)
+        Set-Content -Encoding ascii "$work\wgas-ci-x.conf" ($a.Conf -replace 'Endpoint = \S+', 'Endpoint = 192.0.2.1:51820' -replace '10\.215\.11\.', '10.215.19.')
+        $null = Run 'import x' 0 @('import', "$work\wgas-ci-x.conf")
+        Check 'Ziel vorher erreichbar' (Test-Reachable $outside)
+        $null = Run 'setconfig streng' 0 @('setconfig', "$work\strict.ini")
+        $null = Run 'connect a (streng)' 0 @('connect', 'wgas-ci-a')
+        Check 'Sperre aktiv, Verkehr nur durch den Tunnel' ((Wait-Until { Test-Traffic $a.Address }) -and -not (Test-Reachable $outside))
+        $filters = Get-Wfp 'filters' '//filters/item' | Where-Object { $_.InnerText -match 'WG-AutoSwitch leak' -and (Get-AppName $_) -match 'wgas-tunnelexe' }
+        Check 'wgas-tunnel.exe nur als SYSTEM freigegeben' (@($filters).Count -eq 4 -and -not ($filters | Where-Object { $_.InnerXml -notmatch 'FWPM_CONDITION_ALE_USER_ID' })) "$(@($filters).Count) Filter"
+        $null = Run 'connect x (streng)' 0 @('connect', 'wgas-ci-x')
+        $null = Test-Traffic '10.215.19.1' 6
+        $null = Test-Reachable $outside
+        $drops = @(Get-Wfp 'netevents' '//netEvents/item' | Where-Object { $_.type -match 'CLASSIFY_DROP' })
+        Check 'Gegenprobe: gesperrte Verbindung ist verzeichnet' (@($drops | Where-Object { (Get-AppName $_) -match 'pwshexe' }).Count -gt 0) "$($drops.Count) Eintraege"
+        $own = @($drops | Where-Object { (Get-AppName $_) -match 'wgas-tunnelexe' -or $_.InnerXml -match '192\.0\.2\.1<' })
+        Check 'Verbindungsaufbau des Tunnels nicht gesperrt' ($own.Count -eq 0) "$($own | Select-Object -First 2 | ForEach-Object OuterXml)"
+        $null = Run 'connect a' 0 @('connect', 'wgas-ci-a')
+        $null = Run 'setconfig ohne Leckschutz' 0 @('setconfig', "$work\own.ini")
+        Check 'Ziel wieder erreichbar' (Wait-Until { Test-Reachable $outside })
+        $null = Run 'remove x' 0 @('remove', 'wgas-ci-x')
+    } finally {
+        Stop-Process -Id $watchdog.Id -Force -ErrorAction SilentlyContinue
+    }
 
     # --- sichern, ersetzen, wiederherstellen
     $null = Run 'backup' 0 @('backup', "$work\s.wgasbackup", (PwFile 'Sicherung 1'))

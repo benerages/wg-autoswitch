@@ -8,7 +8,7 @@ fn show(c: &Cond) -> String {
     match c {
         Cond::Loopback => "loopback".into(),
         Cond::App(App::Browser) => "app=browser".into(),
-        Cond::App(App::WireGuard) => "app=wireguard".into(),
+        Cond::App(App::Tunnel(i)) => format!("app=tunnel{i}"),
         Cond::App(App::Service) => "app=wgas".into(),
         Cond::User(User::System) => "user=system".into(),
         Cond::User(User::Service) => "user=dienst".into(),
@@ -79,37 +79,63 @@ const DNS_BOTH: [&str; 2] = [
 ];
 
 #[test]
-fn portal_spec_matches_1_10() {
+fn one_host_gives_the_portal_filters_of_1_10() {
     let mut want = all4("15 ja loopback");
     want.extend(all4("14 ja app=browser"));
-    want.extend(all4("14 ja app=wireguard user=system"));
+    want.extend(all4("14 ja app=tunnel0 user=system"));
     want.push("C4 13 ja app=wgas user=dienst proto=6 rport=80".into());
     want.push("C6 13 ja app=wgas user=dienst proto=6 rport=80".into());
     want.extend(infra(&DNS_BOTH));
     want.extend(all4("0 NEIN"));
-    assert_eq!(table(&portal_spec(true, &dns())), want);
-    // ohne WireGuard: keine Ausnahme fuer wireguard.exe, sonst gleich
-    want.retain(|l| !l.contains("wireguard"));
-    assert_eq!(table(&portal_spec(false, &dns())), want);
+    assert_eq!(table(&portal_spec(1, &dns())), want);
+    // ohne Tunnelprogramm: keine Ausnahme dafuer, sonst gleich
+    want.retain(|l| !l.contains("tunnel"));
+    assert_eq!(table(&portal_spec(0, &dns())), want);
 }
 
 #[test]
-fn guard_spec_matches_1_10() {
+fn one_host_gives_the_guard_filters_of_1_10() {
     let mut want = all4("15 ja loopback");
-    want.extend(all4("14 ja app=wireguard user=system"));
+    want.extend(all4("14 ja app=tunnel0 user=system"));
     want.extend(all4("14 ja luid=77"));
     want.extend(infra(&DNS_BOTH));
     want.extend(all4("0 NEIN"));
-    assert_eq!(table(&guard_spec(77, &dns())), want);
+    assert_eq!(table(&guard_spec(1, 77, &dns())), want);
     // Tunnel laeuft noch nicht: kein Adapter freigegeben; nie eine Ausnahme fuer Browser oder wgas.exe
     want.retain(|l| !l.contains("luid"));
-    assert_eq!(table(&guard_spec(0, &dns())), want);
+    assert_eq!(table(&guard_spec(1, 0, &dns())), want);
+}
+
+#[test]
+fn every_tunnel_host_is_allowed_only_as_system() {
+    for specs in [guard_spec(3, 77, &dns()), portal_spec(3, &dns())] {
+        let rows: Vec<String> = table(&specs).into_iter().filter(|l| l.contains("tunnel")).collect();
+        // eine Regel: irgendeines der Programme UND das Konto SYSTEM
+        assert_eq!(rows, all4("14 ja app=tunnel0 app=tunnel1 app=tunnel2 user=system"));
+    }
+}
+
+#[test]
+fn guard_without_any_host_fails() {
+    // Fehler vor jedem Zugriff auf die Firewall: hier wird nie ein Filter gesetzt
+    let mut fw = wgas::wfp::Firewall::default();
+    assert_eq!(fw.guard_apply(&[], 0), 2);
+    assert_eq!(
+        fw.guard_apply(
+            &[r"C:gibtes
+ichtwgas-tunnel.exe"
+                .to_string()],
+            0
+        ),
+        2
+    );
+    assert!(!fw.guard_active());
 }
 
 #[test]
 fn dns_servers_unknown_or_one_family() {
     let rows = |d: &DnsServers| -> Vec<String> {
-        table(&guard_spec(0, d)).into_iter().filter(|l| l.contains("rport=53")).collect()
+        table(&guard_spec(1, 0, d)).into_iter().filter(|l| l.contains("rport=53")).collect()
     };
     // unbekannt: Port 53 zu jeder Adresse
     assert_eq!(
@@ -123,11 +149,17 @@ fn dns_servers_unknown_or_one_family() {
 
 #[test]
 fn guard_signature_unchanged_no_rebuild() {
-    let a = GuardSig { dns: dns(), luid: 7 };
-    assert!(!needs_rebuild(Some(&a), &GuardSig { dns: dns(), luid: 7 }));
+    let hosts = || vec![r"C:awgas-tunnel.exe".to_string()];
+    let a = GuardSig { hosts: hosts(), dns: dns(), luid: 7 };
+    assert!(!needs_rebuild(Some(&a), &GuardSig { hosts: hosts(), dns: dns(), luid: 7 }));
     assert!(needs_rebuild(None, &a), "kein aktiver Satz");
-    assert!(needs_rebuild(Some(&a), &GuardSig { dns: dns(), luid: 8 }), "neuer Tunnel-Adapter");
-    assert!(needs_rebuild(Some(&a), &GuardSig { dns: DnsServers::default(), luid: 7 }), "andere DNS-Server");
+    assert!(needs_rebuild(Some(&a), &GuardSig { hosts: hosts(), dns: dns(), luid: 8 }), "neuer Tunnel-Adapter");
+    assert!(
+        needs_rebuild(Some(&a), &GuardSig { hosts: hosts(), dns: DnsServers::default(), luid: 7 }),
+        "andere DNS-Server"
+    );
+    let two = vec![hosts().remove(0), r"C:wgas-tunnel.exe".to_string()];
+    assert!(needs_rebuild(Some(&a), &GuardSig { hosts: two, dns: dns(), luid: 7 }), "neuer Laufzeitordner");
     // Neuaufbau in der jeweils anderen Unterschicht: der alte Satz bleibt bis zum Ende bestehen
     assert_eq!((next_slot(None), next_slot(Some(0)), next_slot(Some(1))), (0, 1, 0));
 }
