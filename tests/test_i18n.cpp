@@ -67,7 +67,7 @@ static void Specs(const wchar_t* s, wchar_t* out, int cap) {
     }
 }
 
-// Anfang der config.ini-Vorlage (kExampleConfig in wgas.cpp), von der Schreibweise-Pruefung ausgenommen.
+// Anfang der config.ini-Vorlage (EXAMPLE_CONFIG in rust/wgas/src/cli/install.rs), von der Schreibweise-Pruefung ausgenommen.
 static const wchar_t kConfigTemplatePrefix[] = L"; WG-AutoSwitch - Konfiguration\r\n";
 
 static int CheckTable() {
@@ -112,6 +112,8 @@ constexpr int kMaxMissing = 512;
 
 static bool g_used[kTableSize];
 static int g_literals = 0, g_errors = 0, g_missing = 0;
+// Rust-Quelle (.rs): Schluessel stehen in t("..."), Escapes nach Rust-Regeln (\u{...}, Zeilenfortsetzung).
+static bool g_rust = false;
 static wchar_t* g_missingKeys[kMaxMissing];
 
 // Haengt einen Codepunkt an (auf Windows ist wchar_t UTF-16: Surrogatpaar fuer > U+FFFF).
@@ -183,8 +185,12 @@ static void SkipWsComments(Src& f) {
         }
         if (c == '/' && f.i + 1 < f.len && f.s[f.i + 1] == '*') {
             f.i += 2;
-            while (f.i + 1 < f.len && !(f.s[f.i] == '*' && f.s[f.i + 1] == '/')) Advance(f);
-            f.i = f.i + 2 <= f.len ? f.i + 2 : f.len;
+            int depth = 1;   // Rust: Blockkommentare sind schachtelbar, C++: nicht
+            while (f.i < f.len && depth > 0) {
+                if (f.i + 1 < f.len && f.s[f.i] == '*' && f.s[f.i + 1] == '/') { --depth; f.i += 2; continue; }
+                if (g_rust && f.i + 1 < f.len && f.s[f.i] == '/' && f.s[f.i + 1] == '*') { ++depth; f.i += 2; continue; }
+                Advance(f);
+            }
             continue;
         }
         break;
@@ -217,9 +223,18 @@ static bool ReadLiteral(Src& f, bool raw, wchar_t* out, int& o) {
         }
     }
     for (;;) {
-        if (f.i >= f.len || f.s[f.i] == '\n') return false;   // nicht abgeschlossen
+        if (f.i >= f.len) return false;
+        if (f.s[f.i] == '\n') {
+            // C++: nicht abgeschlossen. Rust: Zeichenketten duerfen ueber Zeilen gehen (CRLF zaehlt als LF).
+            if (!g_rust || quote != '"') return false;
+            ++f.line;
+            ++f.i;
+            if (out && !PutCp(out, o, 0x0AUL)) return false;
+            continue;
+        }
         const char c = f.s[f.i];
         if (c == quote) { ++f.i; return true; }
+        if (g_rust && c == '\r' && f.i + 1 < f.len && f.s[f.i + 1] == '\n') { ++f.i; continue; }
         if (c != '\\') {
             const unsigned long cp = ReadUtf8(f.s, f.len, f.i);
             if (out && !PutCp(out, o, cp)) return false;
@@ -238,8 +253,23 @@ static bool ReadLiteral(Src& f, bool raw, wchar_t* out, int& o) {
         case 'f': cp = '\f'; break;
         case 'v': cp = '\v'; break;
         case '\\': case '\'': case '"': case '?': cp = static_cast<unsigned char>(e); break;
-        case '\n': ++f.line; continue;                        // Zeilenfortsetzung
+        case '\r': case '\n':                                 // Zeilenfortsetzung
+            if (e == '\n') ++f.line;
+            if (g_rust)                                       // Rust: auch den Leerraum der naechsten Zeile weglassen
+                while (f.i < f.len && (f.s[f.i] == ' ' || f.s[f.i] == '\t' || f.s[f.i] == '\r' || f.s[f.i] == '\n')) {
+                    if (f.s[f.i] == '\n') ++f.line;
+                    ++f.i;
+                }
+            continue;
         case 'x': {
+            if (g_rust) {   // Rust: genau zwei Hexziffern, hoechstens 0x7F
+                const int h1 = f.i < f.len ? HexVal(f.s[f.i]) : -1;
+                const int h2 = f.i + 1 < f.len ? HexVal(f.s[f.i + 1]) : -1;
+                if (h1 < 0 || h2 < 0 || h1 > 7) return false;
+                f.i += 2;
+                cp = static_cast<unsigned long>(h1 * 16 + h2);
+                break;
+            }
             int h = 0, digits = 0;
             while (f.i < f.len && (h = HexVal(f.s[f.i])) >= 0) { cp = cp * 16 + static_cast<unsigned long>(h); ++f.i; ++digits; }
             if (!digits) return false;
@@ -247,6 +277,14 @@ static bool ReadLiteral(Src& f, bool raw, wchar_t* out, int& o) {
             continue;
         }
         case 'u': case 'U': {
+            if (g_rust && e == 'u' && f.i < f.len && f.s[f.i] == '{') {   // Rust: \u{1F680}
+                ++f.i;
+                int digits = 0;
+                for (int h; f.i < f.len && (h = HexVal(f.s[f.i])) >= 0; ++f.i, ++digits) cp = cp * 16 + static_cast<unsigned long>(h);
+                if (!digits || f.i >= f.len || f.s[f.i] != '}') return false;
+                ++f.i;
+                break;
+            }
             const int n = e == 'u' ? 4 : 8;
             for (int k = 0; k < n; ++k) {
                 const int h = f.i < f.len ? HexVal(f.s[f.i]) : -1;
@@ -257,7 +295,9 @@ static bool ReadLiteral(Src& f, bool raw, wchar_t* out, int& o) {
             break;
         }
         default:
-            if (e >= '0' && e <= '7') {
+            if (g_rust && e == '0') {          // Rust kennt nur \0, keine Oktal-Escapes
+                cp = 0;
+            } else if (!g_rust && e >= '0' && e <= '7') {
                 cp = static_cast<unsigned long>(e - '0');
                 for (int k = 0; k < 2 && f.i < f.len && f.s[f.i] >= '0' && f.s[f.i] <= '7'; ++k)
                     cp = cp * 8 + static_cast<unsigned long>(f.s[f.i++] - '0');
@@ -281,6 +321,56 @@ static size_t LiteralPrefix(const Src& f, bool& raw, bool& wide) {
         }
     }
     return 0;
+}
+
+// Rust: beginnt ab f.i ein Literal mit Praefix (r"..", r#".."#, b"..", br"..", b'.', c"..", cr"..")?
+// q = Index des oeffnenden Anfuehrungszeichens, hashes = Anzahl # bei Raw-Strings. r#name (Raw-Bezeichner) ist keins.
+static bool RustPrefix(const Src& f, size_t& q, bool& raw, int& hashes) {
+    size_t j = f.i;
+    const char c0 = f.s[j];
+    const bool byte = c0 == 'b';
+    if (c0 == 'b' || c0 == 'c') ++j;
+    raw = j < f.len && f.s[j] == 'r';
+    if (!raw && j == f.i) return false;
+    if (raw) ++j;
+    hashes = 0;
+    if (raw)
+        while (j < f.len && f.s[j] == '#') { ++j; ++hashes; }
+    if (j >= f.len) return false;
+    if (f.s[j] == '"' || (!raw && byte && f.s[j] == '\'')) { q = j; return true; }
+    return false;
+}
+
+// Rust-Raw-String ab dem oeffnenden Anfuehrungszeichen: keine Escapes, Ende bei " gefolgt von hashes mal #.
+static bool ReadRustRaw(Src& f, int hashes, wchar_t* out, int& o) {
+    ++f.i;
+    const size_t h = static_cast<size_t>(hashes);
+    for (;;) {
+        if (f.i >= f.len) return false;
+        if (f.s[f.i] == '"') {
+            size_t k = 0;
+            while (k < h && f.i + 1 + k < f.len && f.s[f.i + 1 + k] == '#') ++k;
+            if (k == h) { f.i += 1 + h; return true; }
+        }
+        if (f.s[f.i] == '\r' && f.i + 1 < f.len && f.s[f.i + 1] == '\n') { ++f.i; continue; }
+        const unsigned long cp = ReadUtf8(f.s, f.len, f.i);
+        if (cp == 0x0AUL) ++f.line;
+        if (out && !PutCp(out, o, cp)) return false;
+    }
+}
+
+// Rust: Literal ab f.i lesen, falls eines mit Praefix beginnt (sonst false, f.i unveraendert).
+static bool SkipRustPrefixed(Src& f) {
+    size_t q = 0;
+    bool raw = false;
+    int hashes = 0;
+    if (!RustPrefix(f, q, raw, hashes)) return false;
+    f.i = q;
+    int dummy = 0;
+    const bool ok = raw ? ReadRustRaw(f, hashes, nullptr, dummy) : ReadLiteral(f, false, nullptr, dummy);
+    if (!ok)
+        while (f.i < f.len && f.s[f.i] != '\n') ++f.i;
+    return true;
 }
 
 static void RecordKey(const Src& f, int line, const wchar_t* key) {
@@ -309,6 +399,23 @@ static void TryCall(Src& f) {
     SkipWsComments(f);
     static wchar_t key[kKeyCap];
     int o = 0, parts = 0;
+    if (g_rust) {   // Rust: genau ein "..."- oder r"..."-Literal
+        if (f.i >= f.len) return;
+        size_t q = 0;
+        bool raw = false;
+        int hashes = 0;
+        const bool prefixed = f.s[f.i] == 'r' && RustPrefix(f, q, raw, hashes);
+        if (f.s[f.i] != '"' && !prefixed) return;   // t(variable): nicht statisch pruefbar
+        if (prefixed) f.i = q;
+        if (!(prefixed ? ReadRustRaw(f, hashes, key, o) : ReadLiteral(f, false, key, o))) {
+            std::printf("FEHLER %s:%d: Literal in t() nicht lesbar (zu lang oder ungueltig)\n", f.name, line);
+            ++g_errors;
+            return;
+        }
+        key[o] = 0;
+        RecordKey(f, line, key);
+        return;
+    }
     for (;;) {
         bool raw = false, wide = false;
         const size_t pre = LiteralPrefix(f, raw, wide);
@@ -354,6 +461,8 @@ static bool ScanFile(const char* path) {
     buf[got] = 0;
 
     Src f{ path, buf, got, 0, 1 };
+    const size_t plen = std::strlen(path);
+    g_rust = plen > 3 && std::strcmp(path + plen - 3, ".rs") == 0;
     if (got >= 3 && static_cast<unsigned char>(buf[0]) == 0xEF && static_cast<unsigned char>(buf[1]) == 0xBB &&
         static_cast<unsigned char>(buf[2]) == 0xBF)
         f.i = 3;
@@ -361,6 +470,13 @@ static bool ScanFile(const char* path) {
         SkipWsComments(f);
         if (f.i >= f.len) break;
         const char c = f.s[f.i];
+        if (g_rust && c == '\'' && f.i + 2 < f.len && IsIdent(f.s[f.i + 1]) &&
+            !(f.s[f.i + 1] >= '0' && f.s[f.i + 1] <= '9') && f.s[f.i + 2] != '\'') {
+            // Rust-Lebensdauer ('a, 'static, '_) statt Zeichenliteral
+            ++f.i;
+            while (f.i < f.len && IsIdent(f.s[f.i])) ++f.i;
+            continue;
+        }
         if (c == '"' || c == '\'') {
             int dummy = 0;
             if (!ReadLiteral(f, false, nullptr, dummy)) {
@@ -382,8 +498,9 @@ static bool ScanFile(const char* path) {
             continue;
         }
         if (IsIdent(c)) {
+            if (g_rust && SkipRustPrefixed(f)) continue;
             bool raw = false, wide = false;
-            const size_t pre = LiteralPrefix(f, raw, wide);
+            const size_t pre = g_rust ? 0 : LiteralPrefix(f, raw, wide);
             if (pre) {
                 f.i += pre;
                 int dummy = 0;
@@ -393,7 +510,7 @@ static bool ScanFile(const char* path) {
             }
             const size_t start = f.i;
             while (f.i < f.len && IsIdent(f.s[f.i])) ++f.i;
-            if (f.i - start == 1 && f.s[start] == 'T') TryCall(f);
+            if (f.i - start == 1 && f.s[start] == (g_rust ? 't' : 'T')) TryCall(f);
             continue;
         }
         Advance(f);
@@ -423,6 +540,21 @@ static int CheckCoverage(int nFiles, char** files) {
 }
 
 int main(int argc, char** argv) {
+    // Selbsttest des Scanners: --expect-missing N <fixture...> verlangt genau N fehlende Schluessel und
+    // keine sonstigen Fehler (tests/fixtures/i18n_rust_lexer.rs).
+    if (argc > 3 && std::strcmp(argv[1], "--expect-missing") == 0) {
+        const int want = std::atoi(argv[2]);
+        for (int k = 3; k < argc; ++k) ScanFile(argv[k]);
+        const int other = g_errors - g_missing;
+        int wrong = 0;   // nur fx.found.* darf fehlen (fx.hidden.* steht in Kommentaren/Literalen)
+        for (int m = 0; m < g_missing; ++m) {
+            if (std::wcsncmp(g_missingKeys[m], L"fx.found.", 9) != 0) ++wrong;
+            std::free(g_missingKeys[m]);
+        }
+        std::printf("Scanner-Selbsttest: %d fehlende Schluessel (erwartet %d), %d falsch erkannt, %d sonstige Fehler\n",
+                    g_missing, want, wrong, other);
+        return g_missing == want && wrong == 0 && other == 0 ? 0 : 1;
+    }
     int fails = CheckTable();
     if (argc > 1) fails += CheckCoverage(argc - 1, argv + 1);
     else std::printf("Hinweis: keine Quelldateien angegeben - Abdeckung von T(L\"...\") nicht geprueft.\n");

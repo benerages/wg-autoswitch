@@ -1,0 +1,39 @@
+# Befehle ohne laufenden Dienst (Compare-Cli.ps1, im Projektordner). In der CI mit Adminrechten, lokal ohne
+# (dann vergleicht jeder Admin-Befehl die Meldung "braucht Adminrechte").
+# "!" = nur mit der C++-Referenz ausfuehren (Vorbereitung, nicht verglichen).
+status
+disconnect
+auto
+resume
+pause 5
+connect wg-home
+portal
+portal stop
+# setconfig: ungueltige Dateien (Faelle aus TestConfigErrors), fehlende Datei, falsches Argument
+setconfig tests\compat\fixtures\cfg-noeq.ini
+setconfig tests\compat\fixtures\cfg-dupkey.ini
+setconfig tests\compat\fixtures\cfg-unkkey.ini
+setconfig tests\compat\fixtures\cfg-unksec.ini
+setconfig tests\compat\fixtures\cfg-bigsec.ini
+setconfig tests\compat\fixtures\cfg-leak.ini
+setconfig tests\compat\fixtures\cfg-utf8bom.ini
+setconfig tests\compat\fixtures\gibt-es-nicht.ini
+setconfig tests\compat\fixtures\cfg-noeq.ini /bad
+# Beispielkonfiguration einspielen, dann pruefen
+!setconfig tests\compat\fixtures\example.ini
+check
+reload
+status
+# import: kaputte .conf, falsche Endung, ungueltiger Name, leere Datei
+import tests\compat\fixtures\nopeer.conf
+import tests\compat\fixtures\nokey.conf
+import tests\compat\fixtures\twoif.conf
+import tests\compat\fixtures\empty.conf
+import tests\compat\fixtures\example.ini
+import tests\compat\fixtures\gibt-es-nicht.conf
+# remove: unbekannter Tunnel, ungueltiger Name, Tunnel der Konfiguration, falsches Argument
+remove wg-gibt-es-nicht
+remove bad/name
+remove wg-home
+remove wg-home /bad
+remove

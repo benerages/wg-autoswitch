@@ -8,7 +8,7 @@
 //      laden und seine SHA-256 gegen die signierte Liste pruefen.
 //   3. Installation: "wgas.exe --gui update <ordner>" aus %ProgramFiles% per UAC. Der
 //      Admin-Prozess kopiert die Dateien in einen geschuetzten Ordner, prueft Signatur, Pruefsumme
-//      und Version dort ERNEUT und installiert das Paket mit msiexec (siehe wgas.cpp, CmdUpdate).
+//      und Version dort ERNEUT und installiert das Paket mit msiexec (siehe rust/wgas/src/update/mod.rs).
 
 #include "common.h"
 

@@ -1,6 +1,6 @@
 # Cargo-Workspace der Rust-Teile von WG-AutoSwitch (Etappe 1: wgas-core). Gebaut wird ueber build.cmd.
 [workspace]
-members = ["wgas-core"]
+members = ["wgas-core", "wgas"]
 # Fuzz-Ziele: eigener Workspace (nightly + cargo-fuzz, nur CI/Linux), siehe fuzz/Cargo.toml
 exclude = ["fuzz"]
 resolver = "3"

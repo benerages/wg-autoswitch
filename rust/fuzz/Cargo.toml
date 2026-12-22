@@ -1,4 +1,4 @@
-# Fuzz-Ziele fuer wgas-core (cargo-fuzz, libFuzzer). Nur CI (Job fuzz-core, Linux, nightly):
+# Fuzz-Ziele fuer wgas-core und wgas (cargo-fuzz, libFuzzer). Nur CI (Job fuzz-core, Linux, nightly):
 #   cd rust/fuzz && cargo +nightly fuzz run <ziel> ../../tests/fuzz_corpus/<ordner> -- -max_total_time=60
 # Jedes Ziel ruft die oeffentlichen Rust-Funktionen mit beliebigen Eingaben; ein Panic ist ein Fund.
 [package]
@@ -13,6 +13,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 wgas-core = { path = "../wgas-core" }
+wgas = { path = "../wgas" }
 
 # Eigener Workspace: nicht Teil von rust/Cargo.toml (dort ausgeschlossen).
 [workspace]
@@ -56,6 +57,13 @@ bench = false
 [[bin]]
 name = "tunnel_keys"
 path = "fuzz_targets/tunnel_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pipe_request"
+path = "fuzz_targets/pipe_request.rs"
 test = false
 doc = false
 bench = false

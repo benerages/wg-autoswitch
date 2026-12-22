@@ -129,6 +129,62 @@ jobs:
         shell: cmd
         run: build.cmd x64
 
+      # Offizielle WireGuard-App fuer die Vergleiche von import/remove (und spaeter die Ende-zu-Ende-Tests):
+      # feste Version, SHA-256 und gueltige Authenticode-Signatur geprueft, ohne Start der Oberflaeche.
+      - name: Install WireGuard (pinned)
+        shell: pwsh
+        env:
+          WG_MSI: wireguard-amd64-1.1.1.msi
+          WG_SHA256: 7BFED60AD61B785C914B38B61555A975488E1D3EC472DBFB2FCDF498FCA75242
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = Join-Path $env:RUNNER_TEMP $env:WG_MSI
+          Invoke-WebRequest "https://download.wireguard.com/windows-client/$($env:WG_MSI)" -OutFile $msi
+          $hash = (Get-FileHash $msi -Algorithm SHA256).Hash
+          if ($hash -ne $env:WG_SHA256) { throw "SHA-256 von $($env:WG_MSI) stimmt nicht: $hash" }
+          $sig = Get-AuthenticodeSignature $msi
+          if ($sig.Status -ne 'Valid') { throw "Signatur von $($env:WG_MSI) ungueltig: $($sig.Status)" }
+          Write-Host "Signiert von: $($sig.SignerCertificate.Subject)"
+          $log = Join-Path $env:RUNNER_TEMP 'wireguard-install.log'
+          $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/qn', 'DO_NOT_LAUNCH=1', '/l*v', "`"$log`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content $log -Tail 40; throw "WireGuard-Installation: Exitcode $($p.ExitCode)" }
+          if (-not (Test-Path "$env:ProgramFiles\WireGuard\wireguard.exe")) { throw 'wireguard.exe fehlt nach der Installation' }
+
+      # Ein vergessenes WGAS_TEST_KEY_DIR wuerde Programme mit dem Wegwerfschluessel ausliefern.
+      - name: Check embedded release key
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $latin = [Text.Encoding]::Latin1
+          $hdr = Get-Content -Raw src/release_key.h
+          $rows = [regex]::Matches($hdr, '\{((?:\s*0x[0-9a-fA-F]{2},?){64})\s*\}')
+          if ($rows.Count -lt 1) { throw 'kein Schluessel in src/release_key.h gefunden' }
+          foreach ($exe in 'build/x64/wgas.exe', 'build/x64/wgas-gui.exe', 'build/arm64/wgas.exe', 'build/arm64/wgas-gui.exe') {
+            $text = $latin.GetString([IO.File]::ReadAllBytes((Resolve-Path $exe).Path))
+            foreach ($r in $rows) {
+              $key = [byte[]]@([regex]::Matches($r.Groups[1].Value, '0x([0-9a-fA-F]{2})') | ForEach-Object { [Convert]::ToByte($_.Groups[1].Value, 16) })
+              if ($text.IndexOf($latin.GetString($key), [StringComparison]::Ordinal) -lt 0) { throw "$exe enthaelt den Release-Schluessel nicht" }
+            }
+          }
+
+      # 1.10.0 ist die letzte Version mit wgas.exe in C++: Referenz fuer die Vergleiche (feste Pruefsumme).
+      - name: Download reference (1.10.0)
+        shell: pwsh
+        run: |
+          $dir = tests/compat/Get-Release.ps1 -Version 1.10.0 -Arch x64 -Kind zip -OutDir "$env:RUNNER_TEMP/reference" -Expand
+          "WGAS_REFERENCE=$dir\wgas.exe" >> $env:GITHUB_ENV
+
+      # wgas.exe (Rust) gegen 1.10.0 (C++) - gleiche Ausgabe und gleicher Exitcode je Aufruf.
+      - name: Compare CLI (1.10.0 vs this build)
+        shell: pwsh
+        run: tests/compat/Compare-Cli.ps1 -Cpp $env:WGAS_REFERENCE -Rust build/x64/wgas.exe -Cases tests/compat/cli-basic.txt, tests/compat/cli-admin.txt
+
+      # wgas.exe als echter Dienst, verglichen mit 1.10.0: Tunnel schalten, Pause, Neustarts, Stopp waehrend des Schaltens.
+      - name: Test service
+        shell: pwsh
+        timeout-minutes: 25
+        run: tests/compat/Test-Service.ps1 -Cpp $env:WGAS_REFERENCE -Rust build/x64/wgas.exe
+
       - name: Install WiX Toolset
         shell: pwsh
         run: |
@@ -245,6 +301,12 @@ jobs:
         shell: pwsh
         run: ./packaging/msi/Test-Msi.ps1 -Arch x64 -DistDir dist -UpgradeMsi test-msi/upgrade-x64.msi -TestPkgDir test-msi/inapp-x64 -LogDir msi-logs
 
+      # Upgrade der veroeffentlichten Versionen 1.7.2, 1.9.2 und 1.10.0 auf dieses Paket.
+      - name: Test upgrades (x64)
+        shell: pwsh
+        timeout-minutes: 20
+        run: ./tests/compat/Test-Upgrade.ps1 -Arch x64 -DistDir dist -LogDir msi-logs
+
       - name: Upload MSI logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -332,6 +394,12 @@ jobs:
         shell: pwsh
         run: ./packaging/msi/Test-Msi.ps1 -Arch arm64 -DistDir dist -UpgradeMsi test-msi/upgrade-arm64.msi -TestPkgDir test-msi/inapp-arm64 -LogDir msi-logs
 
+      # Ohne WireGuard-App: Upgrade mit Konfiguration, aber ohne Tunnel (mit Tunneln: x64).
+      - name: Test upgrades (ARM64)
+        shell: pwsh
+        timeout-minutes: 20
+        run: ./tests/compat/Test-Upgrade.ps1 -Arch arm64 -DistDir dist -LogDir msi-logs
+
       - name: Upload MSI logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -368,7 +436,8 @@ jobs:
           g++ $flags -o "$out/test_decide" tests/test_decide.cpp rust/target/release/libwgas_core.a -lpthread -ldl -lm
           g++ $flags -o "$out/test_i18n" tests/test_i18n.cpp
           "$out/test_decide"
-          "$out/test_i18n" src/*.cpp src/*.h
+          "$out/test_i18n" --expect-missing 9 tests/fixtures/i18n_rust_lexer.rs
+          find rust/wgas/src -name '*.rs' -print0 | xargs -0 "$out/test_i18n" src/*.cpp src/*.h
 
   # Fuzzing der Rust-Parser (cargo-fuzz mit libFuzzer + AddressSanitizer; braucht nightly, daher nur hier).
   # Je Ziel 60 s; ein Fund (Panic, Speicherfehler, verletzte Zusicherung) laesst den Job scheitern, die Eingabe
@@ -410,7 +479,12 @@ jobs:
           seed sha256sums sha256sums 0
           seed backup backup-container 0
           seed tunnel_keys tunnel-conf 1
-          for t in config status release_json sha256sums backup tunnel_keys; do
+          # pipe_request: rohe Nachrichten (UTF-16 LE) wie die Pipe des Dienstes sie empfaengt
+          mkdir -p seeds/pipe_request
+          for r in status 'connect\twg-home' 'pause\t1441' 'portal\tstart\tmsedge.exe' 'portal\tstop'; do
+            printf "$r" | iconv -f UTF-8 -t UTF-16LE > "seeds/pipe_request/$(printf '%s' "$r" | tr -c 'a-z0-9' '_')"
+          done
+          for t in config status release_json sha256sums backup tunnel_keys pipe_request; do
             mkdir -p "corpus/$t"
             # erster Ordner: neue Eingaben (verworfen), zweiter: Startkorpus (nur lesen)
             cargo +nightly-2026-12-20 fuzz run "$t" "corpus/$t" "seeds/$t" -- -max_total_time=60

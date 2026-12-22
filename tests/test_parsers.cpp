@@ -1615,6 +1615,15 @@ static void TestZipAes() {
     CHECK(ZipAesPasswordOk(Bytes(kZipPw), PwLen(kZipPw)) && !ZipAesPasswordOk(Bytes(kZipPwUmlaut), PwLen(kZipPwUmlaut)));
     CHECK(WriteBytes(L"build\\zip-interop\\expected-wg-home.conf", kTun1, l1));
     CHECK(WriteBytes(L"build\\zip-interop\\expected-wg-office.conf", kTun2, l2));
+    // Sicherung mit denselben Tunneln: Referenz fuer rust/wgas/tests/crypto.rs (Kopie in tests/fixtures)
+    BackupBuf plain = {};
+    CHECK(BackupAddEntry(plain, kBackupConfig, L"config.ini", Bytes(kCfg), static_cast<DWORD>(sizeof kCfg - sizeof(wchar_t))));
+    CHECK(BackupAddEntry(plain, kBackupTunnel, L"wg-home", Bytes(kTun1), l1));
+    CHECK(BackupAddEntry(plain, kBackupTunnel, L"wg-office", Bytes(kTun2), l2));
+    CHECK(BackupEncrypt(plain.p, plain.len, Bytes(kPw), PwLen(kPw), kBackupIterations, a, al));
+    CHECK(WriteBytes(L"build\\zip-interop\\backup.wgasbackup", a, al));
+    BackupFreeBytes(a, al);
+    BackupBufFree(plain);
 }
 
 int main() {
