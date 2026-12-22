@@ -11,3 +11,5 @@ tests/fuzz_corpus/** binary
 tests/compat/fixtures/** binary
 # Referenzdateien der C++-Version fuer die Rust-Tests
 rust/wgas/tests/fixtures/** binary
+# Pruefsummen: Zeilenende wie geschrieben
+tests/compat/releases.sha256 text eol=lf

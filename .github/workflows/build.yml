@@ -150,16 +150,40 @@ jobs:
           if ($p.ExitCode -ne 0) { Get-Content $log -Tail 40; throw "WireGuard-Installation: Exitcode $($p.ExitCode)" }
           if (-not (Test-Path "$env:ProgramFiles\WireGuard\wireguard.exe")) { throw 'wireguard.exe fehlt nach der Installation' }
 
-      # Etappe 2: Rust-wgas.exe gegen die C++-wgas.exe - gleiche Ausgabe und gleicher Exitcode je Aufruf.
-      - name: Compare CLI (C++ vs Rust)
+      # Ein vergessenes WGAS_TEST_KEY_DIR wuerde Programme mit dem Wegwerfschluessel ausliefern.
+      - name: Check embedded release key
         shell: pwsh
-        run: tests/compat/Compare-Cli.ps1 -Cpp build/x64/wgas.exe -Rust build/x64/rust/wgas.exe -Cases tests/compat/cli-basic.txt, tests/compat/cli-admin.txt
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $latin = [Text.Encoding]::Latin1
+          $hdr = Get-Content -Raw src/release_key.h
+          $rows = [regex]::Matches($hdr, '\{((?:\s*0x[0-9a-f]{2},?){64})\s*\}')
+          if ($rows.Count -lt 1) { throw 'kein Schluessel in src/release_key.h gefunden' }
+          foreach ($exe in 'build/x64/wgas.exe', 'build/x64/wgas-gui.exe', 'build/arm64/wgas.exe', 'build/arm64/wgas-gui.exe') {
+            $text = $latin.GetString([IO.File]::ReadAllBytes((Resolve-Path $exe).Path))
+            foreach ($r in $rows) {
+              $key = [byte[]]@([regex]::Matches($r.Groups[1].Value, '0x([0-9a-f]{2})') | ForEach-Object { [Convert]::ToByte($_.Groups[1].Value, 16) })
+              if ($text.IndexOf($latin.GetString($key), [StringComparison]::Ordinal) -lt 0) { throw "$exe enthaelt den Release-Schluessel nicht" }
+            }
+          }
 
-      # Rust-wgas.exe als echter Dienst: Tunnel schalten, Pause, Neustarts, Stopp waehrend des Schaltens.
-      - name: Test service (Rust)
+      # 1.10.0 ist die letzte Version mit wgas.exe in C++: Referenz fuer die Vergleiche (feste Pruefsumme).
+      - name: Download reference (1.10.0)
+        shell: pwsh
+        run: |
+          $dir = tests/compat/Get-Release.ps1 -Version 1.10.0 -Arch x64 -Kind zip -OutDir "$env:RUNNER_TEMP/reference" -Expand
+          "WGAS_REFERENCE=$dir\wgas.exe" >> $env:GITHUB_ENV
+
+      # wgas.exe (Rust) gegen 1.10.0 (C++) - gleiche Ausgabe und gleicher Exitcode je Aufruf.
+      - name: Compare CLI (1.10.0 vs this build)
+        shell: pwsh
+        run: tests/compat/Compare-Cli.ps1 -Cpp $env:WGAS_REFERENCE -Rust build/x64/wgas.exe -Cases tests/compat/cli-basic.txt, tests/compat/cli-admin.txt
+
+      # wgas.exe als echter Dienst, verglichen mit 1.10.0: Tunnel schalten, Pause, Neustarts, Stopp waehrend des Schaltens.
+      - name: Test service
         shell: pwsh
         timeout-minutes: 25
-        run: tests/compat/Test-Service.ps1 -Cpp build/x64/wgas.exe -Rust build/x64/rust/wgas.exe
+        run: tests/compat/Test-Service.ps1 -Cpp $env:WGAS_REFERENCE -Rust build/x64/wgas.exe
 
       - name: Install WiX Toolset
         shell: pwsh

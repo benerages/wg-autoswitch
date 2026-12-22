@@ -3,7 +3,8 @@
 # Argumente, "#" = Kommentar, "!" am Anfang = nur mit der C++-Referenz ausfuehren, z. B. zur Vorbereitung).
 # Beide Programme laufen mit --silent (Ausgabe in der ANSI-Codepage nach stdout, kein Fenster, keine Tastenabfrage);
 # verglichen werden Ausgabe und Exitcode, mit Adminrechten auch die Texte der dabei geschriebenen
-# Ereignisprotokoll-Eintraege (Quelle WgAutoSwitch, Einfuegetext %1). Rueckgabe: Anzahl Abweichungen als Exitcode.
+# Ereignisprotokoll-Eintraege (Quelle WgAutoSwitch, Einfuegetext %1). Die Versionsnummern gelten als gleich.
+# Rueckgabe: Anzahl Abweichungen als Exitcode.
 param(
     [Parameter(Mandatory)] [string] $Cpp,
     [Parameter(Mandatory)] [string] $Rust,
@@ -57,6 +58,17 @@ function Get-AuditTexts([long] $from, [long] $to) {
         ForEach-Object { $_.Properties[0].Value })
 }
 
+# Ausgabe als Text mit einem Zeichen je Byte (verlustfrei), eigene Versionsnummer durch "<Version>" ersetzt
+$latin = [System.Text.Encoding]::Latin1
+function Get-Version([string] $exe) {
+    $m = [regex]::Match($latin.GetString((Invoke-Wgas $exe @('version')).Out), '\d+\.\d+\.\d+')
+    if (-not $m.Success) { throw "${exe}: keine Versionsnummer" }
+    $m.Value
+}
+$verA = Get-Version $Cpp
+$verB = Get-Version $Rust
+Write-Host "Referenz $verA, geprueft $verB"
+
 $diffs = 0
 $count = 0
 foreach ($file in $Cases) {
@@ -76,7 +88,7 @@ foreach ($file in $Cases) {
         $logA = @(Get-AuditTexts $r0 $r1)
         $logB = @(Get-AuditTexts $r1 $r2)
         $count++
-        $same = $a.Code -eq $b.Code -and [System.Linq.Enumerable]::SequenceEqual([byte[]]$a.Out, [byte[]]$b.Out) -and
+        $same = $a.Code -eq $b.Code -and $latin.GetString($a.Out).Replace($verA, '<Version>') -ceq $latin.GetString($b.Out).Replace($verB, '<Version>') -and
                 (($logA -join "`n") -ceq ($logB -join "`n"))
         if (-not $same) {
             $diffs++

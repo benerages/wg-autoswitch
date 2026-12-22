@@ -1,5 +1,5 @@
 @echo off
-rem build.cmd - baut WG-AutoSwitch (wgas.exe = Dienst/CLI, wgas-gui.exe = Oberflaeche)
+rem build.cmd - baut WG-AutoSwitch (wgas.exe = Dienst/CLI in Rust, wgas-gui.exe = Oberflaeche in C++)
 rem   build.cmd         Release fuer ARM64  -> build\arm64\wgas.exe + wgas-gui.exe
 rem   build.cmd x64     Release fuer x64    -> build\x64\wgas.exe
 rem   build.cmd test    Unit-Tests (Entscheidungslogik, Uebersetzungen, Parser) bauen und ausfuehren
@@ -17,15 +17,15 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 
 set "HOSTARCH=x64"
-rem Systembibliotheken fuer wgas.exe/common.cpp - auch fuer die Tests, damit beide Listen nicht auseinanderlaufen.
+rem Systembibliotheken fuer common.cpp - auch fuer die Tests, damit beide Listen nicht auseinanderlaufen.
 set "SYSLIBS=iphlpapi.lib wlanapi.lib advapi32.lib user32.lib crypt32.lib bcrypt.lib shlwapi.lib"
 rem Rust-Bibliothek wgas-core (rust\): Systembibliotheken laut "cargo rustc -- --print native-static-libs".
 set "RUSTLIBS=kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib"
 if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "HOSTARCH=arm64"
 set "HOSTTRIPLE=x86_64-pc-windows-msvc"
 if /i "%HOSTARCH%"=="arm64" set "HOSTTRIPLE=aarch64-pc-windows-msvc"
-rem Groessenbudget (+50 %% gegenueber 1.9.1, siehe docs\superpowers\specs\2026-12-21-rust-migration-design.md)
-set "MAXWGAS=506000"
+rem Groessenbudget: wgas.exe (Rust) gemessen 643072 + 25 %%, wgas-gui.exe +50 %% gegenueber 1.9.1 (siehe docs\superpowers\specs\2026-12-21-rust-migration-design.md)
+set "MAXWGAS=804000"
 set "MAXGUI=572000"
 
 rem --- Gemeinsame Compileroptionen fuer Release, Tests, Analyse und Fuzzing: Sprache, Warnungen, Haertung und
@@ -79,13 +79,11 @@ if not defined WGAS_NOWX set "LFLAGS=%LFLAGS% /WX"
 set "LIBS=/NODEFAULTLIB:libucrt.lib ucrt.lib %SYSLIBS% %RUSTLIB% %RUSTLIBS%"
 if /i "%ARCH%"=="x64" set "LFLAGS=%LFLAGS% /CETCOMPAT"
 
-rem Dienst + CLI
-cl %CFLAGS% /I %OUT% /Fo%OUT%\ /Fe%OUT%\wgas.exe src\wgas.cpp src\common.cpp src\portal_fw.cpp src\i18n.cpp %OUT%\wgas.res /link %LFLAGS% /SUBSYSTEM:CONSOLE %LIBS% fwpuclnt.lib winhttp.lib || goto :fail
 rem Oberflaeche
 set "GUI_SRCS=src\gui.cpp src\gui_theme.cpp src\gui_editor.cpp src\gui_eventlog.cpp src\gui_flyout.cpp src\update.cpp src\common.cpp src\i18n.cpp"
 cl %CFLAGS% /I %OUT% /Fo%OUT%\ /Fe%OUT%\wgas-gui.exe %GUI_SRCS% %OUT%\gui.res /link %LFLAGS% /SUBSYSTEM:WINDOWS %LIBS% gdi32.lib comctl32.lib comdlg32.lib shell32.lib winhttp.lib dwmapi.lib shcore.lib uxtheme.lib || goto :fail
 
-rem Dienst + CLI in Rust (Etappe 2, entsteht neben der C++-Version): build\<arch>\rust\wgas.exe
+rem Dienst + CLI (Rust): rust\wgas -> build\<arch>\wgas.exe
 call :rustexe %TRIPLE% "%OUT%" || goto :fail
 
 if defined WGAS_SIGN_THUMB (
@@ -93,13 +91,13 @@ if defined WGAS_SIGN_THUMB (
 )
 
 echo.
-for %%F in ("%OUT%\wgas.exe" "%OUT%\wgas-gui.exe" "%OUT%\rust\wgas.exe") do echo OK: %%~fF - %%~zF Bytes
-call :hardening "%OUT%\wgas.exe" || goto :fail
+for %%F in ("%OUT%\wgas.exe" "%OUT%\wgas-gui.exe") do echo OK: %%~fF - %%~zF Bytes
+call :hardening "%OUT%\wgas.exe" static || goto :fail
 call :hardening "%OUT%\wgas-gui.exe" || goto :fail
-call :hardening "%OUT%\rust\wgas.exe" static || goto :fail
 call :sizecheck "%OUT%\wgas.exe" %MAXWGAS% || goto :fail
 call :sizecheck "%OUT%\wgas-gui.exe" %MAXGUI% || goto :fail
-call :nopanic "%OUT%\wgas.exe" || goto :fail
+rem Nur die Oberflaeche: wgas.exe nutzt die Rust-Standardbibliothek, deren eigene Pruefungen den Text enthalten. Dort
+rem sichern die clippy-Verbote (unwrap, Indexierung, ...) in rust\wgas gegen Panics.
 call :nopanic "%OUT%\wgas-gui.exe" || goto :fail
 exit /b 0
 
@@ -148,8 +146,7 @@ set "WGAS_RES="
 set "WGAS_REQUIRE_RES="
 set "CARGO_TARGET_DIR="
 if not "%RUSTRC%"=="0" exit /b 1
-if not exist "%~2\rust" mkdir "%~2\rust"
-copy /y "rust\target\static\%~1\release\wgas.exe" "%~2\rust\wgas.exe" >nul || exit /b 1
+copy /y "rust\target\static\%~1\release\wgas.exe" "%~2\wgas.exe" >nul || exit /b 1
 exit /b 0
 
 rem --- Kein Rust-Panic im Programm: Jeder erreichbare Panic (Indexierung, unwrap, Ueberlauf-Pruefung) bindet die
@@ -277,7 +274,7 @@ call set "SRCFILE=%%SRCFILE:%CD%\=%%"
 set "I18N_SRCS=%I18N_SRCS% "%SRCFILE%""
 exit /b 0
 
-rem --- Statische Analyse (MSVC /analyze) aller Quellen beider Programme, nur uebersetzen (/c).
+rem --- Statische Analyse (MSVC /analyze) aller C++-Quellen (Oberflaeche), nur uebersetzen (/c).
 rem WGAS_FMTCHECK macht T(L"...") zum Literal (src\i18n.h), damit /analyze die Formatzeichen von FormatBuf,
 rem Out, Log usw. (_Printf_format_string_) mit den Argumenten vergleicht; i18n.cpp (Definition von T)
 rem wird ohne uebersetzt. /analyze:WX-: Analysewarnungen bleiben Warnungen (stehen im Protokoll);
@@ -286,13 +283,10 @@ rem Abbruch nur bei Formatfehlern (Liste unten) und bei normalen Compilerfehlern
 call :vsenv %HOSTARCH% || exit /b 1
 set "AOUT=build\analyze"
 if not exist "%AOUT%" mkdir "%AOUT%"
-pushd "%AOUT%"
-mc -U ..\..\src\wgas_msg.mc || goto :fail_pop
-popd
 set "AFLAGS=%BASEFLAGS% /c /analyze /analyze:WX- /analyze:external- /external:anglebrackets /external:W0 /I %AOUT% /Fo%AOUT%\"
 set "ALOG=%AOUT%\analyze.log"
 type nul > "%ALOG%"
-cl %AFLAGS% /DWGAS_FMTCHECK src\wgas.cpp src\common.cpp src\portal_fw.cpp src\update.cpp src\gui.cpp src\gui_theme.cpp src\gui_editor.cpp src\gui_eventlog.cpp src\gui_flyout.cpp >> "%ALOG%" 2>&1
+cl %AFLAGS% /DWGAS_FMTCHECK src\common.cpp src\update.cpp src\gui.cpp src\gui_theme.cpp src\gui_editor.cpp src\gui_eventlog.cpp src\gui_flyout.cpp >> "%ALOG%" 2>&1
 set "ARC1=%ERRORLEVEL%"
 cl %AFLAGS% src\i18n.cpp >> "%ALOG%" 2>&1
 set "ARC2=%ERRORLEVEL%"
