@@ -114,6 +114,9 @@ try {
     $r = Wgas $Cpp @('install')
     Check 'Dienst installiert (C++)' ($r.Code -eq 0) $r.Out
     Check 'C++-Dienst schaltet den Standardtunnel ein' (Wait-Until { (Tunnel $a) -eq 'Running' })
+    # 1.10.0 kann die eben importierten Tunnel nicht sofort schalten (1052): erst vergleichen, wenn sich nichts mehr bewegt
+    $settled = { (Tunnel $a) -eq 'Running' -and (Tunnel $b) -eq 'Stopped' -and (Field (Raw-Status) 'GUARD' 1) -eq '0' }
+    $null = Wait-Until $settled 45
     $cppStatus = Raw-Status
     $cppFw = Invoke-FirewallCheck 'C++' "$dir\strict.ini" "$dir\ci.ini" $outside
 
@@ -134,6 +137,7 @@ try {
     # Gleicher Zustand -> gleicher Statusblock (ohne Zaehler und Version)
     $norm = { param($t) ($t -split "`n" | Where-Object { $_ -and $_ -notmatch '^(SEQ|VER|HEALTH)\t' } |
         ForEach-Object { if ($_ -match '^TUN\t') { ($_ -split "`t")[0..2] -join "`t" } else { $_ } }) -join "`n" }
+    $null = Wait-Until $settled
     $rustStatus = Raw-Status
     $same = (& $norm $cppStatus) -ceq (& $norm $rustStatus)
     Check 'Statusblock wie C++' $same "`n--- C++:`n$cppStatus`n--- Rust:`n$rustStatus"

@@ -58,7 +58,7 @@ function Tunnel([string] $name) { "$((Get-Tunnels $name | Select-Object -First 1
 function Stop-Gui { Get-Process wgas-gui -ErrorAction SilentlyContinue | Stop-Process -Force }
 # Was ein Upgrade nie veraendern darf. Tunneldienste: das neue Paket stellt sie auf eigene um, Name und Startart bleiben.
 function Get-UserData {
-    $tun = Get-ChildItem "$data\tunnels" -File -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { "$($_.Name) $((Get-FileHash $_.FullName).Hash)" }
+    $tun = Get-ChildItem "$data\tunnels" -File -Filter *.conf* -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { "$($_.Name) $((Get-FileHash $_.FullName).Hash)" }
     $svc = Get-Tunnels '*' | ForEach-Object { "Tunnel $(($_.Name -split '\$')[1]) $($_.StartType)" } | Sort-Object
     $reg = Get-ItemProperty 'HKLM:\SOFTWARE\WgAutoSwitch' -ErrorAction SilentlyContinue
     @("config.ini $((Get-FileHash "$data\config.ini").Hash)") + $tun + $svc + "Fail-safe $($reg.FailsafeTunnel)"
@@ -76,6 +76,7 @@ if ($hasWg) {
     }
 } else { Write-Host 'Hinweis: WireGuard nicht installiert, Upgrade ohne Tunnel' }
 
+try {
 foreach ($v in $Versions) {
     foreach ($way in 'msi', 'inapp') {
         $id = "$v $way"
@@ -135,6 +136,16 @@ foreach ($v in $Versions) {
         Assert ($r.Code -eq 0 -and -not (Test-Path $data) -and -not (Get-Tunnels 'wgas-up-*')) "${id}: alles entfernt" $r.Out
         Remove-Item $prog -Recurse -Force -ErrorAction SilentlyContinue   # *.old des nachgestellten Updates
     }
+}
+} catch {
+    # Rechner leer hinterlassen: die folgenden Tests laufen trotzdem
+    Write-Host "FEHLER  $_"
+    Stop-Gui
+    if (Test-Path "$prog\wgas.exe") { Copy-Item "$prog\wgas.exe" "$tmp\weg.exe" -Force }
+    foreach ($m in @($new) + $old.Values) { Start-Process msiexec.exe -ArgumentList '/x', "`"$m`"", '/qn', '/norestart' -Wait }
+    if (Test-Path "$tmp\weg.exe") { $null = Wgas "$tmp\weg.exe" @('uninstall', '/purge') }
+    Remove-Item $prog -Recurse -Force -ErrorAction SilentlyContinue
+    throw
 }
 Write-Host 'Alle Upgrades ok'
 exit 0
