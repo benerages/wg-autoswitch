@@ -87,8 +87,7 @@ The service sleeps in a single wait call without a timeout. It is only woken by 
 ## Known limitations
 
 - **SSID/BSSID on Windows 11 24H2+** may only be readable with location services enabled. If missing, the Wi-Fi network is treated as unknown (fail-safe); rules based on gateway MAC plus DNS suffix keep working, rules that need the SSID or BSSID do not apply. The app shows a hint with a button to the location settings (*Settings › Privacy & security › Location*: turn on *Location services*, and *Let desktop apps access your location*) when a connected Wi-Fi network reports neither SSID nor BSSID for 10 seconds; the hint cannot tell whether location access is the actual cause (a driver that hides them looks the same).
-- **Handshake time** is not shown: the official WireGuard installation exposes it to Administrators only. The GUI shows the adapter's traffic counters instead.
-- Requires the official WireGuard for Windows installation (driver and tunnel services).
+- **Handshake time** is not shown: WireGuard exposes it to Administrators only. The GUI shows the adapter's traffic counters instead.
 
 ---
 

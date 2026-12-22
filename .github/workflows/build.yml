@@ -121,6 +121,10 @@ jobs:
             build/fuzz/oom-*
           if-no-files-found: ignore
 
+      - name: Test WireGuard version check
+        shell: pwsh
+        run: ./packaging/wireguard/Test-CheckVersions.ps1
+
       # WireGuard-Bestandteile des Pakets aus festen Quellen (packaging/wireguard/versions.json). Bewusst ohne
       # Zwischenspeicher: ein Cache koennte ein fremdes Zwischenergebnis ins Release bringen.
       - name: Build WireGuard runtime

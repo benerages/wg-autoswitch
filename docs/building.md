@@ -6,7 +6,8 @@
 |---|---|
 | `wgas.exe` | Windows service (virtual account, event-driven) and command line; written in Rust since 2.0.0 |
 | `wgas-gui.exe` | Tray icon and window (C++); runs without admin rights and asks via UAC only for keys and rules |
-| WireGuard for Windows | The official installation (ARM64 MSI) provides the driver and the tunnel services |
+| `wgas-tunnel.exe` | Runs one tunnel as a Windows service (Rust); loads `tunnel.dll` |
+| `tunnel.dll`, `wireguard.dll` | WireGuard: the embeddable tunnel service, built from the unmodified official source, and the official driver library |
 
 ## Build from source
 
@@ -30,7 +31,17 @@ build.cmd x64       & rem x64 build
 
 Release builds use `/GS /guard:cf /sdl`, `/DYNAMICBASE /NXCOMPAT` and on x64 `/CETCOMPAT`; warnings are errors. Tests, analysis and fuzzing use the same language, warning and hardening options and defines as the release (`BASEFLAGS` in `build.cmd`: among others no C++ exceptions, no RTTI, `/sdl`), so they check the code as it ships; the unit tests are also optimized (`/O1`), the AddressSanitizer tests run with `ASAN_OPTIONS=windows_hook_rtl_allocators=true` so that `HeapAlloc`/`LocalAlloc` memory is checked too. `set WGAS_SPECTRE=1` adds `/Qspectre` (opt-in until it has been verified in CI for both architectures). `build.cmd test` also checks that every `T(L"…")` text in `src\` and every `t("…")` text in `rust\wgas\src\` has an entry in `src\i18n_table.h`. The Rust code is checked with `cargo test` and `cargo clippy` (warnings are errors) in `rust\`. `rust\wgas` is built with a static C runtime, Control Flow Guard and on x64 CET compatibility; `build.cmd` checks this in the finished programs. CI also compares `wgas.exe` with the published 1.10.0, the last C++ version ([`tests/compat/`](../tests/compat)): output, exit codes, event log, firewall filters and the complete system state after install, uninstall, backup and restore. These scripts install and remove the service: never run them on a PC you use. CI also upgrades 1.7.2, 1.9.2 and 1.10.0 to the new package, installs, upgrades and uninstalls the MSI packages on x64 and ARM64 runners and runs a real `wgas update` with a test package ([`packaging/msi/Test-Msi.ps1`](../packaging/msi/Test-Msi.ps1)).
 
-`wgas.exe` is about 640 KB, `wgas-gui.exe` about 400 KB. If `wgas-gui.exe` is still running, the linker cannot overwrite it, so choose **Exit** in the tray menu first. Optionally `set WGAS_SIGN_THUMB=<certificate thumbprint>` signs both binaries.
+`wgas.exe` is about 700 KB, `wgas-gui.exe` about 400 KB, `wgas-tunnel.exe` about 230 KB. If `wgas-gui.exe` is still running, the linker cannot overwrite it, so choose **Exit** in the tray menu first. Optionally `set WGAS_SIGN_THUMB=<certificate thumbprint>` signs the programs.
+
+### WireGuard components
+
+[`packaging/wireguard/Build-Runtime.ps1`](../packaging/wireguard/Build-Runtime.ps1) builds `tunnel.dll` for x64 and ARM64 with Go and llvm-mingw and downloads `wireguard.dll`; every source is pinned with a checksum or commit in [`versions.json`](../packaging/wireguard/versions.json). It installs nothing. `build.cmd` copies the result from `build\wireguard` next to the programs; without it the programs are built but cannot run tunnels:
+
+```powershell
+packaging/wireguard/Build-Runtime.ps1 -OutDir build/wireguard -WorkDir "$env:TEMP/wgas-runtime"
+```
+
+To update WireGuard, change the tag, commit and checksums in `versions.json` (Go and llvm-mingw as in `build.bat` of the new tag). [`tests/tunnel/`](../tests/tunnel) checks tunnels with real traffic against a small WireGuard peer; these scripts install services and only run in CI.
 
 ### Static analysis
 
