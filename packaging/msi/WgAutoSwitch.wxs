@@ -39,7 +39,9 @@
            Language="1033">
     <SummaryInformation Description="WG-AutoSwitch $(var.Version) - switches WireGuard tunnels by network" />
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of WG-AutoSwitch is already installed." />
+    <!-- afterInstallInitialize: Die Vorversion wird innerhalb der Transaktion entfernt. Mit der Vorgabe (davor) kaeme sie nach
+         einem gescheiterten Upgrade nicht zurueck, und der Rechner stuende ohne WG-AutoSwitch da. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of WG-AutoSwitch is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/benerages/wg-autoswitch" />

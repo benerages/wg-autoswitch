@@ -130,10 +130,11 @@ try {
     $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$NewMsi`"", '/qn', '/norestart', '/l*v', "`"$work\rollback.log`"" -PassThru -Wait
     Set-RegistryLock $false
     Check 'MSI scheitert und verlangt keinen Neustart' ($p.ExitCode -eq 1603) "Exitcode $($p.ExitCode)"
+    Check 'Programme der alten Version zurueck' ((Test-Path "$prog\wgas.exe") -and (Test-Path "$prog\wgas-gui.exe")) "$(Get-ChildItem $prog -ErrorAction SilentlyContinue)"
     $v = & "$prog\wgas.exe" --silent version | Out-String
     Check '2.0.0 ist wieder da' ($v -match '\b2\.0\.0\b') $v
     Check 'Tunnel laufen wieder ueber die App (MSI)' (Test-OldTunnels)
-    Write-Host "        Dienst nach dem Rueckweg: $(State 'WgAutoSwitch')"
+    Check 'Dienst laeuft wieder' (Wait-Until { (State 'WgAutoSwitch') -eq 'Running' } 30) (State 'WgAutoSwitch')
     Start-Service WgAutoSwitch -ErrorAction SilentlyContinue
     $null = Run '2.0.0 schaltet ihre Tunnel' "$prog\wgas.exe" @('connect', 'wgas-ci-b')
     Check 'b laeuft ueber die App' ((App 'wgas-ci-b') -eq 'Running' -and (Wait-Until { Test-Traffic $b.Address }))
@@ -178,6 +179,7 @@ try {
 } finally {
     Set-Content "$work\stop" ''
     if ($script:failed) {
+        if (Test-Path "$work\rollback.log") { New-Item -ItemType Directory -Force msi-logs | Out-Null; Copy-Item "$work\rollback.log" msi-logs }
         Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='WgAutoSwitch']]]" -MaxEvents 40 -ErrorAction SilentlyContinue | Sort-Object TimeCreated |
             ForEach-Object { Write-Host "$($_.TimeCreated.ToString('HH:mm:ss.fff')) $($_.Properties[0].Value)" }
     }
