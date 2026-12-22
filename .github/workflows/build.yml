@@ -355,6 +355,14 @@ jobs:
         timeout-minutes: 20
         run: ./tests/compat/Test-Upgrade.ps1 -Arch x64 -DistDir dist -LogDir msi-logs
 
+      # Tunnel von 2.0.0 (WireGuard-App) uebernehmen. Zuletzt: Der Test deinstalliert die WireGuard-App.
+      - name: Test take-over (x64)
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $old = tests/compat/Get-Release.ps1 -Version 2.0.0 -Arch x64 -Kind zip -OutDir "$env:RUNNER_TEMP/reference" -Expand
+          ./tests/tunnel/Test-Takeover.ps1 -Old "$old\wgas.exe" -BinDir build/x64 -Peer build/peer/x64/peer.exe
+
       - name: Upload MSI logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

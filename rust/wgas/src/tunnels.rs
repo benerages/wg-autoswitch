@@ -276,7 +276,7 @@ pub fn tunnel_service_conf_path(scm: &Scm, tunnel: &str) -> Option<String> {
 }
 
 /// Konfigurationspfad genau dieses Dienstes.
-fn service_conf_path(scm: &Scm, owner: Owner, tunnel: &str) -> Option<String> {
+pub fn service_conf_path(scm: &Scm, owner: Owner, tunnel: &str) -> Option<String> {
     conf_from_command(&service_command(scm, &svc_name(owner, tunnel))?)
 }
 
@@ -508,6 +508,25 @@ pub fn leftover_tunnel_bak(stem: &str, bak: &str) -> bool {
     true
 }
 
+/// Dienst der WireGuard-App wieder anlegen (nur beim Zuruecksetzen): sie startet ihn sofort, danach wie zuvor.
+pub fn reinstall_app_service(
+    paths: &Paths,
+    scm: &Scm,
+    name: &str,
+    conf: &str,
+    running: bool,
+    sid: Option<&str>,
+) -> bool {
+    if !file_exists(conf)
+        || run_wireguard(paths, "/installtunnelservice", conf) != 0
+        || !wait_service_exists(scm, name, true)
+    {
+        return false;
+    }
+    prepare_tunnel_service(scm, name, sid);
+    running || stop_service(scm, Owner::App, name, TUNNEL_WAIT_MS) == 0
+}
+
 /// `RollbackTunnel`: Tunnel auf den Stand `u` zuruecksetzen. `moved`: die neue Datei liegt schon an ihrem Platz.
 pub fn rollback_tunnel(paths: &Paths, scm: &Scm, u: &TunnelUndo, moved: bool, sid: Option<&str>) -> bool {
     let Some(f) = tunnel_files(paths, &u.stem) else {
@@ -552,17 +571,7 @@ pub fn rollback_tunnel(paths: &Paths, scm: &Scm, u: &TunnelUndo, moved: bool, si
         } else {
             f.legacy.as_str()
         };
-        if !file_exists(conf)
-            || run_wireguard(paths, "/installtunnelservice", conf) != 0
-            || !wait_service_exists(scm, &u.stem, true)
-        {
-            restored = false;
-        } else {
-            prepare_tunnel_service(scm, &u.stem, sid);
-            if !u.was_running {
-                restored = stop_service(scm, Owner::App, &u.stem, TUNNEL_WAIT_MS) == 0;
-            }
-        }
+        restored = reinstall_app_service(paths, scm, &u.stem, conf, u.was_running, sid);
     }
     // auch, wenn der Dienst der WireGuard-App nur angehalten, aber nicht geloescht wurde
     if restored && u.old.is_some() && u.was_running && start_tunnel(scm, &u.stem) != 0 {

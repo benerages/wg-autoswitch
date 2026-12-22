@@ -148,6 +148,8 @@ try {
     # --- deinstallieren: Dienste und Laufzeit weg, Tunneldateien bleiben; danach alles
     $null = Run 'uninstall' 0 @('uninstall')
     Check 'uninstall entfernt Dienste und Programme, behaelt Tunneldateien' (-not (Get-Service 'WgAutoSwitchTunnel$*' -ErrorAction SilentlyContinue) -and -not (Test-Path $prog) -and (Test-Path "$tunDir\wgas-ci-a.conf.dpapi")) (Get-Rest $prog)
+    $r = Run 'install nach uninstall' 0 @('install')
+    Check 'gespeicherte Tunnel sind wieder eingerichtet' ((Service 'wgas-ci-b') -and (Wait-Until { (State 'wgas-ci-a') -eq 'Running' }) -and (Wait-Until { Test-Traffic $a.Address })) $r.Out
     $null = Run 'uninstall /purge' 0 @('uninstall', '/purge')
     Check 'uninstall /purge entfernt alles' (-not (Test-Path $data)) (Get-Rest $data)
 } catch {

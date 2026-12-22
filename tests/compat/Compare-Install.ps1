@@ -42,13 +42,14 @@ $fwLayers = '', 'c38d57d1-05a7-4c33-904f-7fbceee60e82', '4a72393b-319f-44bc-84c3
 $wgFiles = 'wgas-tunnel.exe', 'tunnel.dll', 'wireguard.dll', 'LICENSES-WireGuard.txt'
 
 # Bekannte Unterschiede ab 2.1 angleichen: eigene Tunneldienste (Name, Programm, Anzeigename), mitgelieferte Dateien,
-# Protokoll von WireGuard im Tunnelordner. wgas-ci-c wird in 2.1 zum eigenen Dienst und geht schon bei uninstall /nofiles
-# mit. restore vor install legt fuer die Laufzeitkopie den Programmordner an.
+# Protokoll von WireGuard im Tunnelordner. install stellt in 2.1 alle Tunnel auf eigene Dienste um (auch wgas-ci-d,
+# das bis dahin keinen hatte); sie gehen schon bei uninstall /nofiles mit. restore vor install legt fuer die Laufzeitkopie den Programmordner an.
 function ConvertTo-Common([string[]] $lines, [string] $step) {
     $lines = $lines -replace 'WgAutoSwitchTunnel\$', 'WireGuardTunnel$'
     $lines = $lines -replace 'BINARY_PATH_NAME\s+: "[^"]+" /(?:tunnelservice|service) "?([^"]+?)"? / ', 'KONFIGURATION $1 / ' -replace 'DISPLAY_NAME\s+: (WireGuard Tunnel: |WG-AutoSwitch tunnel: )', 'ANZEIGE '
     $lines = $lines -notmatch "\\log\.bin \||^Programm ($(($wgFiles | ForEach-Object { [regex]::Escape($_) }) -join '|')) "
-    if ($step -in 'uninstall /nofiles', 'uninstall /purge') { $lines = $lines -notmatch 'Tunnel\$wgas-ci-c |^Tunnel .wgas-ci-c. removed' }
+    $lines = $lines -notmatch 'Tunnel\$wgas-ci-d |^Tunnel .+ (no longer needs the WireGuard app|was set up again)\.'
+    if ($step -in 'uninstall /nofiles', 'uninstall /purge') { $lines = $lines -notmatch 'Tunnel\$wgas-ci-|^Tunnel .+ removed' }
     if ($step -like 'restore*' -and $step -ne 'restore mit laufendem Dienst') { $lines = $lines -notmatch "^Rechte $([regex]::Escape($progDir)) \|" }
     $lines
 }

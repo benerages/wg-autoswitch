@@ -11,6 +11,7 @@
 use super::Ctx;
 use super::common::{SVC_NAME, commit_failsafe, file_exists, print_error, validate_config};
 use super::out::{self, Mode, out, warn};
+use super::takeover::{self, InstallGuard};
 use crate::cfmt::{Arg, cfmt};
 use crate::i18n::t;
 use crate::scm::{self, SVC_WAIT_MS, Scm, TState, query_tunnel};
@@ -27,6 +28,7 @@ use crate::tunnels::{
 use crate::win::{last_error, secure_zero, wide};
 use std::os::windows::fs::MetadataExt;
 use wgas_core::backup::K_MAX_TUNNEL_BYTES;
+use wgas_core::types::LeakMode;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_GEN_FAILURE};
 use windows_sys::Win32::Storage::FileSystem::{
     CopyFileW, CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -141,12 +143,32 @@ fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>) -> Option<Done> {
     };
     let (cfg_secure, mut had_fail) = prepare_data(p, &sid)?;
 
+    // Eigene Tunneldienste laufen aus einer Kopie der mitgelieferten Dateien; ohne sie bleibt alles, wie es ist
+    let ready = takeover::needed(p, scm)
+        && match crate::runtime::deploy(p) {
+            Ok(_) => true,
+            Err(e) => {
+                warn_failed(t("WireGuard-Bestandteile bereitstellen"), e);
+                false
+            }
+        };
+    // Der Dienst steht und kann nicht sperren: das uebernimmt dieses Programm, solange ein laufender Tunnel wechselt
+    let mode = config_is_secure(p).and_then(|()| crate::config::load_config(&p.cfg));
+    let mode = mode.map_or(LeakMode::SWITCHING, |c| c.leak_mode);
+    let guard = match takeover::running_app_tunnel(p, scm).filter(|_| ready) {
+        Some(name) => InstallGuard::hold(mode, p, &name),
+        None => InstallGuard::default(),
+    };
     // Tunnel: Klartext-Altbestand verschluesseln, Starttyp Manuell + Start/Stop-Recht fuer den Dienst
     if !migrate_legacy_tunnels(p, &sid) {
         warn(t(
             "WARNUNG: Nicht alle Tunnel wurden auf verschlüsselte Speicherung umgestellt; die betroffenen Dateien und Dienste sind unverändert.\n",
         ));
     }
+    if ready {
+        takeover::run(p, scm, &sid, &guard);
+    }
+    let guard = guard.switched();
     prepare_all_tunnels(p, Some(&sid)); // meldet Probleme selbst als Warnung
     // Portal-Anmeldung: Das Dienstkonto darf WFP-Transaktionen oeffnen und eigene Filter anlegen
     // (die Standardrechte der Filter-Engine erlauben das nur Administratoren und Netzwerkdiensten).
@@ -179,6 +201,7 @@ fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>) -> Option<Done> {
             &[Arg::S(SVC_NAME)],
         )),
     }
+    drop(guard); // "streng": ab hier sperrt wieder der Dienst
     Some(Done { had_fail, tunnels_ok })
 }
 

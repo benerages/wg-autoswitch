@@ -30,6 +30,9 @@ const PORTAL_SUBLAYER: GUID = GUID::from_u128(0x6f1c2b7e_3d4a_4b8e_9a51_2c77e013
 /// und schliesst erst dann die alte - ohne Luecke und ohne Loeschrechte.
 const GUARD_SUBLAYERS: [GUID; 2] =
     [GUID::from_u128(0x2b7d4e91_8c3f_4a62_b15e_7d9034c8a201), GUID::from_u128(0x2b7d4e91_8c3f_4a62_b15e_7d9034c8a202)];
+/// Leckschutz von `wgas install`: eigene Unterschichten, damit der startende Dienst seinen Satz daneben anlegen kann.
+const INSTALLER_SUBLAYERS: [GUID; 2] =
+    [GUID::from_u128(0x2b7d4e91_8c3f_4a62_b15e_7d9034c8a203), GUID::from_u128(0x2b7d4e91_8c3f_4a62_b15e_7d9034c8a204)];
 const PORTAL_NAME: &str = "WG-AutoSwitch portal sign-in";
 const GUARD_NAME: &str = "WG-AutoSwitch leak protection";
 
@@ -80,9 +83,16 @@ struct ActiveGuard {
 pub struct Firewall {
     portal: Option<Engine>,
     guard: Option<ActiveGuard>,
+    /// Unterschichten von `wgas install` statt der des Dienstes
+    installer: bool,
 }
 
 impl Firewall {
+    /// Fuer `wgas install`, waehrend der Dienst steht.
+    pub fn for_installer() -> Firewall {
+        Firewall { installer: true, ..Firewall::default() }
+    }
+
     /// `PortalFwStart`: Filter setzen; 0 oder Fehlercode (dann ist nichts aktiv). `hosts` (siehe `tunnel_hosts`) darf leer sein.
     pub fn portal_start(&mut self, browser: &str, hosts: &[String]) -> u32 {
         if self.portal.is_some() {
@@ -132,7 +142,7 @@ impl Firewall {
             return 0;
         }
         let slot = next_slot(self.guard.as_ref().map(|g| g.slot));
-        match Self::build_guard(&sig, slot) {
+        match Self::build_guard(&sig, if self.installer { INSTALLER_SUBLAYERS } else { GUARD_SUBLAYERS }, slot) {
             Ok(engine) => {
                 // Der neue Satz steht; erst jetzt schliesst die Zuweisung den alten: keine Luecke.
                 self.guard = Some(ActiveGuard { _engine: engine, slot, sig });
@@ -145,14 +155,13 @@ impl Firewall {
         }
     }
 
-    fn build_guard(sig: &GuardSig, slot: usize) -> Result<Engine, u32> {
+    fn build_guard(sig: &GuardSig, [first, second]: [GUID; 2], slot: usize) -> Result<Engine, u32> {
         // Ohne freigegebenes Tunnelprogramm kaeme kein Tunnel zustande: dann lieber keine Sperre.
         let tunnels = app_ids(&sig.hosts)?;
         if tunnels.is_empty() {
             return Err(ERROR_FILE_NOT_FOUND);
         }
         let ids = Identities { browser: None, service: None, tunnels, system: UserSd::system()?, account: None };
-        let [first, second] = GUARD_SUBLAYERS;
         let sublayer = if slot == 0 { first } else { second };
         let specs = guard_spec(ids.tunnels.len(), sig.luid, &sig.dns);
         install(GUARD_NAME, sublayer, &specs, &ids)
