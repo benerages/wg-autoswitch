@@ -184,6 +184,17 @@ impl Sha256 {
     }
 }
 
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// SHA-256 von `data`, 64 Hex-Zeichen klein.
+pub fn sha256(data: &[u8]) -> Option<String> {
+    let mut hash = Sha256::new().ok()?;
+    hash.update(data).ok()?;
+    Some(hex(&hash.finish().ok()?))
+}
+
 /// `Sha256File`: Pruefsumme einer Datei, 64 Hex-Zeichen klein; `None`, wenn sie nicht ganz lesbar ist.
 pub fn sha256_file(path: &str) -> Option<String> {
     use std::io::Read;
@@ -198,7 +209,7 @@ pub fn sha256_file(path: &str) -> Option<String> {
             n => hash.update(buf.get(..n)?).ok()?,
         }
     }
-    Some(hash.finish().ok()?.iter().map(|b| format!("{b:02x}")).collect())
+    Some(hex(&hash.finish().ok()?))
 }
 
 /// `VerifyEcdsaP256`: ECDSA P-256 mit SHA-256. `key`: X||Y, `sig`: r||s (je 32 Byte, big endian). Jeder Fehler

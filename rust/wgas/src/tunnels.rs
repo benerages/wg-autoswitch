@@ -14,7 +14,7 @@ use crate::cfmt::{Arg, cfmt};
 use crate::cli::out::warn;
 use crate::config::load_config;
 use crate::i18n::t;
-use crate::scm::{Scm, TState, enum_tunnels, owner_of, query_tunnel, svc_name};
+use crate::scm::{Owner, Scm, TState, enum_tunnels, owner_of, query_service, query_tunnel, stop_service, svc_name};
 use crate::store::paths::Paths;
 use crate::win::{Local, Secret, last_error, wide};
 use windows_sys::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, ERROR_SUCCESS};
@@ -34,6 +34,8 @@ use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 
 const READ_CONTROL: u32 = 0x0002_0000;
 const WRITE_DAC: u32 = 0x0004_0000;
+/// Zugriffsrecht DELETE auf einen Dienst
+const SERVICE_DELETE: u32 = 0x0001_0000;
 
 /// `GrantServiceControl`: Dienst-ACL um Start/Stop/Status fuer `sid` ergaenzen.
 fn grant_service_control(svc: &Scm, sid: &str) -> bool {
@@ -210,9 +212,40 @@ pub fn wait_service_exists(scm: &Scm, tunnel: &str, exists: bool) -> bool {
     false
 }
 
-/// `TunnelServiceConfPath`: Konfigurationspfad aus dem Startbefehl ("...wireguard.exe" /tunnelservice <pfad>).
-pub fn tunnel_service_conf_path(scm: &Scm, tunnel: &str) -> Option<String> {
-    let h = scm.service(&svc_name(owner_of(scm, tunnel), tunnel), SERVICE_QUERY_CONFIG).ok()?;
+/// Befehlszeile eines eigenen Tunneldienstes.
+pub fn own_command(host: &str, conf: &str) -> String {
+    format!("\"{host}\" /service \"{conf}\"")
+}
+
+/// Naechstes Wort einer Befehlszeile (Anfuehrungszeichen ohne Sonderfaelle, wie Dienste sie eintragen) und der Rest.
+fn next_word(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start_matches(' ');
+    match s.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"'),
+        None => Some(s.split_once(' ').unwrap_or((s, ""))),
+    }
+}
+
+/// Programm einer Dienst-Befehlszeile.
+pub fn host_from_command(cmd: &str) -> Option<String> {
+    next_word(cmd).map(|(exe, _)| exe.to_string()).filter(|e| !e.is_empty())
+}
+
+/// Konfigurationspfad aus der Befehlszeile eines Tunneldienstes: "...wireguard.exe" /tunnelservice <pfad> (App) bzw.
+/// "...wgas-tunnel.exe" /service <pfad>. Laenger als ein Pfad sein darf gilt als abgeschnitten.
+pub fn conf_from_command(cmd: &str) -> Option<String> {
+    let (_, rest) = next_word(cmd)?;
+    let (verb, rest) = next_word(rest)?;
+    if !["/tunnelservice", "/service"].iter().any(|v| verb.eq_ignore_ascii_case(v)) {
+        return None;
+    }
+    let (path, _) = next_word(rest)?;
+    (!path.is_empty() && fits(path, MAX_PATH as usize)).then(|| path.to_string())
+}
+
+/// Befehlszeile eines Dienstes.
+fn service_command(scm: &Scm, service: &str) -> Option<String> {
+    let h = scm.service(service, SERVICE_QUERY_CONFIG).ok()?;
     let mut need = 0u32;
     // SAFETY: Groesse 0 fragt die noetige Groesse ab.
     unsafe { QueryServiceConfigW(h.raw(), std::ptr::null_mut(), 0, &mut need) };
@@ -226,26 +259,61 @@ pub fn tunnel_service_conf_path(scm: &Scm, tunnel: &str) -> Option<String> {
         return None;
     }
     // SAFETY: Zeiger zeigt in buf (oder ist null).
-    let bin = unsafe { crate::win::from_wide_ptr((*qc).lpBinaryPathName) };
-    let w: Vec<u16> = bin.encode_utf16().collect();
-    let needle: Vec<u16> = "/tunnelservice".encode_utf16().collect();
-    let pos = (0..w.len()).find(|&i| w.get(i..).is_some_and(|s| wgas_core::validate::starts_with_i(s, &needle)))?;
-    let mut rest = w.get(pos.saturating_add(needle.len())..).unwrap_or(&[]);
-    while let [0x20, r @ ..] = rest {
-        rest = r;
+    Some(unsafe { crate::win::from_wide_ptr((*qc).lpBinaryPathName) })
+}
+
+/// `TunnelServiceConfPath`: Konfigurationspfad des massgebenden Dienstes.
+pub fn tunnel_service_conf_path(scm: &Scm, tunnel: &str) -> Option<String> {
+    conf_from_command(&service_command(scm, &svc_name(owner_of(scm, tunnel), tunnel))?)
+}
+
+/// Startprogramm eines eigenen Tunneldienstes.
+pub fn own_host(scm: &Scm, tunnel: &str) -> Option<String> {
+    host_from_command(&service_command(scm, &svc_name(Owner::Own, tunnel))?)
+}
+
+/// Eigenen Tunneldienst anlegen (angehalten), mit Start/Stop-Recht fuer WG-AutoSwitch, falls dessen SID bekannt ist.
+/// Die verschluesselte Tunneldatei muss schon an ihrem Platz liegen.
+pub fn create_own_service(scm: &Scm, p: &Paths, tunnel: &str, sid: Option<&str>) -> Result<(), u32> {
+    let conf = tunnel_file_path(p, tunnel, true).ok_or(ERROR_FILENAME_EXCED_RANGE)?;
+    let svc = crate::scm::create_tunnel_service(scm, tunnel, &own_command(&crate::runtime::deploy(p)?, &conf))?;
+    if let Some(sid) = sid.filter(|s| !s.is_empty())
+        && !grant_service_control(&svc, sid)
+    {
+        let e = last_error();
+        let _ = crate::scm::delete_service(&svc);
+        return Err(if e != 0 { e } else { ERROR_ACCESS_DENIED });
     }
-    let quoted = rest.first() == Some(&u16::from(b'"'));
-    if quoted {
-        rest = rest.get(1..).unwrap_or(&[]);
+    Ok(())
+}
+
+/// Eigenen Dienst auf die aktuelle Laufzeitkopie zeigen lassen (gilt ab dem naechsten Start).
+pub fn set_own_command(scm: &Scm, p: &Paths, tunnel: &str) -> Result<(), u32> {
+    let conf = tunnel_file_path(p, tunnel, true).ok_or(ERROR_FILENAME_EXCED_RANGE)?;
+    let host = crate::runtime::deploy(p)?;
+    let svc = scm.service(&svc_name(Owner::Own, tunnel), SERVICE_CHANGE_CONFIG)?;
+    crate::scm::set_command(&svc, &own_command(&host, &conf))
+}
+
+/// Eigenen Tunneldienst anhalten und loeschen; wartet, bis er wirklich weg ist. Fehlt er, ist das kein Fehler.
+pub fn delete_own_service(scm: &Scm, tunnel: &str) -> Result<(), u32> {
+    let missing = || query_service(scm, Owner::Own, tunnel) == TState::Missing;
+    if missing() {
+        return Ok(());
     }
-    let stop = if quoted { u16::from(b'"') } else { 0x20 };
-    // wie wchar_t out[MAX_PATH]: hoechstens MAX_PATH - 1 Zeichen, sonst gilt der Pfad als abgeschnitten
-    let end = rest.iter().position(|&c| c == stop).unwrap_or(rest.len());
-    let cap = (MAX_PATH as usize).saturating_sub(1);
-    if end == 0 || end > cap {
-        return None;
+    match stop_service(scm, Owner::Own, tunnel, TUNNEL_WAIT_MS) {
+        0 => {}
+        e => return Err(e), // laeuft noch: nie nur zum Loeschen vormerken
     }
-    Some(String::from_utf16_lossy(rest.get(..end).unwrap_or(&[])))
+    crate::scm::delete_service(&scm.service(&svc_name(Owner::Own, tunnel), SERVICE_DELETE)?)?;
+    for _ in 0..100 {
+        if missing() {
+            return Ok(());
+        }
+        // SAFETY: einfacher Systemaufruf.
+        unsafe { windows_sys::Win32::System::Threading::Sleep(100) };
+    }
+    Err(ERROR_TIMEOUT)
 }
 
 /// `UninstallTunnelService`: stoppen, deinstallieren, Verschwinden abwarten.

@@ -1,0 +1,153 @@
+//! Laufzeitkopien der mitgelieferten WireGuard-Bestandteile. Das Paket legt die drei Dateien in den Programmordner;
+//! laufen duerfen nur Kopien unter \runtime\<Kennung>\. So ersetzt ein Update nie eine Datei, die ein Tunnel gerade
+//! benutzt, und braucht keinen Neustart.
+#![cfg(windows)]
+#![deny(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects
+)]
+
+use crate::crypto::cng::{sha256, sha256_file};
+use crate::store::acl::create_secure_dir;
+use crate::store::files::file_exists;
+use crate::store::paths::Paths;
+use crate::win::{last_error, wide};
+use std::os::windows::fs::MetadataExt;
+use windows_sys::Win32::Foundation::{ERROR_CRC, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CopyFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
+
+/// Startprogramm der eigenen Tunneldienste.
+pub const HOST: &str = "wgas-tunnel.exe";
+/// Alles, was ein Tunnel zum Laufen braucht.
+pub const FILES: [&str; 3] = [HOST, "tunnel.dll", "wireguard.dll"];
+/// Nur Administratoren und SYSTEM schreiben, Benutzer lesen (wie im Programmordner).
+const SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+
+fn code(e: &std::io::Error) -> u32 {
+    e.raw_os_error().and_then(|c| u32::try_from(c).ok()).unwrap_or(ERROR_GEN_FAILURE)
+}
+
+/// Kennung der drei Dateien in `dir`: Programmversion und Anfang der gemeinsamen SHA-256.
+pub fn id(dir: &str) -> Result<String, u32> {
+    let mut all = String::new();
+    for f in FILES {
+        all.push_str(&sha256_file(&format!(r"{dir}\{f}")).ok_or(ERROR_FILE_NOT_FOUND)?);
+    }
+    let sum = sha256(all.as_bytes()).ok_or(ERROR_GEN_FAILURE)?;
+    Ok(format!("{}-{}", crate::VERSION, sum.get(..8).unwrap_or(&sum)))
+}
+
+/// Gleiches WireGuard in beiden Ordnern (`tunnel.dll`, `wireguard.dll`)? Dann laeuft ein Tunnel ungestoert weiter.
+pub fn same_wireguard(old_dir: &str, new_dir: &str) -> bool {
+    FILES.iter().filter(|f| **f != HOST).all(|f| {
+        let sum = |dir: &str| sha256_file(&format!(r"{dir}\{f}"));
+        sum(old_dir).is_some_and(|s| Some(s) == sum(new_dir))
+    })
+}
+
+fn runtime_dir(p: &Paths) -> String {
+    format!(r"{}\runtime", p.prog_dir)
+}
+
+/// Kopie der Dateien aus dem Programmordner bereitstellen; Ergebnis: voller Pfad des Startprogramms.
+pub fn deploy(p: &Paths) -> Result<String, u32> {
+    let dir = runtime_dir(p);
+    create_secure_dir(&dir, SDDL)?;
+    deploy_in(&p.prog_dir, &dir)
+}
+
+/// Wie `deploy`, mit vorhandenem Zielordner. Erst nach vollstaendiger, geprueter Kopie erscheint der Ordner unter
+/// seinem Namen; ein Abbruch hinterlaesst nur einen Zwischenstand, den der naechste Lauf entfernt.
+pub fn deploy_in(src: &str, runtime: &str) -> Result<String, u32> {
+    let id_src = id(src)?;
+    let target = format!(r"{runtime}\{id_src}");
+    let host = format!(r"{target}\{HOST}");
+    if id(&target).as_ref() == Ok(&id_src) {
+        return Ok(host);
+    }
+    let tmp = format!(r"{runtime}\.{id_src}.tmp");
+    remove(&tmp)?;
+    std::fs::create_dir(&tmp).map_err(|e| code(&e))?;
+    let copied = copy_all(src, &tmp).and_then(|()| if id(&tmp)? == id_src { Ok(()) } else { Err(ERROR_CRC) });
+    let done = copied.and_then(|()| remove(&target)).and_then(|()| {
+        let (from, to) = (wide(&tmp), wide(&target));
+        // SAFETY: Pfade nullterminiert.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
+            Ok(())
+        } else {
+            Err(last_error())
+        }
+    });
+    if done.is_err() {
+        let _ = remove(&tmp);
+    }
+    done.map(|()| host)
+}
+
+fn copy_all(src: &str, dst: &str) -> Result<(), u32> {
+    for f in FILES {
+        let (from, to) = (wide(&format!(r"{src}\{f}")), wide(&format!(r"{dst}\{f}")));
+        // SAFETY: Pfade nullterminiert.
+        if unsafe { CopyFileW(from.as_ptr(), to.as_ptr(), 1) } == 0 {
+            return Err(last_error());
+        }
+    }
+    Ok(())
+}
+
+/// Einen Ordner mit unseren drei Dateien entfernen; fehlt er, ist das kein Fehler. Das Startprogramm zuerst: laeuft es
+/// noch, scheitert schon das, und der Ordner bleibt vollstaendig.
+fn remove(dir: &str) -> Result<(), u32> {
+    let gone = |r: std::io::Result<()>| match r {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(code(&e)),
+        _ => Ok(()),
+    };
+    for f in FILES {
+        gone(std::fs::remove_file(format!(r"{dir}\{f}")))?;
+    }
+    gone(std::fs::remove_dir(dir))
+}
+
+/// Unterordner (keine Umleitungen).
+fn folders(runtime: &str) -> Vec<String> {
+    let entries = std::fs::read_dir(runtime).into_iter().flatten().flatten();
+    entries
+        .filter(|e| {
+            e.metadata().is_ok_and(|m| {
+                m.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                    == FILE_ATTRIBUTE_DIRECTORY
+            })
+        })
+        .filter_map(|e| e.file_name().into_string().ok())
+        .map(|n| format!(r"{runtime}\{n}"))
+        .collect()
+}
+
+/// Alle vorhandenen Startprogramme (Freigabe im Leckschutz): waehrend eines Updates koennen es mehrere sein.
+pub fn hosts(p: &Paths) -> Vec<String> {
+    hosts_in(&runtime_dir(p))
+}
+
+pub fn hosts_in(runtime: &str) -> Vec<String> {
+    folders(runtime).into_iter().map(|d| format!(r"{d}\{HOST}")).filter(|h| file_exists(h)).collect()
+}
+
+/// Kopien entfernen, auf die kein Dienst mehr zeigt (`used`: Startprogramme aller eigenen Dienste). Was noch laeuft,
+/// bleibt bis zum naechsten Mal.
+pub fn clean_unused(p: &Paths, used: &[String]) {
+    clean_unused_in(&runtime_dir(p), used);
+}
+
+pub fn clean_unused_in(runtime: &str, used: &[String]) {
+    for dir in folders(runtime) {
+        let host = format!(r"{dir}\{HOST}");
+        if !used.iter().any(|u| u.eq_ignore_ascii_case(&host)) {
+            let _ = remove(&dir);
+        }
+    }
+}

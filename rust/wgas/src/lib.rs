@@ -23,6 +23,8 @@ pub mod pipe;
 #[cfg(windows)]
 pub mod process;
 #[cfg(windows)]
+pub mod runtime;
+#[cfg(windows)]
 pub mod scm;
 #[cfg(windows)]
 pub mod service;

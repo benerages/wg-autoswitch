@@ -40,7 +40,10 @@ try {
     Check 'fremde Datei abgewiesen' ($p.ExitCode -eq 87) "Exitcode $($p.ExitCode)"
 
     # --- Dienst unter eigenem Namen; die Gegenstelle laeuft auf demselben Rechner
-    $local = (Get-NetIPConfiguration | Where-Object IPv4DefaultGateway | Select-Object -First 1).IPv4Address.IPAddress
+    # eigene Adresse im Netz des Rechners (verbindet nur, sendet nichts)
+    $udp = [Net.Sockets.UdpClient]::new('192.0.2.1', 9)
+    $local = $udp.Client.LocalEndPoint.Address.ToString()
+    $udp.Dispose()
     $works = $null
     foreach ($endpoint in '127.0.0.1', $local) {
         $nr = if ($endpoint -eq '127.0.0.1') { 1 } else { 2 }

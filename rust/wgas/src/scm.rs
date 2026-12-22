@@ -387,9 +387,9 @@ use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CreateServiceW, DeleteService, SC_ACTION, SC_ACTION_RESTART,
     SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
     SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONFIG_SERVICE_SID_INFO,
-    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
-    SERVICE_NO_CHANGE, SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_SID_INFO, SERVICE_SID_TYPE_UNRESTRICTED,
-    SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE, SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_SID_INFO,
+    SERVICE_SID_TYPE_UNRESTRICTED, SERVICE_WIN32_OWN_PROCESS,
 };
 
 /// BOOL-Ergebnis einer Windows-Funktion; direkt nach dem Aufruf auswerten.
@@ -475,6 +475,65 @@ pub fn create_auto_service(scm: &Scm, name: &str, display: &str, cmd: &str) -> R
         )
     };
     if h.is_null() { Err(last_error()) } else { Ok(Scm(h)) }
+}
+
+/// Neuer Tunneldienst: Konto LocalSystem, Start von Hand, haengt von Nsi und TcpIp ab, SID-Typ unrestricted (von
+/// WireGuard verlangt). Keine Liste noetiger Privilegien: tunnel.dll gibt ihre Rechte nach dem Aufbau selbst ab.
+pub fn create_tunnel_service(scm: &Scm, tunnel: &str, cmd: &str) -> Result<Scm, u32> {
+    let name = wide(&svc_name(Owner::Own, tunnel));
+    let (display, cmd) = (wide(&format!("WG-AutoSwitch tunnel: {tunnel}")), wide(cmd));
+    let depends: Vec<u16> = "Nsi\0TcpIp\0\0".encode_utf16().collect();
+    let null = std::ptr::null();
+    // SAFETY: Texte nullterminiert, depends doppelt; null = Standard (LocalSystem).
+    let h = unsafe {
+        CreateServiceW(
+            scm.raw(),
+            name.as_ptr(),
+            display.as_ptr(),
+            SERVICE_ALL_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_DEMAND_START,
+            SERVICE_ERROR_NORMAL,
+            cmd.as_ptr(),
+            null,
+            std::ptr::null_mut(),
+            depends.as_ptr(),
+            null,
+            null,
+        )
+    };
+    if h.is_null() {
+        return Err(last_error());
+    }
+    let svc = Scm(h);
+    if let Err(e) = set_unrestricted_sid(&svc) {
+        let _ = delete_service(&svc);
+        return Err(e);
+    }
+    Ok(svc)
+}
+
+/// Nur die Befehlszeile eines Dienstes aendern (gilt ab dem naechsten Start).
+pub fn set_command(svc: &Scm, cmd: &str) -> Result<(), u32> {
+    let cmd = wide(cmd);
+    let null = std::ptr::null();
+    let keep = SERVICE_NO_CHANGE;
+    // SAFETY: cmd nullterminiert, null = unveraendert.
+    check(unsafe {
+        ChangeServiceConfigW(
+            svc.raw(),
+            keep,
+            keep,
+            keep,
+            cmd.as_ptr(),
+            null,
+            std::ptr::null_mut(),
+            null,
+            null,
+            null,
+            null,
+        )
+    })
 }
 
 /// Bestehenden Dienst auf Programm, Startart und Anzeigenamen bringen.
