@@ -332,10 +332,14 @@ pub fn create_own_service(scm: &Scm, p: &Paths, tunnel: &str, sid: Option<&str>)
 
 /// Eigenen Dienst auf die aktuelle Laufzeitkopie zeigen lassen (gilt ab dem naechsten Start).
 pub fn set_own_command(scm: &Scm, p: &Paths, tunnel: &str) -> Result<(), u32> {
+    set_own_host(scm, p, tunnel, &crate::runtime::deploy(p)?)
+}
+
+/// Wie `set_own_command`, mit diesem Startprogramm.
+pub fn set_own_host(scm: &Scm, p: &Paths, tunnel: &str, host: &str) -> Result<(), u32> {
     let conf = tunnel_file_path(p, tunnel, true).ok_or(ERROR_FILENAME_EXCED_RANGE)?;
-    let host = crate::runtime::deploy(p)?;
     let svc = scm.service(&svc_name(Owner::Own, tunnel), SERVICE_CHANGE_CONFIG)?;
-    crate::scm::set_command(&svc, &own_command(&host, &conf))
+    crate::scm::set_command(&svc, &own_command(host, &conf))
 }
 
 /// Eigenen Tunneldienst anhalten und loeschen; wartet, bis er wirklich weg ist. Fehlt er, ist das kein Fehler.

@@ -18,7 +18,7 @@ use crate::store::files::file_exists;
 use crate::store::paths::Paths;
 use crate::tunnels::{
     DPAPI_SUFFIX, Existing, create_own_service, delete_own_service, delete_tunnel_service, existing, own_host,
-    read_tunnel_config, reinstall_app_service, service_conf_path, set_own_command, tunnel_file_path,
+    read_tunnel_config, reinstall_app_service, service_conf_path, set_own_command, set_own_host, tunnel_file_path,
     tunnel_stem_from_file,
 };
 use crate::wfp::{Firewall, tunnel_hosts};
@@ -120,13 +120,56 @@ fn app_services(p: &Paths, scm: &Scm, encrypted: bool) -> Vec<String> {
     enum_tunnels(Some(scm), None).0.into_iter().map(|k| k.name).filter(|n| ours(n)).collect()
 }
 
-/// Laufender Tunnel, den dieses `install` umstellen wird: dann braucht es die Sperre.
-pub fn running_app_tunnel(p: &Paths, scm: &Scm) -> Option<String> {
-    app_services(p, scm, false).into_iter().find(|n| is_running(query_service(scm, Owner::App, n)))
+/// Laufender Tunnel, den dieses `install` unterbrechen wird (Uebernahme oder neues WireGuard in `host`): dann braucht es
+/// die Sperre.
+pub fn running_to_switch(p: &Paths, scm: &Scm, host: &str) -> Option<String> {
+    let app = app_services(p, scm, false).into_iter().find(|n| is_running(query_service(scm, Owner::App, n)));
+    app.or_else(|| own_tunnels(scm).into_iter().find(|n| needs_restart(scm, n, host)))
+}
+
+fn own_tunnels(scm: &Scm) -> Vec<String> {
+    enum_tunnels(Some(scm), None).0.into_iter().filter(|k| k.owner == Owner::Own).map(|k| k.name).collect()
+}
+
+fn folder(host: &str) -> &str {
+    host.rsplit_once('\\').map_or("", |(dir, _)| dir)
+}
+
+/// Laeuft der eigene Tunnel mit einem anderen WireGuard als dem neben `host`? Ist nur das Startprogramm neu, laeuft er
+/// ungestoert weiter und wechselt beim naechsten Start.
+fn needs_restart(scm: &Scm, name: &str, host: &str) -> bool {
+    is_running(query_service(scm, Owner::Own, name))
+        && own_host(scm, name).is_some_and(|old| !runtime::same_wireguard(folder(&old), folder(host)))
+}
+
+/// Eigenen Dienst auf `host` stellen; braucht der laufende Tunnel ein neues WireGuard, wechselt er sofort. Startet er
+/// damit nicht, zurueck zum bisherigen.
+fn move_to(p: &Paths, scm: &Scm, name: &str, host: &str, guard: &InstallGuard) -> Result<(), (&'static str, u32)> {
+    let Some(old) = own_host(scm, name).filter(|o| !o.eq_ignore_ascii_case(host)) else { return Ok(()) };
+    let restart = needs_restart(scm, name, host);
+    set_own_host(scm, p, name, host).map_err(|e| (CREATE, e))?;
+    if !restart {
+        return Ok(());
+    }
+    let done = match stop_service(scm, Owner::Own, name, crate::scm::TUNNEL_WAIT_MS) {
+        0 => match start_tunnel(scm, name) {
+            0 => Ok(()),
+            e => Err((START, e)),
+        },
+        e => Err((STOP, e)),
+    };
+    if done.is_err() {
+        let _ = stop_service(scm, Owner::Own, name, crate::scm::TUNNEL_WAIT_MS);
+        let _ = set_own_host(scm, p, name, &old);
+        let _ = start_tunnel(scm, name);
+    }
+    guard.refresh(name);
+    done
 }
 
 /// Alle Tunnel auf eigene Dienste bringen. Fehler betreffen nur den einzelnen Tunnel und erscheinen als Warnung.
-pub fn run(p: &Paths, scm: &Scm, sid: &str, guard: &InstallGuard) {
+/// `host`: Startprogramm der aktuellen Laufzeitkopie.
+pub fn run(p: &Paths, scm: &Scm, sid: &str, host: &str, guard: &InstallGuard) {
     let mut real = Real { p, scm, sid };
     for name in app_services(p, scm, true) {
         if !tunnel_file_path(p, &name, true).is_some_and(|f| file_exists(&f)) {
@@ -151,14 +194,14 @@ pub fn run(p: &Paths, scm: &Scm, sid: &str, guard: &InstallGuard) {
     }
     add_missing(p, scm, sid);
     let mut used = Vec::new();
-    for k in enum_tunnels(Some(scm), None).0.iter().filter(|k| k.owner == Owner::Own) {
-        if let Err(e) = set_own_command(scm, p, &k.name) {
+    for name in own_tunnels(scm) {
+        if let Err((step, e)) = move_to(p, scm, &name, host, guard) {
             warn(&cfmt(
                 t("WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"),
-                &[Arg::S(&format!("{} «{}»", t(CREATE), k.name)), Arg::U(e.into())],
+                &[Arg::S(&format!("{} «{name}»", t(step))), Arg::U(e.into())],
             ));
         }
-        match own_host(scm, &k.name) {
+        match own_host(scm, &name) {
             Some(h) => used.push(h),
             None => return, // unbekannt, was noch gebraucht wird: nichts aufraeumen
         }

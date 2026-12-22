@@ -92,6 +92,34 @@ pub fn deploy(p: &Paths) -> Result<String, u32> {
     Err(ERROR_ACCESS_DENIED)
 }
 
+/// WireGuards Treiber aus Windows entfernen (Deinstallation, nachdem die eigenen Dienste weg sind). Er bleibt, solange die
+/// WireGuard-App installiert ist oder ein anderes Programm einen Adapter benutzt.
+pub fn delete_driver(p: &Paths) {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    let dll = format!(r"{}\wireguard.dll", p.prog_dir);
+    if file_exists(&p.wg_exe) || !is_secure_object(&p.prog_dir) || !is_secure_object(&dll) {
+        return;
+    }
+    let dll = wide(&dll);
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    // SAFETY: voller, gepruefter Pfad; WireGuardDeleteDriver ist "BOOL WINAPI (VOID)" (wireguard.h). Ein Fehler heisst: noch
+    // in Benutzung oder nicht vorhanden.
+    unsafe {
+        let lib = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), flags);
+        if lib.is_null() {
+            return;
+        }
+        if let Some(f) = GetProcAddress(lib, c"WireGuardDeleteDriver".as_ptr().cast()) {
+            let f: unsafe extern "system" fn() -> i32 = std::mem::transmute(f);
+            f();
+        }
+        FreeLibrary(lib);
+    }
+}
+
 /// Alle Kopien entfernen (Deinstallation, nachdem die Dienste weg sind).
 pub fn remove_all(p: &Paths) -> Result<(), u32> {
     clean_unused(p, &[]);

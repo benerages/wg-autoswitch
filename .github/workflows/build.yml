@@ -257,7 +257,7 @@ jobs:
             $bin = "build/$arch"
             $dir = "dist/wg-autoswitch-$version-$arch"
             New-Item -ItemType Directory -Force $dir | Out-Null
-            Copy-Item "$bin/wgas.exe", "$bin/wgas-gui.exe", INSTALLATION.txt, README.md, PRIVACY.md, CODE_SIGNING.md, config.example.ini $dir
+            Copy-Item "$bin/wgas.exe", "$bin/wgas-gui.exe", "$bin/wgas-tunnel.exe", "$bin/tunnel.dll", "$bin/wireguard.dll", "$bin/LICENSES-WireGuard.txt", INSTALLATION.txt, README.md, PRIVACY.md, CODE_SIGNING.md, config.example.ini $dir
             # Die README verweist auf PRIVACY.md, CODE_SIGNING.md und docs/*.md (ohne Bilder): mitliefern, damit die Verweise im ZIP stimmen
             New-Item -ItemType Directory -Force "$dir/docs" | Out-Null
             Copy-Item docs/*.md "$dir/docs"
@@ -279,6 +279,8 @@ jobs:
       # Nur fuer die Tests, nie in dist/ bzw. im Artefakt "packages" (dist/ und SHA256SUMS.txt sind hier schon
       # fertig, bevor es den Wegwerfschluessel gibt):
       #  * test-msi/upgrade-<arch>.msi: die Release-Programme als Paket mit Version+1 (Upgrade-Tests);
+      #  * test-msi/tunnel-<arch>/: Version+1 mit anderem Startprogramm, Version+2 dazu mit anderer tunnel.dll (je ein
+      #    angehaengtes Byte) - Updates bei laufendem Tunnel;
       #  * test-msi/inapp-<arch>/: Programme mit einem Wegwerf-Release-Schluessel (build.cmd mit
       #    WGAS_TEST_KEY_DIR -> build/test-<arch>), base.msi in Version V und update/ mit dem Paket V+1,
       #    SHA256SUMS.txt und der Signatur mit dem Wegwerfschluessel - fuer ein echtes "wgas update".
@@ -316,6 +318,13 @@ jobs:
           }
           foreach ($arch in 'arm64', 'x64') {
             Build-Msi $arch $next "build/$arch" "test-msi/upgrade-$arch.msi"
+            $dir = "test-msi/tunnel-$arch"
+            New-Item -ItemType Directory -Force $dir, "build/changed-$arch" | Out-Null
+            foreach ($f in 'wgas.exe', 'wgas-gui.exe', 'wgas-tunnel.exe', 'tunnel.dll', 'wireguard.dll', 'LICENSES-WireGuard.txt') { Copy-Item "build/$arch/$f" "build/changed-$arch" }
+            Add-Content -AsByteStream "build/changed-$arch/wgas-tunnel.exe" ([byte] 0)
+            Build-Msi $arch $next "build/changed-$arch" "$dir/host.msi"
+            Add-Content -AsByteStream "build/changed-$arch/tunnel.dll" ([byte] 0)
+            Build-Msi $arch "$($v.Major).$($v.Minor).$($v.Build + 2)" "build/changed-$arch" "$dir/wireguard.msi"
             $dir = "test-msi/inapp-$arch"
             New-Item -ItemType Directory -Force "$dir/update" | Out-Null
             Build-Msi $arch $msiVersion "build/test-$arch" "$dir/base.msi"
@@ -354,6 +363,12 @@ jobs:
         shell: pwsh
         timeout-minutes: 20
         run: ./tests/compat/Test-Upgrade.ps1 -Arch x64 -DistDir dist -LogDir msi-logs
+
+      # Paket mit eigenen Tunneln: Updates bei laufendem Tunnel, Abbruch, Deinstallation, Neuinstallation.
+      - name: Test package with tunnels (x64)
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./tests/tunnel/Test-Package.ps1 -Arch x64 -DistDir dist -TestMsiDir test-msi -Peer build/peer/x64/peer.exe -LogDir msi-logs
 
       # Tunnel von 2.0.0 (WireGuard-App) uebernehmen. Zuletzt: Der Test deinstalliert die WireGuard-App.
       - name: Test take-over (x64)
@@ -460,6 +475,11 @@ jobs:
         shell: pwsh
         timeout-minutes: 15
         run: ./tests/tunnel/Test-Own.ps1 -BinDir tunnel-host/arm64 -Peer tunnel-host/peer/arm64/peer.exe
+
+      - name: Test package with tunnels (ARM64)
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./tests/tunnel/Test-Package.ps1 -Arch arm64 -DistDir dist -TestMsiDir test-msi -Peer tunnel-host/peer/arm64/peer.exe -LogDir msi-logs
 
       - name: Test MSI install (ARM64)
         shell: pwsh

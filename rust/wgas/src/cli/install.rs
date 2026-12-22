@@ -144,18 +144,13 @@ fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>) -> Option<Done> {
     let (cfg_secure, mut had_fail) = prepare_data(p, &sid)?;
 
     // Eigene Tunneldienste laufen aus einer Kopie der mitgelieferten Dateien; ohne sie bleibt alles, wie es ist
-    let ready = takeover::needed(p, scm)
-        && match crate::runtime::deploy(p) {
-            Ok(_) => true,
-            Err(e) => {
-                warn_failed(t("WireGuard-Bestandteile bereitstellen"), e);
-                false
-            }
-        };
+    let host = takeover::needed(p, scm)
+        .then(|| crate::runtime::deploy(p))
+        .and_then(|r| r.map_err(|e| warn_failed(t("WireGuard-Bestandteile bereitstellen"), e)).ok());
     // Der Dienst steht und kann nicht sperren: das uebernimmt dieses Programm, solange ein laufender Tunnel wechselt
     let mode = config_is_secure(p).and_then(|()| crate::config::load_config(&p.cfg));
     let mode = mode.map_or(LeakMode::SWITCHING, |c| c.leak_mode);
-    let guard = match takeover::running_app_tunnel(p, scm).filter(|_| ready) {
+    let guard = match host.as_ref().and_then(|h| takeover::running_to_switch(p, scm, h)) {
         Some(name) => InstallGuard::hold(mode, p, &name),
         None => InstallGuard::default(),
     };
@@ -165,8 +160,8 @@ fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>) -> Option<Done> {
             "WARNUNG: Nicht alle Tunnel wurden auf verschlüsselte Speicherung umgestellt; die betroffenen Dateien und Dienste sind unverändert.\n",
         ));
     }
-    if ready {
-        takeover::run(p, scm, &sid, &guard);
+    if let Some(h) = &host {
+        takeover::run(p, scm, &sid, h, &guard);
     }
     let guard = guard.switched();
     prepare_all_tunnels(p, Some(&sid)); // meldet Probleme selbst als Warnung

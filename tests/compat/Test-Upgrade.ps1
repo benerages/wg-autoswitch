@@ -53,12 +53,13 @@ function Wgas([string] $exe, [string[]] $argv) {
     $out = & $exe --silent @argv 2>&1 | Out-String
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out }
 }
-function Tunnel([string] $name) { "$((Get-Service "WireGuardTunnel`$$name" -ErrorAction SilentlyContinue).Status)" }
+function Get-Tunnels([string] $name) { Get-Service "WgAutoSwitchTunnel`$$name", "WireGuardTunnel`$$name" -ErrorAction SilentlyContinue }
+function Tunnel([string] $name) { "$((Get-Tunnels $name | Select-Object -First 1).Status)" }
 function Stop-Gui { Get-Process wgas-gui -ErrorAction SilentlyContinue | Stop-Process -Force }
-# Was ein Upgrade nie veraendern darf
+# Was ein Upgrade nie veraendern darf. Tunneldienste: das neue Paket stellt sie auf eigene um, Name und Startart bleiben.
 function Get-UserData {
     $tun = Get-ChildItem "$data\tunnels" -File -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { "$($_.Name) $((Get-FileHash $_.FullName).Hash)" }
-    $svc = Get-Service 'WireGuardTunnel$*' -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.StartType)" }
+    $svc = Get-Tunnels '*' | ForEach-Object { "Tunnel $(($_.Name -split '\$')[1]) $($_.StartType)" } | Sort-Object
     $reg = Get-ItemProperty 'HKLM:\SOFTWARE\WgAutoSwitch' -ErrorAction SilentlyContinue
     @("config.ini $((Get-FileHash "$data\config.ini").Hash)") + $tun + $svc + "Fail-safe $($reg.FailsafeTunnel)"
 }
@@ -121,6 +122,7 @@ foreach ($v in $Versions) {
         $r = Wgas $client @('resume')
         Assert ($r.Code -eq 0) "${id}: alter Client: resume" $r.Out
         if ($hasWg) {
+            Assert (-not (Get-Service 'WireGuardTunnel$wgas-up-*' -ErrorAction SilentlyContinue)) "${id}: Tunnel laufen ohne die WireGuard-App"
             Assert (Wait-Until { (Tunnel $a) -eq 'Running' } 60) "${id}: neuer Dienst schaltet den Standardtunnel"
             $r = Wgas $client @('connect', $b)
             Assert ($r.Code -eq 0 -and (Tunnel $b) -eq 'Running' -and (Tunnel $a) -eq 'Stopped') "${id}: alter Client: connect" $r.Out
@@ -130,7 +132,7 @@ foreach ($v in $Versions) {
         Copy-Item $exe "$tmp\neu.exe" -Force
         Invoke-Msi '/x' $new "up-$v-$way-remove.log"
         $r = Wgas "$tmp\neu.exe" @('uninstall', '/purge')
-        Assert ($r.Code -eq 0 -and -not (Test-Path $data) -and -not (Get-Service 'WireGuardTunnel$wgas-up-*' -ErrorAction SilentlyContinue)) "${id}: alles entfernt" $r.Out
+        Assert ($r.Code -eq 0 -and -not (Test-Path $data) -and -not (Get-Tunnels 'wgas-up-*')) "${id}: alles entfernt" $r.Out
         Remove-Item $prog -Recurse -Force -ErrorAction SilentlyContinue   # *.old des nachgestellten Updates
     }
 }
