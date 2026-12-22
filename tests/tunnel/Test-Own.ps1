@@ -43,8 +43,9 @@ function Test-Reachable([string] $ip) {
 function Get-Wfp([string] $what, [string] $xpath) {
     $file = "$work\wfp-$what.xml"
     Remove-Item $file -ErrorAction SilentlyContinue
-    $more = if ($what -eq 'filters') { @('verbose=on') } else { @() }
-    $null = & netsh.exe wfp show $what "file=$file" @more
+    [string[]] $more = if ($what -eq 'filters') { 'verbose=on' }
+    $out = & netsh.exe wfp show $what "file=$file" @more
+    if (-not (Test-Path $file)) { throw "netsh wfp show ${what}: $out" }
     $x = [xml]::new()
     $x.Load($file)
     $x.SelectNodes($xpath)
@@ -92,10 +93,10 @@ try {
     $watchdog = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', "Start-Sleep 150; & '$wgas' --silent uninstall /purge" -PassThru -WindowStyle Hidden
     try {
         $outside = ([Net.Dns]::GetHostAddresses('github.com') | Where-Object AddressFamily -eq 'InterNetwork' | Select-Object -First 1).ToString()
+        Check 'Ziel vorher erreichbar' (Test-Reachable $outside)
         # Tunnel ins Leere: sein Verbindungsaufbau verlaesst den Rechner (Gegenstellen auf demselben Rechner sind immer frei)
         Set-Content -Encoding ascii "$work\wgas-ci-x.conf" ($a.Conf -replace 'Endpoint = \S+', 'Endpoint = 192.0.2.1:51820' -replace '10\.215\.11\.', '10.215.19.')
         $null = Run 'import x' 0 @('import', "$work\wgas-ci-x.conf")
-        Check 'Ziel vorher erreichbar' (Test-Reachable $outside)
         $null = Run 'setconfig streng' 0 @('setconfig', "$work\strict.ini")
         $null = Run 'connect a (streng)' 0 @('connect', 'wgas-ci-a')
         Check 'Sperre aktiv, Verkehr nur durch den Tunnel' ((Wait-Until { Test-Traffic $a.Address }) -and -not (Test-Reachable $outside))
