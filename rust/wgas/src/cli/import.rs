@@ -17,29 +17,27 @@ use super::setconfig::commit_config;
 use crate::cfmt::{Arg, cfmt};
 use crate::config::load_config;
 use crate::i18n::t;
-use crate::scm::{Scm, TState, TUNNEL_WAIT_MS, query_tunnel, stop_tunnel};
+use crate::scm::{Scm, TState, query_tunnel};
 use crate::store::acl::{SDDL_ADMIN_DIR, admin_sddl, config_is_secure, create_secure_dir, service_sid};
 use crate::store::files::read_small_file;
 use crate::store::paths::Paths;
 use crate::store::registry::failsafe_read;
 use crate::tunnelconf::{Issue, check};
 use crate::tunnels::{
-    DPAPI_SUFFIX, MAX_TUNNEL_FILE_BYTES, PLAIN_SUFFIX, install_tunnel_tx, prepare_tunnel_service, remove_tunnel,
-    run_wireguard, tunnel_file_path, tunnel_service_conf_path, wait_service_exists,
+    DPAPI_SUFFIX, Existing, MAX_TUNNEL_FILE_BYTES, PLAIN_SUFFIX, create_own_service, existing, install_tunnel_tx,
+    prepare_tunnel_service, remove_tunnel, set_own_command, tunnel_file_path,
 };
 use crate::win::{Handle, last_error, wide};
 use wgas_core::backup::K_MAX_TUNNEL_BYTES;
 use wgas_core::config::add_tunnel;
 use wgas_core::types::K_MAX_TUNNELS;
 use wgas_core::validate::{is_valid_tunnel_name, str_ieq};
-use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST, GENERIC_READ,
-};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_READ};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, GetFileInformationByHandle, GetFileSizeEx, OPEN_EXISTING, ReadFile,
 };
-use windows_sys::Win32::System::Services::SC_MANAGER_CONNECT;
+use windows_sys::Win32::System::Services::{SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE};
 
 fn w16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -169,31 +167,20 @@ pub(super) fn same_file(a: &str, b: &str) -> bool {
 }
 
 /// `InstallFromStoredFile`: Quelle IST die gespeicherte Datei - nur den Dienst (neu) einrichten. Nutzt ein
-/// vorhandener Dienst gleichen Namens eine andere Datei, wird er transaktional umgestellt.
-fn install_from_stored_file(p: &Paths, scm: &Scm, stem: &str, stored: &str, plain: &[u8], sid: Option<&str>) -> bool {
-    let before = query_tunnel(scm, stem);
-    if before == TState::Error {
-        print_error(stem, ERROR_ACCESS_DENIED);
-        return false;
-    }
-    if before != TState::Missing {
-        let same = tunnel_service_conf_path(scm, stem).is_some_and(|conf| same_file(&conf, stored));
-        if !same {
-            return install_tunnel_tx(p, scm, stem, plain, sid, false).is_some();
-        }
-    } else {
-        let rc = run_wireguard(p, "/installtunnelservice", stored);
-        if rc != 0 || !wait_service_exists(scm, stem, true) {
-            print_error("wireguard.exe /installtunnelservice", if rc != 0 { rc } else { ERROR_SERVICE_DOES_NOT_EXIST });
+/// Dienst der WireGuard-App unsere Datei, wird er transaktional umgestellt.
+fn install_from_stored_file(p: &Paths, scm: &Scm, stem: &str, plain: &[u8], sid: Option<&str>) -> bool {
+    let ready = match existing(scm, p, stem) {
+        Existing::Unknown => {
+            print_error(stem, ERROR_ACCESS_DENIED);
             return false;
         }
-        let se = stop_tunnel(scm, stem, TUNNEL_WAIT_MS); // ab jetzt entscheidet WG-AutoSwitch
-        if se != 0 {
-            warn(&cfmt(
-                t("WARNUNG: %ls fehlgeschlagen (Fehler %lu).\n"),
-                &[Arg::S(t("Tunnel anhalten")), Arg::U(se.into())],
-            ));
-        }
+        Existing::Ours => return install_tunnel_tx(p, scm, stem, plain, sid, false).is_some(),
+        Existing::Own => set_own_command(scm, p, stem),
+        Existing::None | Existing::Foreign => create_own_service(scm, p, stem, sid),
+    };
+    if let Err(e) = ready {
+        print_error(t("Tunnel-Dienst anlegen"), e);
+        return false;
     }
     if !prepare_tunnel_service(scm, stem, sid) {
         warn(&cfmt(
@@ -247,8 +234,8 @@ pub fn import(ctx: &Ctx, files: &[String]) -> i32 {
         return 1;
     }
     let p = &ctx.paths;
-    if !file_exists(&p.wg_exe) {
-        print_error(t("WireGuard für Windows nicht installiert"), ERROR_FILE_NOT_FOUND);
+    if let Err(e) = crate::runtime::source(p) {
+        print_error(t("WireGuard-Bestandteile bereitstellen"), e);
         return 1;
     }
     let sid = service_sid();
@@ -259,7 +246,7 @@ pub fn import(ctx: &Ctx, files: &[String]) -> i32 {
         print_error(t("Dateirechte setzen"), e);
         return 1;
     }
-    let Some(scm) = Scm::open(SC_MANAGER_CONNECT) else {
+    let Some(scm) = Scm::open(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE) else {
         print_error(t("Dienststeuerung öffnen"), last_error());
         return 1;
     };
@@ -288,11 +275,12 @@ pub fn import(ctx: &Ctx, files: &[String]) -> i32 {
             continue;
         };
         let body = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf); // UTF-8-BOM
-        let stored = if is_dpapi { tunnel_file_path(p, stem, true).filter(|s| same_file(src, s)) } else { None };
+        let stored = is_dpapi && tunnel_file_path(p, stem, true).is_some_and(|s| same_file(src, &s));
         // Verschluesselt und transaktional - ein Fehler laesst den bisherigen Tunnel unangetastet.
-        let ok = match &stored {
-            Some(s) => install_from_stored_file(p, &scm, stem, s, body, sid),
-            None => install_tunnel_tx(p, &scm, stem, body, sid, false).is_some(),
+        let ok = if stored {
+            install_from_stored_file(p, &scm, stem, body, sid)
+        } else {
+            install_tunnel_tx(p, &scm, stem, body, sid, false).is_some()
         };
         crate::win::secure_zero(&mut buf);
         if !ok {
@@ -375,6 +363,12 @@ pub fn remove(ctx: &Ctx, name: &str, force: bool) -> i32 {
         print_error(t("Dienststeuerung öffnen"), last_error());
         return 1;
     };
+    if existing(&scm, p, name) == Existing::Foreign
+        && ![true, false].iter().any(|&d| tunnel_file_path(p, name, d).is_some_and(|f| file_exists(&f)))
+    {
+        err(&cfmt(t("Fehler: «%ls» wurde in der WireGuard-App angelegt. Bitte dort entfernen.\n"), &[Arg::S(name)]));
+        return 1;
+    }
     let removed = remove_tunnel(p, &scm, name); // Dateien erst nach erfolgreicher Deinstallation
     drop(scm);
     if !removed {

@@ -121,6 +121,32 @@ jobs:
             build/fuzz/oom-*
           if-no-files-found: ignore
 
+      - name: Test WireGuard version check
+        shell: pwsh
+        run: ./packaging/wireguard/Test-CheckVersions.ps1
+
+      # WireGuard-Bestandteile des Pakets aus festen Quellen (packaging/wireguard/versions.json). Bewusst ohne
+      # Zwischenspeicher: ein Cache koennte ein fremdes Zwischenergebnis ins Release bringen.
+      - name: Build WireGuard runtime
+        shell: pwsh
+        run: |
+          ./packaging/wireguard/Build-Runtime.ps1 -OutDir build/wireguard -WorkDir "$env:RUNNER_TEMP/wgas-runtime"
+          "WGAS_REQUIRE_RUNTIME=1" >> $env:GITHUB_ENV
+
+      # Gegenstelle fuer die Tunnel-Tests (wird nie ausgeliefert), mit demselben Go wie tunnel.dll.
+      - name: Build test peer
+        shell: pwsh
+        working-directory: tests/tunnel/peer
+        run: |
+          $env:GOROOT = "$env:RUNNER_TEMP\wgas-runtime\go\go"
+          $env:PATH = "$env:GOROOT\bin;$env:PATH"
+          $env:GOTOOLCHAIN = 'local'; $env:CGO_ENABLED = '0'; $env:GOFLAGS = '-mod=readonly'
+          foreach ($a in @(@('amd64', 'x64'), @('arm64', 'arm64'))) {
+            $env:GOARCH = $a[0]
+            go build -trimpath -o "../../../build/peer/$($a[1])/peer.exe" .
+            if ($LASTEXITCODE -ne 0) { throw "go build $($a[0]) fehlgeschlagen ($LASTEXITCODE)" }
+          }
+
       - name: Build ARM64
         shell: cmd
         run: build.cmd
@@ -128,6 +154,44 @@ jobs:
       - name: Build x64
         shell: cmd
         run: build.cmd x64
+
+      # Eigener Tunneldienst ohne WireGuard-App, mit echtem Verkehr. Vor der Installation der App. ARM64: Job test-arm64.
+      - name: Test tunnel host (x64)
+        id: t_host
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 10
+        run: ./tests/tunnel/Test-Host.ps1 -BinDir build/x64 -Peer build/peer/x64/peer.exe
+
+      # wgas.exe ohne WireGuard-App: importieren, schalten, sichern, wiederherstellen, entfernen.
+      - name: Test own tunnels (x64)
+        id: t_own
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./tests/tunnel/Test-Own.ps1 -BinDir build/x64 -Peer build/peer/x64/peer.exe
+
+      - name: Upload screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: screens
+          path: screens/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload tunnel host (ARM64)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: tunnel-host-arm64
+          path: |
+            build/arm64/wgas.exe
+            build/arm64/wgas-tunnel.exe
+            build/arm64/LICENSES-WireGuard.txt
+            build/arm64/tunnel.dll
+            build/arm64/wireguard.dll
+            build/peer/arm64/peer.exe
+          if-no-files-found: error
+          retention-days: 7
 
       # Offizielle WireGuard-App fuer die Vergleiche von import/remove (und spaeter die Ende-zu-Ende-Tests):
       # feste Version, SHA-256 und gueltige Authenticode-Signatur geprueft, ohne Start der Oberflaeche.
@@ -176,11 +240,15 @@ jobs:
 
       # wgas.exe (Rust) gegen 1.10.0 (C++) - gleiche Ausgabe und gleicher Exitcode je Aufruf.
       - name: Compare CLI (1.10.0 vs this build)
+        id: t_cli
+        continue-on-error: true
         shell: pwsh
         run: tests/compat/Compare-Cli.ps1 -Cpp $env:WGAS_REFERENCE -Rust build/x64/wgas.exe -Cases tests/compat/cli-basic.txt, tests/compat/cli-admin.txt
 
       # wgas.exe als echter Dienst, verglichen mit 1.10.0: Tunnel schalten, Pause, Neustarts, Stopp waehrend des Schaltens.
       - name: Test service
+        id: t_service
+        continue-on-error: true
         shell: pwsh
         timeout-minutes: 25
         run: tests/compat/Test-Service.ps1 -Cpp $env:WGAS_REFERENCE -Rust build/x64/wgas.exe
@@ -209,7 +277,7 @@ jobs:
             $bin = "build/$arch"
             $dir = "dist/wg-autoswitch-$version-$arch"
             New-Item -ItemType Directory -Force $dir | Out-Null
-            Copy-Item "$bin/wgas.exe", "$bin/wgas-gui.exe", INSTALLATION.txt, README.md, PRIVACY.md, CODE_SIGNING.md, config.example.ini $dir
+            Copy-Item "$bin/wgas.exe", "$bin/wgas-gui.exe", "$bin/wgas-tunnel.exe", "$bin/tunnel.dll", "$bin/wireguard.dll", "$bin/LICENSES-WireGuard.txt", INSTALLATION.txt, README.md, PRIVACY.md, CODE_SIGNING.md, config.example.ini $dir
             # Die README verweist auf PRIVACY.md, CODE_SIGNING.md und docs/*.md (ohne Bilder): mitliefern, damit die Verweise im ZIP stimmen
             New-Item -ItemType Directory -Force "$dir/docs" | Out-Null
             Copy-Item docs/*.md "$dir/docs"
@@ -231,6 +299,8 @@ jobs:
       # Nur fuer die Tests, nie in dist/ bzw. im Artefakt "packages" (dist/ und SHA256SUMS.txt sind hier schon
       # fertig, bevor es den Wegwerfschluessel gibt):
       #  * test-msi/upgrade-<arch>.msi: die Release-Programme als Paket mit Version+1 (Upgrade-Tests);
+      #  * test-msi/tunnel-<arch>/: Version+1 mit anderem Startprogramm, Version+2 dazu mit anderer tunnel.dll (je ein
+      #    angehaengtes Byte) - Updates bei laufendem Tunnel;
       #  * test-msi/inapp-<arch>/: Programme mit einem Wegwerf-Release-Schluessel (build.cmd mit
       #    WGAS_TEST_KEY_DIR -> build/test-<arch>), base.msi in Version V und update/ mit dem Paket V+1,
       #    SHA256SUMS.txt und der Signatur mit dem Wegwerfschluessel - fuer ein echtes "wgas update".
@@ -261,6 +331,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Testbuild $arch fehlgeschlagen ($LASTEXITCODE)" }
           }
           Remove-Item Env:WGAS_TEST_KEY_DIR
+          function Add-Byte([string] $file) { $s = [IO.File]::Open((Resolve-Path $file).Path, 'Append'); $s.WriteByte(0); $s.Dispose() }
           function Build-Msi([string] $arch, [string] $ver, [string] $bin, [string] $out) {
             wix build packaging/msi/WgAutoSwitch.wxs -arch $arch -d "Version=$ver" -d "BinDir=$((Resolve-Path $bin).Path)" `
               -d "RepoDir=$repo" -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext -o $out
@@ -268,6 +339,13 @@ jobs:
           }
           foreach ($arch in 'arm64', 'x64') {
             Build-Msi $arch $next "build/$arch" "test-msi/upgrade-$arch.msi"
+            $dir = "test-msi/tunnel-$arch"
+            New-Item -ItemType Directory -Force $dir, "build/changed-$arch" | Out-Null
+            foreach ($f in 'wgas.exe', 'wgas-gui.exe', 'wgas-tunnel.exe', 'tunnel.dll', 'wireguard.dll', 'LICENSES-WireGuard.txt') { Copy-Item "build/$arch/$f" "build/changed-$arch" }
+            Add-Byte "build/changed-$arch/wgas-tunnel.exe"
+            Build-Msi $arch $next "build/changed-$arch" "$dir/host.msi"
+            Add-Byte "build/changed-$arch/tunnel.dll"
+            Build-Msi $arch "$($v.Major).$($v.Minor).$($v.Build + 2)" "build/changed-$arch" "$dir/wireguard.msi"
             $dir = "test-msi/inapp-$arch"
             New-Item -ItemType Directory -Force "$dir/update" | Out-Null
             Build-Msi $arch $msiVersion "build/test-$arch" "$dir/base.msi"
@@ -298,14 +376,52 @@ jobs:
       # Upgrade bei laufender Oberflaeche (von Hand und wie "wgas update" aus der Oberflaeche) und ein echtes
       # "wgas update" mit dem signierten Testpaket. ARM64: Job test-arm64.
       - name: Test MSI install (x64)
+        id: t_msi
+        continue-on-error: true
         shell: pwsh
         run: ./packaging/msi/Test-Msi.ps1 -Arch x64 -DistDir dist -UpgradeMsi test-msi/upgrade-x64.msi -TestPkgDir test-msi/inapp-x64 -LogDir msi-logs
 
       # Upgrade der veroeffentlichten Versionen 1.7.2, 1.9.2 und 1.10.0 auf dieses Paket.
       - name: Test upgrades (x64)
+        id: t_upgrades
+        continue-on-error: true
         shell: pwsh
         timeout-minutes: 20
         run: ./tests/compat/Test-Upgrade.ps1 -Arch x64 -DistDir dist -LogDir msi-logs
+
+      # Paket mit eigenen Tunneln: Updates bei laufendem Tunnel, Abbruch, Deinstallation, Neuinstallation.
+      - name: Test package with tunnels (x64)
+        id: t_package
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./tests/tunnel/Test-Package.ps1 -Arch x64 -DistDir dist -TestMsiDir test-msi -Peer build/peer/x64/peer.exe -LogDir msi-logs
+
+      # Tunnel von 2.0.0 (WireGuard-App) uebernehmen. Zuletzt: Der Test deinstalliert die WireGuard-App.
+      - name: Test take-over (x64)
+        id: t_takeover
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $old = tests/compat/Get-Release.ps1 -Version 2.0.0 -Arch x64 -Kind zip -OutDir "$env:RUNNER_TEMP/reference" -Expand
+          $oldMsi = tests/compat/Get-Release.ps1 -Version 2.0.0 -Arch x64 -Kind msi -OutDir "$env:RUNNER_TEMP/reference"
+          $newMsi = (Get-Item dist/*-windows-x64.msi).FullName
+          ./tests/tunnel/Test-Takeover.ps1 -Old "$old\wgas.exe" -OldMsi $oldMsi -NewMsi $newMsi -BinDir build/x64 -Peer build/peer/x64/peer.exe
+
+      # Die Tests oben laufen alle, auch wenn einer scheitert; hier bricht der Job dann ab, bevor etwas veroeffentlicht wird.
+      - name: Test results
+        shell: pwsh
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          $steps = $env:STEPS | ConvertFrom-Json
+          $bad = foreach ($id in 't_host', 't_own', 't_cli', 't_service', 't_msi', 't_upgrades', 't_package', 't_takeover') {
+            $o = "$($steps.$id.outcome)"
+            Write-Host "$id $o"
+            if ($o -ne 'success') { $id }
+          }
+          if ($bad) { throw "Nicht bestanden: $($bad -join ', ')" }
 
       - name: Upload MSI logs
         if: failure()
@@ -389,6 +505,26 @@ jobs:
         with:
           name: test-packages
           path: test-msi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: tunnel-host-arm64
+          path: tunnel-host
+
+      - name: Test tunnel host (ARM64)
+        shell: pwsh
+        timeout-minutes: 10
+        run: ./tests/tunnel/Test-Host.ps1 -BinDir tunnel-host/arm64 -Peer tunnel-host/peer/arm64/peer.exe
+
+      - name: Test own tunnels (ARM64)
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./tests/tunnel/Test-Own.ps1 -BinDir tunnel-host/arm64 -Peer tunnel-host/peer/arm64/peer.exe
+
+      - name: Test package with tunnels (ARM64)
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./tests/tunnel/Test-Package.ps1 -Arch arm64 -DistDir dist -TestMsiDir test-msi -Peer tunnel-host/peer/arm64/peer.exe -LogDir msi-logs
 
       - name: Test MSI install (ARM64)
         shell: pwsh

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "wgas"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "wgas-core",
  "windows-sys",
@@ -12,7 +12,16 @@ dependencies = [
 
 [[package]]
 name = "wgas-core"
-version = "2.0.0"
+version = "2.1.0"
+
+[[package]]
+name = "wgas-tunnel"
+version = "2.1.0"
+dependencies = [
+ "wgas",
+ "wgas-core",
+ "windows-sys",
+]
 
 [[package]]
 name = "windows-link"

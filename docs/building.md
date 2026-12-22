@@ -6,7 +6,8 @@
 |---|---|
 | `wgas.exe` | Windows service (virtual account, event-driven) and command line; written in Rust since 2.0.0 |
 | `wgas-gui.exe` | Tray icon and window (C++); runs without admin rights and asks via UAC only for keys and rules |
-| WireGuard for Windows | The official installation (ARM64 MSI) provides the driver and the tunnel services |
+| `wgas-tunnel.exe` | Runs one tunnel as a Windows service (Rust); loads `tunnel.dll` |
+| `tunnel.dll`, `wireguard.dll` | WireGuard: the embeddable tunnel service, built from the unmodified official source, and the official driver library |
 
 ## Build from source
 
@@ -30,7 +31,17 @@ build.cmd x64       & rem x64 build
 
 Release builds use `/GS /guard:cf /sdl`, `/DYNAMICBASE /NXCOMPAT` and on x64 `/CETCOMPAT`; warnings are errors. Tests, analysis and fuzzing use the same language, warning and hardening options and defines as the release (`BASEFLAGS` in `build.cmd`: among others no C++ exceptions, no RTTI, `/sdl`), so they check the code as it ships; the unit tests are also optimized (`/O1`), the AddressSanitizer tests run with `ASAN_OPTIONS=windows_hook_rtl_allocators=true` so that `HeapAlloc`/`LocalAlloc` memory is checked too. `set WGAS_SPECTRE=1` adds `/Qspectre` (opt-in until it has been verified in CI for both architectures). `build.cmd test` also checks that every `T(L"…")` text in `src\` and every `t("…")` text in `rust\wgas\src\` has an entry in `src\i18n_table.h`. The Rust code is checked with `cargo test` and `cargo clippy` (warnings are errors) in `rust\`. `rust\wgas` is built with a static C runtime, Control Flow Guard and on x64 CET compatibility; `build.cmd` checks this in the finished programs. CI also compares `wgas.exe` with the published 1.10.0, the last C++ version ([`tests/compat/`](../tests/compat)): output, exit codes, event log, firewall filters and the complete system state after install, uninstall, backup and restore. These scripts install and remove the service: never run them on a PC you use. CI also upgrades 1.7.2, 1.9.2 and 1.10.0 to the new package, installs, upgrades and uninstalls the MSI packages on x64 and ARM64 runners and runs a real `wgas update` with a test package ([`packaging/msi/Test-Msi.ps1`](../packaging/msi/Test-Msi.ps1)).
 
-`wgas.exe` is about 640 KB, `wgas-gui.exe` about 400 KB. If `wgas-gui.exe` is still running, the linker cannot overwrite it, so choose **Exit** in the tray menu first. Optionally `set WGAS_SIGN_THUMB=<certificate thumbprint>` signs both binaries.
+`wgas.exe` is about 700 KB, `wgas-gui.exe` about 400 KB, `wgas-tunnel.exe` about 230 KB. If `wgas-gui.exe` is still running, the linker cannot overwrite it, so choose **Exit** in the tray menu first. Optionally `set WGAS_SIGN_THUMB=<certificate thumbprint>` signs the programs.
+
+### WireGuard components
+
+[`packaging/wireguard/Build-Runtime.ps1`](../packaging/wireguard/Build-Runtime.ps1) builds `tunnel.dll` for x64 and ARM64 with Go and llvm-mingw and downloads `wireguard.dll`; every source is pinned with a checksum or commit in [`versions.json`](../packaging/wireguard/versions.json). It installs nothing. `build.cmd` copies the result from `build\wireguard` next to the programs; without it the programs are built but cannot run tunnels:
+
+```powershell
+packaging/wireguard/Build-Runtime.ps1 -OutDir build/wireguard -WorkDir "$env:TEMP/wgas-runtime"
+```
+
+To update WireGuard, change the tag, commit and checksums in `versions.json` (Go and llvm-mingw as in `build.bat` of the new tag). [`tests/tunnel/`](../tests/tunnel) checks tunnels with real traffic against a small WireGuard peer; these scripts install services and only run in CI.
 
 ### Static analysis
 
@@ -58,7 +69,7 @@ To release, raise the version in [`src/version.h`](../src/version.h) (the only p
 - **`WGAS_RELEASE_SIGNING_KEY`** signs `SHA256SUMS.txt`; every installed copy trusts this key for in-app updates. The job that uses it (`release`) runs in the GitHub environment `release`. Set it up once in *Settings › Environments › release*: deployment branches and tags limited to the tag pattern `v*`, *Required reviewers* = the owner, then move the secret from the repository secrets to this environment's secrets (and delete the repository secret). After that, a workflow run from any branch or pull request cannot read the key, and each release waits for the owner's approval before signing. Until the environment is configured, GitHub creates it without protection on the first tag run and the repository secret keeps working.
 - **`WINGET_TOKEN`** ([`winget.yml`](../.github/workflows/winget.yml)) must be a classic personal access token with `public_repo`, because winget-releaser needs one. A classic token is valid for every public repository of its account. Create it on a separate bot account that has no rights on this repository and owns the fork of `microsoft/winget-pkgs`, not on the owner's account.
 
-Each release ZIP contains `wgas.exe`, `wgas-gui.exe`, `INSTALLATION.txt` (English/German), `README.md`, `PRIVACY.md`, `CODE_SIGNING.md`, the pages in `docs/`, `config.example.ini` and the license. The MSI ([`packaging/msi/WgAutoSwitch.wxs`](../packaging/msi/WgAutoSwitch.wxs), WiX Toolset 5) installs the two programs, `INSTALLATION.txt`, `config.example.ini` and the license, without the README and the other pages. The workflow also writes the winget manifests as a build artifact (for the first submission by hand); [`.github/workflows/winget.yml`](../.github/workflows/winget.yml) submits each published release to winget once the secret `WINGET_TOKEN` is set. Once the package has been accepted in `microsoft/winget-pkgs`, the manifest steps in `build.yml` and `packaging/winget/New-WingetManifests.ps1` can be removed.
+Each release ZIP contains `wgas.exe`, `wgas-gui.exe`, `wgas-tunnel.exe`, WireGuard's `tunnel.dll` and `wireguard.dll` with their licenses (`LICENSES-WireGuard.txt`), `INSTALLATION.txt` (English/German), `README.md`, `PRIVACY.md`, `CODE_SIGNING.md`, the pages in `docs/`, `config.example.ini` and the license. The MSI ([`packaging/msi/WgAutoSwitch.wxs`](../packaging/msi/WgAutoSwitch.wxs), WiX Toolset 5) installs the three programs, WireGuard's files and licenses, `INSTALLATION.txt`, `config.example.ini` and the license, without the README and the other pages. The workflow also writes the winget manifests as a build artifact (for the first submission by hand); [`.github/workflows/winget.yml`](../.github/workflows/winget.yml) submits each published release to winget once the secret `WINGET_TOKEN` is set. Once the package has been accepted in `microsoft/winget-pkgs`, the manifest steps in `build.yml` and `packaging/winget/New-WingetManifests.ps1` can be removed.
 
 The WiX version for the tool and both extensions is set once (`WIX_VERSION` in `build.yml`); Renovate updates it within WiX 5 ([`renovate.json`](../renovate.json)). Moving to WiX 6 or newer is left to the owner because the license terms changed.
 
@@ -73,13 +84,15 @@ src/i18n.*       language selection; src/i18n_table.h holds the German/English t
 src/common.*     paths, config read/write, network features, tunnel services, pipe client
 rust/wgas/       wgas.exe: service (service/, engine/, pipe/), firewall rules (wfp/), command line (cli/),
                  backup and signature checks (crypto/), in-app update (update/)
+rust/wgas-tunnel/  wgas-tunnel.exe: runs one tunnel as a service, loads tunnel.dll
+tests/tunnel/    tunnels with real traffic, take-over, package tests (CI only); peer/ is the test peer (Go)
 tests/compat/    comparison with the published 1.10.0 and upgrade tests (CI only)
 src/gui.cpp      tray, main window, rule editor, tunnel editor (elevated mode)
 src/update.*     update check and download (WinHTTP, release signature, SHA-256)
 src/release_key.h  public key for the release signature
 src/version.h    version number and repository (single source for code, resources and CI)
 build.cmd        reproducible build (MSVC, ARM64/x64)
-packaging/       MSI (WiX), winget manifests, signing of SHA256SUMS.txt
+packaging/       MSI (WiX), WireGuard components (wireguard/), winget manifests, signing of SHA256SUMS.txt
 ```
 
 ---

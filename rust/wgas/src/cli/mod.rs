@@ -30,6 +30,8 @@ pub mod setconfig;
 #[cfg(windows)]
 mod status;
 #[cfg(windows)]
+pub mod takeover;
+#[cfg(windows)]
 pub mod uninstall;
 #[cfg(windows)]
 pub use status::format_local_time as status_time;

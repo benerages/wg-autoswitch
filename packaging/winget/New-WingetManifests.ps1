@@ -75,9 +75,6 @@ InstallModes:
 - silent
 - silentWithProgress
 UpgradeBehavior: install
-Dependencies:
-  PackageDependencies:
-  - PackageIdentifier: WireGuard.WireGuard
 ReleaseDate: $ReleaseDate
 Installers:
 $($installers -join "`n")
@@ -102,7 +99,7 @@ LicenseUrl: $repo/blob/master/LICENSE.txt
 Copyright: Copyright (c) 2026 benerages
 ShortDescription: Turns WireGuard tunnels on or off automatically depending on the network you are connected to.
 Description: |-
-  WG-AutoSwitch runs as a small Windows service next to the official WireGuard for Windows client.
+  WG-AutoSwitch runs as a small Windows service with WireGuard built in.
   It switches your tunnels off on trusted networks (for example at home) and on everywhere else,
   with a tray app for rules, tunnels and a captive-portal sign-in mode for hotel and train Wi-Fi.
   WireGuard is a registered trademark of Jason A. Donenfeld; this project is not affiliated with it.

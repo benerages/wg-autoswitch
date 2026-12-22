@@ -378,8 +378,6 @@ bool AnyRunning() {
     return false;
 }
 
-bool WireGuardInstalled() { return FileExists(g_paths.wgExe); }
-
 // Oeffnet eine Webseite bzw. ein Programm von Windows. what: Name fuer die Meldung ("Die Release-Seite").
 // Scheitert das, meldet es die Ursache und bei Webseiten die Adresse zum Kopieren - sonst bliebe der Klick
 // ohne jede Rueckmeldung.
@@ -404,10 +402,6 @@ void OpenExternal(const wchar_t* file, const wchar_t* params, const wchar_t* wha
     else
         FormatBuf(text, _countof(text), T(L"%ls konnte nicht geöffnet werden: %ls."), what, why);
     Msg(g_main, text, MB_ICONWARNING);
-}
-
-void OpenWireGuardDownload() {
-    OpenExternal(L"https://www.wireguard.com/install/", nullptr, T(L"Die Download-Seite von WireGuard"));
 }
 
 bool SetUserValue(const wchar_t* name, DWORD type, const void* data, DWORD bytes) {
@@ -587,43 +581,6 @@ TaskDialogIndirectFn TaskDialogFn() {
     HMODULE cc = GetModuleHandleW(L"comctl32.dll");
     return cc ? reinterpret_cast<TaskDialogIndirectFn>(reinterpret_cast<void*>(GetProcAddress(cc, "TaskDialogIndirect")))
               : nullptr;
-}
-
-void CheckWireGuardOnStart() {
-    if (WireGuardInstalled()) {
-        if (GetUserDword(L"HideWireGuardNotice", 0)) SetUserDword(L"HideWireGuardNotice", 0);
-        return;
-    }
-    if (GetUserDword(L"HideWireGuardNotice", 0)) return;
-
-    const wchar_t* head = T(L"WireGuard für Windows ist nicht installiert.");
-    const wchar_t* body = T(L"WG-AutoSwitch schaltet die Tunnel über die offizielle WireGuard-Installation und kann ohne sie nichts tun. Deine importierten Tunnel bleiben erhalten.");
-    int button = 0;
-    BOOL hide = FALSE;
-
-    const TaskDialogIndirectFn tdi = TaskDialogFn();
-    TASKDIALOG_BUTTON buttons[] = { { IDYES, T(L"Download-Seite öffnen") } };
-    TASKDIALOGCONFIG tc;
-    ZeroMemory(&tc, sizeof tc);
-    tc.cbSize = sizeof tc;
-    tc.hwndParent = IsWindowVisible(g_main) ? g_main : nullptr;
-    tc.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
-    tc.dwCommonButtons = TDCBF_OK_BUTTON;
-    tc.pszWindowTitle = kTitle;
-    tc.pszMainIcon = TD_WARNING_ICON;
-    tc.pszMainInstruction = head;
-    tc.pszContent = body;
-    tc.pButtons = buttons;
-    tc.cButtons = _countof(buttons);
-    tc.nDefaultButton = IDOK;
-    tc.pszVerificationText = T(L"Diesen Hinweis nicht mehr anzeigen");
-    if (!tdi || FAILED(tdi(&tc, &button, nullptr, &hide))) {
-        wchar_t text[700];
-        FormatBuf(text, _countof(text), L"%ls\n\n%ls\n\n%ls", head, body, T(L"Download-Seite von WireGuard jetzt öffnen?"));
-        button = MessageBoxW(g_main, text, kTitle, MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND);
-    }
-    if (hide) SetUserDword(L"HideWireGuardNotice", 1);
-    if (button == IDYES) OpenWireGuardDownload();
 }
 
 void SetColumns(HWND lv, const wchar_t* const* titles, const int* widths, int n) {
@@ -1411,7 +1368,7 @@ void UpdateButtons() {
     const bool locked = EditLocked();
     const bool info = g_page == 0 && g_info != 0;
     ShowWindow(Item(IDC_STATUS), info ? SW_SHOW : SW_HIDE);
-    ShowWindow(Item(IDC_INSTALL), (info && g_haveStatus && WireGuardInstalled() && !g_m.installed) ? SW_SHOW : SW_HIDE);
+    ShowWindow(Item(IDC_INSTALL), (info && g_haveStatus && !g_m.installed) ? SW_SHOW : SW_HIDE);
     // Admin-Aktionen: Knoepfe gesperrt, solange die gleiche Aktion noch laeuft (kein zweites UAC-Fenster).
     EnableWindow(Item(IDC_INSTALL), !OpRunning(Op::Install));
     EnableWindow(Item(IDC_IMPORT), !OpRunning(Op::Editor));
@@ -1456,10 +1413,7 @@ void UpdateButtons() {
 void UpdateUi() {
     wchar_t s[1200] = L"";
     int info = 0;
-    if (!WireGuardInstalled()) {
-        info = 1;
-        Appendf(s, _countof(s), T(L"WireGuard für Windows fehlt – bitte installieren: https://www.wireguard.com/install/"));
-    } else if (!g_haveStatus) {
+    if (!g_haveStatus) {
         info = 2;
         Appendf(s, _countof(s), L"%ls", T(L"Status wird abgefragt …"));
     } else if (!g_m.installed) {
@@ -3533,7 +3487,6 @@ int RunMain(bool startHidden) {
     RegisterApplicationRestart(L"--tray", RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT);
     Refresh();
     if (!startHidden) ShowMain();
-    CheckWireGuardOnStart();
     ShowPrivacyNoticeOnce();
     SetTimer(g_main, TIMER_UPDATE, 60u * 1000u, nullptr);
 
@@ -3825,10 +3778,6 @@ void ShowMain() {
 void TrayMenu(HWND owner, const POINT* at) {
     HMENU menu = CreatePopupMenu();
     HMENU pause = CreatePopupMenu();
-    if (!WireGuardInstalled()) {
-        AppendMenuW(menu, MF_STRING, ID_TRAY_WG_DOWNLOAD, T(L"WireGuard herunterladen …"));
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    }
     g_trayTunN = 0;
     if (g_m.connected) {
         // Waehrend ein Befehl laeuft, sind die Schalteintraege gesperrt (sichtbar statt still verworfen).
@@ -3942,7 +3891,6 @@ void OnTrayCommand(UINT id) {
     case ID_TRAY_NOTIFY_SWITCH:  if (!SetUserDword(L"NotifySwitch", GetUserDword(L"NotifySwitch", 1) ? 0 : 1)) SettingNotSaved(); break;
     case ID_TRAY_UPDATE_INSTALL: ShowUpdateDialog(); break;
     case ID_TRAY_ABOUT:          ShowAbout(); break;
-    case ID_TRAY_WG_DOWNLOAD:    OpenWireGuardDownload(); break;
     case ID_TRAY_THEME_AUTO:     SetThemeChoice(0); break;
     case ID_TRAY_THEME_LIGHT:    SetThemeChoice(1); break;
     case ID_TRAY_THEME_DARK:     SetThemeChoice(2); break;

@@ -64,6 +64,7 @@ pushd "%OUT%"
 mc -U ..\..\src\wgas_msg.mc || goto :fail_pop
 rc /nologo /i . /i ..\..\src /fo wgas.res ..\..\src\wgas.rc || goto :fail_pop
 rc /nologo /i ..\..\src /fo gui.res ..\..\src\gui.rc || goto :fail_pop
+rc /nologo /i ..\..\src /fo tunnel.res ..\..\src\tunnel.rc || goto :fail_pop
 popd
 
 rem --- Compiler/Linker gemaess Projektvorgaben (BASEFLAGS siehe oben)
@@ -84,16 +85,20 @@ set "GUI_SRCS=src\gui.cpp src\gui_theme.cpp src\gui_editor.cpp src\gui_eventlog.
 cl %CFLAGS% /I %OUT% /Fo%OUT%\ /Fe%OUT%\wgas-gui.exe %GUI_SRCS% %OUT%\gui.res /link %LFLAGS% /SUBSYSTEM:WINDOWS %LIBS% gdi32.lib comctl32.lib comdlg32.lib shell32.lib winhttp.lib dwmapi.lib shcore.lib uxtheme.lib || goto :fail
 
 rem Dienst + CLI (Rust): rust\wgas -> build\<arch>\wgas.exe
-call :rustexe %TRIPLE% "%OUT%" || goto :fail
+call :rustexe %TRIPLE% "%OUT%" wgas || goto :fail
+rem Tunneldienst (Rust): rust\wgas-tunnel -> build\<arch>\wgas-tunnel.exe, dazu die WireGuard-DLLs
+call :rustexe %TRIPLE% "%OUT%" wgas-tunnel || goto :fail
+call :runtime || goto :fail
 
 if defined WGAS_SIGN_THUMB (
-  signtool sign /fd SHA256 /sha1 %WGAS_SIGN_THUMB% /tr http://timestamp.digicert.com /td SHA256 %OUT%\wgas.exe %OUT%\wgas-gui.exe || goto :fail
+  signtool sign /fd SHA256 /sha1 %WGAS_SIGN_THUMB% /tr http://timestamp.digicert.com /td SHA256 %OUT%\wgas.exe %OUT%\wgas-gui.exe %OUT%\wgas-tunnel.exe || goto :fail
 )
 
 echo.
-for %%F in ("%OUT%\wgas.exe" "%OUT%\wgas-gui.exe") do echo OK: %%~fF - %%~zF Bytes
+for %%F in ("%OUT%\wgas.exe" "%OUT%\wgas-gui.exe" "%OUT%\wgas-tunnel.exe") do echo OK: %%~fF - %%~zF Bytes
 call :hardening "%OUT%\wgas.exe" static || goto :fail
 call :hardening "%OUT%\wgas-gui.exe" || goto :fail
+call :hardening "%OUT%\wgas-tunnel.exe" static nocet || goto :fail
 call :sizecheck "%OUT%\wgas.exe" %MAXWGAS% || goto :fail
 call :sizecheck "%OUT%\wgas-gui.exe" %MAXGUI% || goto :fail
 rem Nur die Oberflaeche: wgas.exe nutzt die Rust-Standardbibliothek, deren eigene Pruefungen den Text enthalten. Dort
@@ -103,11 +108,12 @@ exit /b 0
 
 rem --- Haertung im fertigen Programm pruefen (dumpbin): Control Flow Guard, ASLR, NX, auf x64 CET-Kompatibilitaet,
 rem keine vcruntime-DLL (statisch). %2 = static: auch die UCRT statisch (Rust mit +crt-static), keine api-ms-win-crt-DLL.
-rem --- Einzelpruefung von Hand oder im Test: build.cmd hardening <exe> [static]
+rem %3 = nocet: ohne CET (wgas-tunnel.exe laedt Go-Code, der seine Stapel selbst wechselt).
+rem --- Einzelpruefung von Hand oder im Test: build.cmd hardening <exe> [static] [nocet]
 :hardeningcmd
 set "ARCH=%HOSTARCH%"
 call :vsenv %ARCH% || exit /b 1
-call :hardening "%~2" %~3
+call :hardening "%~2" %~3 %~4
 exit /b %ERRORLEVEL%
 
 :hardening
@@ -117,7 +123,7 @@ set "HOK=1"
 findstr /c:"Control Flow Guard" "%HDR%" >nul || (echo %~1: ohne Control Flow Guard& set "HOK=")
 findstr /c:"Dynamic base" "%HDR%" >nul || (echo %~1: ohne ASLR ^(Dynamic base^)& set "HOK=")
 findstr /c:"NX compatible" "%HDR%" >nul || (echo %~1: ohne NX& set "HOK=")
-if /i "%ARCH%"=="x64" (
+if /i "%ARCH%"=="x64" if /i not "%~3"=="nocet" (
   findstr /i /c:"CET compatible" "%HDR%" >nul || (echo %~1: ohne CET-Kompatibilitaet& set "HOK=")
 )
 findstr /i /c:"vcruntime" "%HDR%" >nul && (echo %~1: haengt von einer vcruntime-DLL ab& set "HOK=")
@@ -129,24 +135,45 @@ del "%HDR%" 2>nul
 if not defined HOK exit /b 1
 exit /b 0
 
-rem --- wgas.exe aus rust\wgas bauen: %1 = Ziel-Triple, %2 = Ausgabeordner (enthaelt wgas.res). Gleiche Haertung wie
+rem --- Rust-Programm %3 (wgas, wgas-tunnel) bauen: %1 = Ziel-Triple, %2 = Ausgabeordner (enthaelt die .res). Gleiche Haertung wie
 rem die C++-Programme: statische C-Laufzeit, Control Flow Guard, auf x64 CET; Ressourcen aus src\wgas.rc.
 :rustexe
 set "RUSTFLAGS=-C target-feature=+crt-static -C control-flow-guard"
-if /i "%~1"=="x86_64-pc-windows-msvc" set "RUSTFLAGS=%RUSTFLAGS% -C link-arg=/CETCOMPAT"
+if /i "%~1"=="x86_64-pc-windows-msvc" if /i not "%~3"=="wgas-tunnel" set "RUSTFLAGS=%RUSTFLAGS% -C link-arg=/CETCOMPAT"
 set "WGAS_RES=%CD%\%~2\wgas.res"
+set "WGAS_TUNNEL_RES=%CD%\%~2\tunnel.res"
 set "WGAS_REQUIRE_RES=1"
 set "CARGO_TARGET_DIR=target\static"
 pushd rust || exit /b 1
-cargo build --release --locked -p wgas --target %~1
+cargo build --release --locked -p %~3 --target %~1
 set "RUSTRC=%ERRORLEVEL%"
 popd
 set "RUSTFLAGS="
 set "WGAS_RES="
+set "WGAS_TUNNEL_RES="
 set "WGAS_REQUIRE_RES="
 set "CARGO_TARGET_DIR="
 if not "%RUSTRC%"=="0" exit /b 1
-copy /y "rust\target\static\%~1\release\wgas.exe" "%~2\wgas.exe" >nul || exit /b 1
+copy /y "rust\target\static\%~1\release\%~3.exe" "%~2\%~3.exe" >nul || exit /b 1
+exit /b 0
+
+rem --- WireGuard-DLLs und Lizenzen neben die Programme legen. WGAS_RUNTIME_DIR = Ausgabe von
+rem packaging\wireguard\Build-Runtime.ps1 (Standard: build\wireguard). Ohne sie nur ein Hinweis - ausser mit
+rem WGAS_REQUIRE_RUNTIME=1 (CI).
+:runtime
+set "RT=%WGAS_RUNTIME_DIR%"
+if not defined RT set "RT=build\wireguard"
+if not exist "%RT%\%ARCH%\tunnel.dll" (
+  if "%WGAS_REQUIRE_RUNTIME%"=="1" (
+    echo WireGuard-DLLs fehlen in "%RT%\%ARCH%".
+    exit /b 1
+  )
+  echo Hinweis: ohne WireGuard-DLLs gebaut ^(packaging\wireguard\Build-Runtime.ps1^).
+  exit /b 0
+)
+copy /y "%RT%\%ARCH%\tunnel.dll" "%OUT%\tunnel.dll" >nul || exit /b 1
+copy /y "%RT%\%ARCH%\wireguard.dll" "%OUT%\wireguard.dll" >nul || exit /b 1
+copy /y "%RT%\LICENSES-WireGuard.txt" "%OUT%\LICENSES-WireGuard.txt" >nul || exit /b 1
 exit /b 0
 
 rem --- Kein Rust-Panic im Programm: Jeder erreichbare Panic (Indexierung, unwrap, Ueberlauf-Pruefung) bindet die

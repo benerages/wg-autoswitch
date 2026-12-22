@@ -23,4 +23,4 @@ When you choose **Sign in to portal** (or run `wgas portal`), the service checks
 
 ## WireGuard
 
-The VPN connections themselves are made by the official [WireGuard for Windows](https://www.wireguard.com/) to the servers in your tunnel configuration. WG-AutoSwitch only starts and stops these tunnels.
+The VPN connections themselves are made by the bundled, unmodified [WireGuard](https://www.wireguard.com/) (or by the WireGuard app, for tunnels you created there) to the servers in your tunnel configuration. WG-AutoSwitch only starts and stops these tunnels. The bundled WireGuard has no update check or other network access of its own.

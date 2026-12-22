@@ -35,9 +35,9 @@
 
 ---
 
-WG-AutoSwitch is a small native companion for [WireGuard for Windows](https://www.wireguard.com/install/). It watches which network you are connected to and switches your tunnel by itself: no tunnel at home, tunnel on in the hotel, on the train, on a phone hotspot or at the office.
+WG-AutoSwitch switches [WireGuard](https://www.wireguard.com/) tunnels on Windows, with WireGuard built in. It watches which network you are connected to and switches your tunnel by itself: no tunnel at home, tunnel on in the hotel, on the train, on a phone hotspot or at the office.
 
-Windows 11 on **ARM64** (Snapdragon, Surface) and **x64** · installer about 1 MB · English and German · MIT license
+Windows 11 on **ARM64** (Snapdragon, Surface) and **x64** · installer about 3 MB · English and German · MIT license
 
 - **Rules instead of clicks.** An ordered list of networks decides: trusted networks get no tunnel, everything else gets your default tunnel. *Save as trusted* creates a rule from the current network in one click.
 - **Not fooled by a Wi-Fi name.** A network counts as trusted only by its gateway MAC plus a second property; a Wi-Fi name alone can be spoofed by anyone. Trusted networks are recognised, not authenticated, so someone who copies all of these can still turn the tunnel off ([details](docs/security.md)).
@@ -48,9 +48,9 @@ Windows 11 on **ARM64** (Snapdragon, Surface) and **x64** · installer about 1 M
 
 ## Download and install
 
-You need [WireGuard for Windows](https://www.wireguard.com/install/). Do **not** add tunnels in the WireGuard app itself; WG-AutoSwitch manages them.
+WireGuard is included; you do not need the WireGuard app. If you use it, keep it: WG-AutoSwitch also switches tunnels you added there.
 
-**With winget** (installs WireGuard for Windows as well if it is missing):
+**With winget:**
 
 ```powershell
 winget install benerages.WgAutoSwitch
@@ -60,11 +60,10 @@ winget install benerages.WgAutoSwitch
 
 **With the installer**
 
-1. Install [WireGuard for Windows](https://www.wireguard.com/install/) (the ARM64 MSI on ARM devices).
-2. Download the installer for your device from the [latest release](https://github.com/benerages/wg-autoswitch/releases/latest):
+1. Download the installer for your device from the [latest release](https://github.com/benerages/wg-autoswitch/releases/latest):
    - `wg-autoswitch-<version>-windows-arm64.msi` for Surface and other Snapdragon devices
    - `wg-autoswitch-<version>-windows-x64.msi` for Intel and AMD devices
-3. Run it. The installer is not code-signed, so Windows SmartScreen shows *Windows protected your PC*: click **More info › Run anyway** (see [Release signing](#release-signing)).
+2. Run it. The installer is not code-signed, so Windows SmartScreen shows *Windows protected your PC*: click **More info › Run anyway** (see [Release signing](#release-signing)).
 
 **First steps**
 
@@ -165,15 +164,14 @@ The programs and installers are **not** Authenticode-signed, which is why SmartS
 ## Known limitations
 
 - **SSID/BSSID on Windows 11 24H2+** may only be readable with location services enabled. Without them a Wi-Fi network is treated as unknown (fail-safe): rules based on gateway MAC plus DNS suffix keep working, rules that need the SSID or BSSID do not apply. The app shows a hint with a button to the location settings.
-- **Handshake time** is not shown: the official WireGuard installation exposes it to Administrators only. The window shows the adapter's traffic counters instead.
-- Requires the official WireGuard for Windows installation (driver and tunnel services).
+- **Handshake time** is not shown: WireGuard exposes it to Administrators only. The window shows the adapter's traffic counters instead.
 - On PCs with **Smart App Control** switched on, Windows blocks programs that are not code-signed, and WG-AutoSwitch cannot run there.
 
 ## Documentation
 
 | Page | Content |
 |---|---|
-| [Installing, updating and uninstalling](docs/installation.md) | installer, ZIP package, updates, uninstall, reinstalling WireGuard |
+| [Installing, updating and uninstalling](docs/installation.md) | installer, ZIP package, updates, uninstall, the WireGuard app |
 | [Features in detail](docs/features.md) | every feature with limits and timings, decision rules, energy use |
 | [Captive portals](docs/captive-portals.md) | what portal sign-in allows and blocks, and its limits |
 | [Command line](docs/command-line.md) | all `wgas` commands, configuration file, event log |
@@ -202,5 +200,7 @@ Requirements, sanitizer builds, CI and the release process: [Building from sourc
 ## License and trademarks
 
 MIT License, see [LICENSE.txt](LICENSE.txt).
+
+The packages contain unmodified WireGuard components: `tunnel.dll`, built from the official [wireguard-windows](https://git.zx2c4.com/wireguard-windows/) source, and the official `wireguard.dll`. Their licenses are in `LICENSES-WireGuard.txt` in the program folder.
 
 WireGuard is a registered trademark of Jason A. Donenfeld. WG-AutoSwitch is not affiliated with the WireGuard project.

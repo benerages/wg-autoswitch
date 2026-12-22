@@ -15,7 +15,7 @@ use crate::config::load_config;
 use crate::i18n::t;
 use crate::net::{Snapshot, collect_interfaces, connectivity};
 use crate::pipe::client::{RSP_CHARS, transact};
-use crate::scm::{Scm, TState, enum_tunnels, query_tunnel};
+use crate::scm::{Owner, Scm, TState, enum_tunnels, query_service, query_tunnel};
 use crate::win::last_error;
 use wgas_core::decide::decide;
 use wgas_core::status::{StatusModel, parse_status};
@@ -106,7 +106,7 @@ pub fn run(ctx: &Ctx) -> i32 {
     if !ok {
         out(t("Hinweis: Die Liste der Tunnel-Dienste ist unvollständig.\n"));
     }
-    for name in &known {
+    for name in known.iter().map(|k| k.name.as_str()) {
         let s = query_tunnel(&scm, name);
         let def = cfg.as_deref().is_some_and(|c| str_ieq(&w16(name), &w16(&tunnel_label(c, c.default_tunnel))));
         out(&cfmt(
@@ -114,6 +114,7 @@ pub fn run(ctx: &Ctx) -> i32 {
             &[Arg::S(name), Arg::S(state_text(s)), Arg::S(if def { t("  (Standard)") } else { "" })],
         ));
     }
+    print_shadowed(&scm, known.iter().map(|k| k.name.clone()));
     drop(scm);
     out(t("\nAktuelle Netze:\n"));
     let snap = collect_interfaces(cfg.as_deref(), true);
@@ -188,6 +189,9 @@ fn print_service_status(rsp: &str) {
     if !sm.tun_list_ok {
         out(t("Hinweis: Die Liste der Tunnel-Dienste ist unvollständig.\n"));
     }
+    if let Some(scm) = Scm::open_connect() {
+        print_shadowed(&scm, sm.tun.iter().take(n_tun).map(|ti| ws(&ti.name)));
+    }
     out(t("\nAktuelle Netze:\n"));
     // vom Dienst gemeldet statt aus dem Fail-safe-Kennzeichen geraten
     let n_if = usize::try_from(sm.n_if).unwrap_or(0);
@@ -227,7 +231,7 @@ fn print_service_status(rsp: &str) {
             _ => t("beim Umschalten"),
         };
         let active = if sm.guard_active {
-            t(" – Sperre aktiv: nur Tunnel, wireguard.exe, DHCP und DNS dürfen ins Netz")
+            t(" – Sperre aktiv: nur Tunnel, WireGuard, DHCP und DNS dürfen ins Netz")
         } else {
             ""
         };
@@ -242,5 +246,17 @@ fn print_service_status(rsp: &str) {
         out(t(
             "Hinweis: Captive Portal erkannt. Zum Anmelden: wgas portal (öffnet den Standardbrowser oder Edge, der Tunnel ist dabei kurz aus).\n",
         ));
+    }
+}
+
+/// Tunnel, die es unter demselben Namen auch in der WireGuard-App gibt: sagen, welcher gilt.
+fn print_shadowed(scm: &Scm, names: impl Iterator<Item = String>) {
+    for name in names {
+        if [Owner::Own, Owner::App].iter().all(|&o| query_service(scm, o, &name) != TState::Missing) {
+            out(&cfmt(
+                t("Hinweis: «%ls» gibt es auch in der WireGuard-App. Verwendet wird der Tunnel von WG-AutoSwitch.\n"),
+                &[Arg::S(&name)],
+            ));
+        }
     }
 }

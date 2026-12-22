@@ -32,15 +32,13 @@ bool InitPaths() {
     const DWORD a = ExpandEnvironmentStringsW(L"%ProgramFiles%", pf, MAX_PATH);
     const DWORD b = ExpandEnvironmentStringsW(L"%ProgramData%", pd, MAX_PATH);
     if (!a || a > MAX_PATH || !b || b > MAX_PATH || pf[0] == L'%' || pd[0] == L'%') return false;
-    // Das WireGuard-MSI installiert fest nach %ProgramFiles%\WireGuard (kein waehlbarer Ordner);
     // %ProgramFiles% zeigt auch dann richtig, wenn Windows nicht auf C: liegt.
     return FormatExact(p.progDir, MAX_PATH, L"%ls\\WgAutoSwitch", pf) &&
            FormatExact(p.exe,     MAX_PATH, L"%ls\\WgAutoSwitch\\wgas.exe", pf) &&
            FormatExact(p.guiExe,  MAX_PATH, L"%ls\\WgAutoSwitch\\wgas-gui.exe", pf) &&
            FormatExact(p.dataDir, MAX_PATH, L"%ls\\WgAutoSwitch", pd) &&
            FormatExact(p.cfg,     MAX_PATH, L"%ls\\WgAutoSwitch\\config.ini", pd) &&
-           FormatExact(p.tunDir,  MAX_PATH, L"%ls\\WgAutoSwitch\\tunnels", pd) &&
-           FormatExact(p.wgExe,   MAX_PATH, L"%ls\\WireGuard\\wireguard.exe", pf);
+           FormatExact(p.tunDir,  MAX_PATH, L"%ls\\WgAutoSwitch\\tunnels", pd);
 }
 
 void FormatBuf(wchar_t* buf, size_t cap, _In_z_ _Printf_format_string_ const wchar_t* fmt, ...) {
@@ -864,10 +862,6 @@ Connectivity QueryConnectivity() {
 // Tunnel-Dienste
 // =====================================================================================
 
-void TunnelSvcName(const wchar_t* tunnel, wchar_t* out, size_t cap) {
-    FormatBuf(out, cap, L"%ls%ls", kTunnelPrefix, tunnel);
-}
-
 namespace {
 TState StateOf(DWORD s) {
     switch (s) {
@@ -877,11 +871,9 @@ TState StateOf(DWORD s) {
     default:                    return TState::Running;
     }
 }
-} // namespace
-
-TState QueryTunnel(SC_HANDLE scm, const wchar_t* tunnel) {
+TState QueryTunnelService(SC_HANDLE scm, const wchar_t* prefix, const wchar_t* tunnel) {
     wchar_t name[64];
-    TunnelSvcName(tunnel, name, _countof(name));
+    FormatBuf(name, _countof(name), L"%ls%ls", prefix, tunnel);
     SC_HANDLE h = OpenServiceW(scm, name, SERVICE_QUERY_STATUS);
     if (!h) return GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST ? TState::Missing : TState::Error;
     SERVICE_STATUS ss;
@@ -889,121 +881,18 @@ TState QueryTunnel(SC_HANDLE scm, const wchar_t* tunnel) {
     CloseServiceHandle(h);
     return ok ? StateOf(ss.dwCurrentState) : TState::Error;
 }
+} // namespace
 
-// Kurzes, begrenztes Warten nur waehrend eines Umschaltvorgangs (nie im Leerlauf).
-bool WaitWhile(SC_HANDLE h, DWORD pendingState, DWORD timeoutMs) {
-    SERVICE_STATUS ss;
-    for (DWORD waited = 0; waited < timeoutMs; waited += 100) {
-        if (!QueryServiceStatus(h, &ss)) return false;
-        if (ss.dwCurrentState != pendingState) return true;
-        Sleep(100);
-    }
-    return QueryServiceStatus(h, &ss) && ss.dwCurrentState != pendingState;
-}
-
-DWORD StopTunnel(SC_HANDLE scm, const wchar_t* tunnel, DWORD waitMs) {
-    wchar_t name[64];
-    TunnelSvcName(tunnel, name, _countof(name));
-    SC_HANDLE h = OpenServiceW(scm, name, SERVICE_STOP | SERVICE_QUERY_STATUS);
-    if (!h) return GetLastError();
-    SERVICE_STATUS ss;
-    ZeroMemory(&ss, sizeof ss);
-    DWORD e = NO_ERROR;
-    if (!ControlService(h, SERVICE_CONTROL_STOP, &ss)) {
-        e = GetLastError();
-        if (e == ERROR_SERVICE_NOT_ACTIVE) {
-            e = NO_ERROR;
-        } else if (e == ERROR_SERVICE_CANNOT_ACCEPT_CTRL && QueryServiceStatus(h, &ss) &&
-                   ss.dwCurrentState == SERVICE_STOP_PENDING) {
-            e = WaitWhile(h, SERVICE_STOP_PENDING, waitMs) && QueryServiceStatus(h, &ss) &&
-                        ss.dwCurrentState == SERVICE_STOPPED
-                    ? NO_ERROR
-                    : ERROR_TIMEOUT;
-        }
-    } else {
-        if (!WaitWhile(h, SERVICE_STOP_PENDING, waitMs) || !QueryServiceStatus(h, &ss) ||
-            ss.dwCurrentState != SERVICE_STOPPED)
-            e = ERROR_TIMEOUT;
-    }
-    CloseServiceHandle(h);
-    return e;
-}
-
-DWORD StartTunnel(SC_HANDLE scm, const wchar_t* tunnel) {
-    wchar_t name[64];
-    TunnelSvcName(tunnel, name, _countof(name));
-    SC_HANDLE h = OpenServiceW(scm, name, SERVICE_START | SERVICE_QUERY_STATUS);
-    if (!h) return GetLastError();
-    if (!WaitWhile(h, SERVICE_STOP_PENDING, kTunnelWaitMs)) {
-        CloseServiceHandle(h);
-        return ERROR_TIMEOUT;
-    }
-    DWORD e = NO_ERROR;
-    if (!StartServiceW(h, 0, nullptr)) {
-        e = GetLastError();
-        if (e == ERROR_SERVICE_ALREADY_RUNNING) e = NO_ERROR;
-    }
-    if (e == NO_ERROR) {
-        SERVICE_STATUS ss;
-        ZeroMemory(&ss, sizeof ss);
-        if (!WaitWhile(h, SERVICE_START_PENDING, kTunnelWaitMs) || !QueryServiceStatus(h, &ss)) {
-            e = ERROR_SERVICE_REQUEST_TIMEOUT;
-        } else if (ss.dwCurrentState != SERVICE_RUNNING) {
-            e = ss.dwWin32ExitCode != NO_ERROR ? ss.dwWin32ExitCode : ERROR_SERVICE_REQUEST_TIMEOUT;
-        }
-    }
-    CloseServiceHandle(h);
-    return e;
+// Eigener Tunnel, sonst der gleichnamige der WireGuard-App (Regeln wie rust/wgas/src/scm.rs)
+TState QueryTunnel(SC_HANDLE scm, const wchar_t* tunnel) {
+    const TState own = QueryTunnelService(scm, kOwnTunnelPrefix, tunnel);
+    return own != TState::Missing ? own : QueryTunnelService(scm, kAppTunnelPrefix, tunnel);
 }
 
 int FindKnown(const KnownTunnels& k, const wchar_t* name) {
     for (int i = 0; i < k.n; ++i)
         if (StrIEq(k.names[i], name)) return i;
     return -1;
-}
-
-namespace {
-void AddKnown(KnownTunnels& k, const wchar_t* name) {
-    if (k.n < kMaxKnown && IsValidTunnelName(name) && FindKnown(k, name) < 0)
-        StrCopy(k.names[k.n++], kNameLen, name);
-}
-} // namespace
-
-bool EnumTunnels(SC_HANDLE scm, const Config* cfg, KnownTunnels& k) {
-    k.n = 0;
-    if (cfg)
-        for (int i = 0; i < cfg->tunnelCount; ++i) AddKnown(k, cfg->tunnels[i]);
-    if (!scm) return false;
-    HANDLE heap = GetProcessHeap();
-    DWORD need = 0, count = 0, resume = 0;
-    BYTE probe[8];
-    if (EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, probe, 0, &need, &count,
-                              &resume, nullptr))
-        return true;
-    if (GetLastError() != ERROR_MORE_DATA || !need) return false;
-    DWORD cap = need + 4096;
-    BYTE* buf = nullptr;
-    BOOL ok = FALSE;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if (buf) HeapFree(heap, 0, buf);
-        buf = static_cast<BYTE*>(HeapAlloc(heap, 0, cap));
-        if (!buf) return false;
-        resume = 0;
-        count = 0;
-        need = 0;
-        ok = EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, buf, cap, &need,
-                                   &count, &resume, nullptr);
-        if (ok || GetLastError() != ERROR_MORE_DATA) break;
-        cap += need + 4096;
-    }
-    if (ok) {
-        const ENUM_SERVICE_STATUS_PROCESSW* e = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(buf);
-        const size_t plen = wcslen(kTunnelPrefix);
-        for (DWORD i = 0; i < count; ++i)
-            if (StartsWithI(e[i].lpServiceName, kTunnelPrefix)) AddKnown(k, e[i].lpServiceName + plen);
-    }
-    if (buf) HeapFree(heap, 0, buf);
-    return ok != FALSE;
 }
 
 bool TunnelTraffic(const wchar_t* tunnel, ULONG64& rx, ULONG64& tx, ULONG64* outDiscards) {

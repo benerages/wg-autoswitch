@@ -7,11 +7,13 @@
         -d RepoDir=<repo> -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext -o <paket>.msi
 
   Was das Paket tut:
-    * legt wgas.exe und wgas-gui.exe nach %ProgramFiles%\WgAutoSwitch (derselbe Ordner wie "wgas install")
+    * legt wgas.exe, wgas-gui.exe und das mitgelieferte WireGuard (wgas-tunnel.exe, tunnel.dll, wireguard.dll) nach %ProgramFiles%\WgAutoSwitch (derselbe Ordner wie "wgas install")
       und eine Verknuepfung ins Startmenue;
     * haelt den Dienst vor dem Dateitausch an und richtet ihn danach mit "wgas install" ein
       (Dienstkonto, Rechte, Datenordner, Start) - Tunnel und Regeln bleiben erhalten;
-    * Deinstallation: "wgas uninstall /nofiles" entfernt Dienst und Firewall-Rechte; Tunnel und
+    * Tunnel laufen nie aus den Dateien des Pakets, sondern aus einer Kopie unter runtime\, die "wgas install" anlegt.
+      So ersetzt ein Update keine benutzte Datei und braucht keinen Neustart.
+    * Deinstallation: "wgas uninstall /nofiles" entfernt Dienste, runtime\ und Firewall-Rechte; Tunneldateien und
       Konfiguration in %ProgramData%\WgAutoSwitch bleiben (alles loeschen: vorher "wgas uninstall /purge").
       Den Autostart-Eintrag der Oberflaeche (HKCU\...\Run, WgAutoSwitchGui) entfernt ein eigener Schritt
       als deinstallierender Benutzer; Eintraege anderer Benutzer bleiben (siehe docs/installation.md).
@@ -37,12 +39,17 @@
            Language="1033">
     <SummaryInformation Description="WG-AutoSwitch $(var.Version) - switches WireGuard tunnels by network" />
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of WG-AutoSwitch is already installed." />
+    <!-- afterInstallInitialize: Die Vorversion wird innerhalb der Transaktion entfernt. Mit der Vorgabe (davor) kaeme sie nach
+         einem gescheiterten Upgrade nicht zurueck, und der Rechner stuende ohne WG-AutoSwitch da. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of WG-AutoSwitch is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/benerages/wg-autoswitch" />
     <Property Id="ARPHELPLINK" Value="https://github.com/benerages/wg-autoswitch/issues" />
 
+    <!-- "a": jede Datei ersetzen. Sonst behielte Windows Installer Dateien ohne Versionsangabe (tunnel.dll), die eine
+         Installation aus dem ZIP dorthin kopiert hat, und WireGuard bliebe unbemerkt veraltet. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
     <Property Id="WGAS_INAPP_UPDATE" Value="0" Secure="yes" />
 
     <!-- Gab es den Dienst schon (z. B. Installation aus dem ZIP)? Dann entfernt ein Abbruch ihn nicht. -->
@@ -63,6 +70,18 @@
       </Component>
       <Component Id="WgasGuiExe" Directory="INSTALLFOLDER">
         <File Id="WgasGuiExe" Source="$(var.BinDir)\wgas-gui.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="WgasTunnelExe" Directory="INSTALLFOLDER">
+        <File Id="WgasTunnelExe" Source="$(var.BinDir)\wgas-tunnel.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="TunnelDll" Directory="INSTALLFOLDER">
+        <File Id="TunnelDll" Source="$(var.BinDir)\tunnel.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="WireGuardDll" Directory="INSTALLFOLDER">
+        <File Id="WireGuardDll" Source="$(var.BinDir)\wireguard.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="LicensesWireGuard" Directory="INSTALLFOLDER">
+        <File Id="LicensesWireGuard" Source="$(var.BinDir)\LICENSES-WireGuard.txt" KeyPath="yes" />
       </Component>
       <Component Id="LicenseTxt" Directory="INSTALLFOLDER">
         <File Id="LicenseTxt" Source="$(var.RepoDir)\LICENSE.txt" KeyPath="yes" />

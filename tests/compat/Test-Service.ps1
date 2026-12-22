@@ -33,7 +33,13 @@ function Wgas([string] $exe, [string[]] $argv) {
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out }
 }
 
-function Tunnel([string] $name) { "$((Get-Service -Name "WireGuardTunnel`$$name" -ErrorAction SilentlyContinue).Status)" }
+# Tunneldienst zum Namen: der eigene von WG-AutoSwitch (ab 2.1), sonst der der WireGuard-App
+function Get-TunnelService([string] $name) {
+    Get-Service -Name "WgAutoSwitchTunnel`$$name", "WireGuardTunnel`$$name" -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1
+}
+function Tunnel([string] $name) { "$((Get-TunnelService $name).Status)" }
+# Alles entfernen, was beide Versionen angelegt haben (1.10.0 kennt die eigenen Tunneldienste nicht)
+function Remove-Everything { Wgas $Rust @('uninstall', '/purge') }
 
 function Wait-Until([scriptblock] $cond, [int] $seconds = 20) {
     $end = (Get-Date).AddSeconds($seconds)
@@ -108,12 +114,16 @@ try {
     $r = Wgas $Cpp @('install')
     Check 'Dienst installiert (C++)' ($r.Code -eq 0) $r.Out
     Check 'C++-Dienst schaltet den Standardtunnel ein' (Wait-Until { (Tunnel $a) -eq 'Running' })
+    # 1.10.0 kann die eben importierten Tunnel nicht sofort schalten (1052): erst vergleichen, wenn sich nichts mehr bewegt
+    $settled = { (Tunnel $a) -eq 'Running' -and (Tunnel $b) -eq 'Stopped' -and (Field (Raw-Status) 'GUARD' 1) -eq '0' }
+    $null = Wait-Until $settled 45
     $cppStatus = Raw-Status
     $cppFw = Invoke-FirewallCheck 'C++' "$dir\strict.ini" "$dir\ci.ini" $outside
 
     # --- Umstellen auf die Rust-Programmdatei: gleicher Pfad, gleiches Konto, gleiche Rechte
     Stop-Service WgAutoSwitch
-    Copy-Item $Rust $svcExe -Force
+    # der eben beendete Dienstprozess gibt die Datei manchmal erst nach einem Moment frei
+    if (-not (Wait-Until { try { Copy-Item $Rust $svcExe -Force; $true } catch { $false } })) { throw "$svcExe bleibt gesperrt" }
     # Ab hier zaehlen Fehler im Protokoll: 1.10.0 kann einen eben gestarteten Tunnel nicht anhalten (Fehler 1052/1061)
     $rustSince = Get-Date
     Start-Service WgAutoSwitch
@@ -127,6 +137,7 @@ try {
     # Gleicher Zustand -> gleicher Statusblock (ohne Zaehler und Version)
     $norm = { param($t) ($t -split "`n" | Where-Object { $_ -and $_ -notmatch '^(SEQ|VER|HEALTH)\t' } |
         ForEach-Object { if ($_ -match '^TUN\t') { ($_ -split "`t")[0..2] -join "`t" } else { $_ } }) -join "`n" }
+    $null = Wait-Until $settled
     $rustStatus = Raw-Status
     $same = (& $norm $cppStatus) -ceq (& $norm $rustStatus)
     Check 'Statusblock wie C++' $same "`n--- C++:`n$cppStatus`n--- Rust:`n$rustStatus"
@@ -237,7 +248,7 @@ try {
     Check 'keine Fehler im Ereignisprotokoll' ($errors.Count -eq 0) (($errors | ForEach-Object { $_.Text }) -join ' | ')
 
     # --- install/uninstall: gleicher Ablauf mit beiden Versionen, von einem leeren Rechner aus
-    $r = Wgas $Cpp @('uninstall', '/purge')
+    $r = Remove-Everything
     Check 'Rechner leer' ($r.Code -eq 0 -and -not (Test-Path $dataDir) -and -not (Test-Path $progDir)) $r.Out
     $cppRun = Invoke-InstallRun 'C++' $Cpp "$dir\ci.ini"
     $rustRun = Invoke-InstallRun 'Rust' $Rust "$dir\ci.ini"
@@ -251,12 +262,11 @@ try {
 } finally {
     Write-Host '--- Ereignisprotokoll'
     Events | ForEach-Object { Write-Host "$($_.Time.ToString('HH:mm:ss.fff')) $(@{ 2 = 'Fehler'; 3 = 'Warnung'; 4 = 'Info' }[[int]$_.Level]): $($_.Text)" }
-    # Aufraeumen mit der C++-Referenz: spaetere Schritte erwarten einen Rechner ohne WG-AutoSwitch
+    # Aufraeumen: spaetere Schritte erwarten einen Rechner ohne WG-AutoSwitch
     Remove-NetIPAddress -IPAddress 127.0.0.9 -Confirm:$false -ErrorAction SilentlyContinue
     Stop-Service WgAutoSwitch -ErrorAction SilentlyContinue
-    $r = Wgas $Cpp @('uninstall', '/purge')
-    # 1.10 meldet auch dann einen Fehler, wenn der Datenordner schon weg ist
-    if ($r.Code -ne 0 -and (Test-Path $dataDir)) { $script:failed++; Write-Host "FEHLER  uninstall /purge: $($r.Out)" }
+    $r = Remove-Everything
+    if ($r.Code -ne 0) { $script:failed++; Write-Host "FEHLER  uninstall /purge: $($r.Out)" }
     # Eine liegengebliebene Rust-Datei gleicher Version ersetzte das MSI im naechsten Schritt nicht
     Check 'Programmdatei, Daten und Dienst entfernt' (-not (Test-Path $svcExe) -and -not (Test-Path $dataDir) -and -not (Get-Service WgAutoSwitch -ErrorAction SilentlyContinue))
 }

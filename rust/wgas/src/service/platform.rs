@@ -11,7 +11,8 @@ use super::host::Waits;
 use super::timers;
 use crate::engine::{Platform, Timer};
 use crate::scm::{Scm, TState, query_tunnel};
-use crate::wfp::Firewall;
+use crate::store::paths::Paths;
+use crate::wfp::{Firewall, tunnel_hosts};
 use std::rc::Rc;
 use windows_sys::Win32::System::Services::SC_MANAGER_CONNECT;
 
@@ -20,7 +21,7 @@ pub struct WinPlatform {
     pub waits: Rc<Waits>,
     /// Filter der Portal-Anmeldung und des Leckschutzes
     pub firewall: Firewall,
-    pub wg_exe: String,
+    pub paths: Paths,
 }
 
 impl Platform for WinPlatform {
@@ -40,7 +41,7 @@ impl Platform for WinPlatform {
         crate::net::tunnel_luid(alias)
     }
     fn guard_apply(&mut self, luid: u64) -> u32 {
-        self.firewall.guard_apply(&self.wg_exe, luid)
+        self.firewall.guard_apply(&tunnel_hosts(&self.paths), luid)
     }
     fn guard_stop(&mut self) {
         self.firewall.guard_stop();
@@ -52,7 +53,7 @@ impl Platform for WinPlatform {
         crate::browser::resolve(requested)
     }
     fn portal_fw_start(&mut self, browser: &str) -> u32 {
-        self.firewall.portal_start(browser, &self.wg_exe)
+        self.firewall.portal_start(browser, &tunnel_hosts(&self.paths))
     }
     fn portal_fw_stop(&mut self) {
         self.firewall.portal_stop();

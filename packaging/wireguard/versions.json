@@ -1,0 +1,20 @@
+{
+  "wireguardWindows": {
+    "repository": "https://github.com/WireGuard/wireguard-windows.git",
+    "tag": "v1.1.1",
+    "commit": "f0605c3e3dcc5ff801e19158fd6255378b99e17c"
+  },
+  "wireguardNt": {
+    "version": "1.1",
+    "url": "https://download.wireguard.com/wireguard-nt/wireguard-nt-1.1.zip",
+    "sha256": "dceb30a9bc4be48cce0f74160fc88a585a2c2627366e8f846fc6658f9038dace"
+  },
+  "go": {
+    "url": "https://go.dev/dl/go1.27.1.windows-amd64.zip",
+    "sha256": "a3911b5e0e1b1053f25ed0675f4c1c6aad1e2bfcf253df2b9be4caabd2edd95d"
+  },
+  "llvmMingw": {
+    "url": "https://download.wireguard.com/windows-toolchain/distfiles/llvm-mingw-20260311-ucrt-x86_64.zip",
+    "sha256": "dd4c67d98959479c7be2fb6709ba074475991590848cb9d0eb2620be06b182e1"
+  }
+}

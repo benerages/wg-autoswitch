@@ -1,0 +1,48 @@
+# WG-AutoSwitch liefert WireGuard mit und muss es deshalb selbst aktuell halten. Jeden Montag: Gibt es eine neuere Version
+# als in packaging/wireguard/versions.json, entsteht je Version genau ein Issue. Scheitert die Abfrage, scheitert der Lauf.
+name: WireGuard versions
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.repository == 'benerages/wg-autoswitch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Compare versions
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tags = Join-Path $env:RUNNER_TEMP 'tags.json'
+          $nt = Join-Path $env:RUNNER_TEMP 'nt.html'
+          gh api 'repos/WireGuard/wireguard-windows/tags?per_page=100' | Set-Content $tags
+          if ($LASTEXITCODE -ne 0) { throw "Tags nicht lesbar ($LASTEXITCODE)" }
+          Invoke-WebRequest 'https://download.wireguard.com/wireguard-nt/' -OutFile $nt -MaximumRetryCount 3 -RetryIntervalSec 10
+          $new = @(./packaging/wireguard/Check-Versions.ps1 -Tags $tags -NtIndex $nt)
+          Write-Host "$($new.Count) neue Version(en)"
+          # auch geschlossene Issues zaehlen: eine bewusst uebersprungene Version wird nicht wieder gemeldet
+          $known = gh issue list --state all --limit 500 --search 'in:title "WireGuard update:"' --json title --jq '.[].title'
+          if ($LASTEXITCODE -ne 0) { throw "Issues nicht lesbar ($LASTEXITCODE)" }
+          foreach ($v in $new) {
+            $title = "WireGuard update: $($v.Name) $($v.Version)"
+            if ($known -contains $title) { Write-Host "schon gemeldet: $title"; continue }
+            $body = "WG-AutoSwitch bundles $($v.Name) $($v.Pinned); version $($v.Version) is available: $($v.Url)`n`n" +
+              "Check the changes for security fixes, update packaging/wireguard/versions.json (tag, commit, checksums; Go and llvm-mingw as in build.bat of that tag) and publish a new version."
+            gh issue create --title $title --body $body
+            if ($LASTEXITCODE -ne 0) { throw "Issue nicht angelegt ($LASTEXITCODE)" }
+          }

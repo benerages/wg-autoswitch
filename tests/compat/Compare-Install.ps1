@@ -38,6 +38,22 @@ public static string Sddl(string layer) {
 $fwLayers = '', 'c38d57d1-05a7-4c33-904f-7fbceee60e82', '4a72393b-319f-44bc-84c3-ba54dcb3b6b4',
     'e1cd9fe7-f4b5-4273-96c0-592e487b8650', 'a3b42c97-9f04-4672-b87e-cee9c483257f'
 
+# Mit 2.1 mitgeliefert, in 1.10.0 nicht vorhanden
+$wgFiles = 'wgas-tunnel.exe', 'tunnel.dll', 'wireguard.dll', 'LICENSES-WireGuard.txt'
+
+# Bekannte Unterschiede ab 2.1 angleichen: eigene Tunneldienste (Name, Programm, Anzeigename), mitgelieferte Dateien,
+# Protokoll von WireGuard im Tunnelordner. install stellt in 2.1 alle Tunnel auf eigene Dienste um (auch wgas-ci-d,
+# das bis dahin keinen hatte); sie gehen schon bei uninstall /nofiles mit. restore vor install legt fuer die Laufzeitkopie den Programmordner an.
+function ConvertTo-Common([string[]] $lines, [string] $step) {
+    $lines = $lines -replace 'WgAutoSwitchTunnel\$', 'WireGuardTunnel$'
+    $lines = $lines -replace 'BINARY_PATH_NAME\s+: "[^"]+" /(?:tunnelservice|service) "?([^"]+?)"? / ', 'KONFIGURATION $1 / ' -replace 'DISPLAY_NAME\s+: (WireGuard Tunnel: |WG-AutoSwitch tunnel: )', 'ANZEIGE '
+    $lines = $lines -notmatch "\\log\.bin \||^Programm ($(($wgFiles | ForEach-Object { [regex]::Escape($_) }) -join '|')) "
+    $lines = $lines -notmatch 'Tunnel\$wgas-ci-d |^Tunnel .+ (no longer needs the WireGuard app|was set up again)\.'
+    if ($step -in 'uninstall /nofiles', 'uninstall /purge') { $lines = $lines -notmatch 'Tunnel\$wgas-ci-|^Tunnel .+ removed' }
+    if ($step -like 'restore*' -and $step -ne 'restore mit laufendem Dienst') { $lines = $lines -notmatch "^Rechte $([regex]::Escape($progDir)) \|" }
+    $lines
+}
+
 function Get-Sddl([string] $path) {
     # Get-Acl zeigt ohne Sonderrechte Besitzer, Gruppe und DACL
     if (Test-Path -LiteralPath $path) { (Get-Acl -LiteralPath $path).Sddl } else { 'fehlt' }
@@ -48,7 +64,7 @@ function Get-SetupState([string] $source) {
     # Der Dienst schaltet noch: erst festhalten, wenn sich 3 s lang nichts mehr bewegt
     $seen = @{ State = ''; Since = Get-Date }
     $null = Wait-Until {
-        $now = (Get-Service 'WgAutoSwitch', 'WireGuardTunnel$*' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)=$($_.Status)" }) -join ' '
+        $now = (Get-Service 'WgAutoSwitch', 'WireGuardTunnel$*', 'WgAutoSwitchTunnel$*' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)=$($_.Status)" }) -join ' '
         if ($now -ne $seen.State) { $seen.State = $now; $seen.Since = Get-Date }
         -not $now -or ($now -notmatch 'Pending' -and ((Get-Date) - $seen.Since).TotalSeconds -ge 3)
     }
@@ -56,14 +72,14 @@ function Get-SetupState([string] $source) {
         "sc $q | $((& sc.exe $q WgAutoSwitch | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' / ')"
     }
     "Dienst $((Get-Service WgAutoSwitch -ErrorAction SilentlyContinue).Status)"
-    foreach ($s in Get-Service 'WireGuardTunnel$*' -ErrorAction SilentlyContinue | Sort-Object Name) {
+    foreach ($s in Get-Service 'WireGuardTunnel$*', 'WgAutoSwitchTunnel$*' -ErrorAction SilentlyContinue | Sort-Object { ($_.Name -split '\$')[1] }) {
         "Tunnelstatus $($s.Name) $($s.Status)"
         "$($s.Name) | $((& sc.exe qc $s.Name | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' / ')"
         "$($s.Name) sdshow | $((& sc.exe sdshow $s.Name) -join '')"
     }
     foreach ($p in $progDir, $dataDir, $tunDir, $cfgFile) { "Rechte $p | $(Get-Sddl $p)" }
     foreach ($f in Get-ChildItem $dataDir -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object FullName) { "$($f.FullName) | $(Get-Sddl $f.FullName)" }
-    foreach ($f in Get-ChildItem $progDir -Force -ErrorAction SilentlyContinue | Sort-Object Name) {
+    foreach ($f in Get-ChildItem $progDir -File -Force -ErrorAction SilentlyContinue | Sort-Object Name) {
         $src = Join-Path $source $f.Name
         "Programm $($f.Name) wie Quelle: $((Test-Path $src) -and (Get-FileHash $src).Hash -eq (Get-FileHash $f.FullName).Hash) | $(Get-Sddl $f.FullName)"
     }
@@ -85,6 +101,7 @@ function Invoke-InstallRun([string] $label, [string] $exe, [string] $ini) {
     New-Item -ItemType Directory $zip | Out-Null
     Copy-Item $exe "$zip\wgas.exe"
     Copy-Item (Join-Path (Split-Path $Cpp) 'wgas-gui.exe') $zip
+    if ($label -eq 'Rust') { foreach ($f in $wgFiles) { Copy-Item (Join-Path (Split-Path $exe) $f) $zip } }
     $new = "$zip\wgas.exe"
     $log = [ordered]@{}
     $step = {
@@ -96,6 +113,11 @@ function Invoke-InstallRun([string] $label, [string] $exe, [string] $ini) {
 
     # Leerer Rechner: Beispielkonfiguration, Dienst laeuft, Hinweise fuer die naechsten Schritte
     & $step 'install auf leerem Rechner' 0 @('install')
+    if ($label -eq 'Rust') {
+        $want = Get-Sddl $svcExe
+        $bad = @($wgFiles | Where-Object { -not (Test-Path "$progDir\$_") -or (Get-FileHash "$progDir\$_").Hash -ne (Get-FileHash "$zip\$_").Hash -or (Get-Sddl "$progDir\$_") -ne $want })
+        Check "$($label): WireGuard-Bestandteile kopiert, Rechte wie wgas.exe" ($bad.Count -eq 0) ($bad -join ', ')
+    }
     & $step 'uninstall behaelt Daten' 0 @('uninstall')
 
     # Altbestand: c = Klartext mit Dienst (<= 1.5.2), d = nur Klartextdatei, e = verschluesselt und Klartext
@@ -109,7 +131,7 @@ function Invoke-InstallRun([string] $label, [string] $exe, [string] $ini) {
     & $step 'install mit Altbestand' 0 @('install')
     Check "${label}: Standardtunnel laeuft" (Wait-Until { (Tunnel $a) -eq 'Running' })
     $sid = [Security.Principal.NTAccount]::new('NT SERVICE\WgAutoSwitch').Translate([Security.Principal.SecurityIdentifier]).Value
-    Check "${label}: Dienst darf Tunnel schalten" ("$(& sc.exe sdshow "WireGuardTunnel`$wgas-ci-c")".Contains($sid))
+    Check "${label}: Dienst darf Tunnel schalten" ("$(& sc.exe sdshow (Get-TunnelService 'wgas-ci-c').Name)".Contains($sid))
     Check "${label}: Klartext umgestellt" (-not (Test-Path "$tunDir\wgas-ci-c.conf") -and -not (Test-Path "$tunDir\wgas-ci-d.conf") -and (Test-Path "$tunDir\wgas-ci-e.conf"))
     $rsp = Raw-Request "portal`tstart"
     $null = Raw-Request "portal`tstop"
@@ -134,7 +156,7 @@ function Invoke-InstallRun([string] $label, [string] $exe, [string] $ini) {
     New-Item -ItemType Directory -Force "$tunDir\edit", "$dataDir\update" | Out-Null
     foreach ($f in "$tunDir\edit\x.conf", "$tunDir\notiz.txt", "$dataDir\update\paket.msi", "$dataDir\update.log", "$dataDir\update-msi.log") { Set-Content $f 'x' }
     & $step 'uninstall /purge' 0 @('uninstall', '/purge')
-    Check "${label}: nichts bleibt zurueck" (-not (Test-Path $dataDir) -and -not (Test-Path $progDir) -and -not (Get-Service 'WireGuardTunnel$*' -ErrorAction SilentlyContinue))
+    Check "${label}: nichts bleibt zurueck" (-not (Test-Path $dataDir) -and -not (Test-Path $progDir) -and -not (Get-Service 'WireGuardTunnel$*', 'WgAutoSwitchTunnel$*' -ErrorAction SilentlyContinue))
     & $step 'uninstall ohne Installation' 0 @('uninstall')
     # Fremder Ordner an unserem Platz (Vorab-Anlage durch einen Benutzer): install bricht ab
     New-Item -ItemType Directory $dataDir | Out-Null
@@ -163,7 +185,7 @@ function Compare-InstallRuns($cpp, $rust) {
     foreach ($name in $cpp.Keys) {
         $known = @($rust[$name] -match '\b1052\b')
         Check "${name}: Rust haelt gestartete Tunnel an" ($known.Count -eq 0) ($known -join ' | ')
-        $diff = @(Compare-Object -CaseSensitive -SyncWindow 0 @($cpp[$name] -replace $title, '$1<Version>' -notmatch '\b1052\b|^Tunnelstatus ') @($rust[$name] -replace $title, '$1<Version>' -notmatch '^Tunnelstatus '))
+        $diff = @(Compare-Object -CaseSensitive -SyncWindow 0 @((ConvertTo-Common $cpp[$name] $name) -replace $title, '$1<Version>' -notmatch '\b1052\b|^Tunnelstatus ') @((ConvertTo-Common $rust[$name] $name) -replace $title, '$1<Version>' -notmatch '^Tunnelstatus '))
         Check "$name wie C++ ($($cpp[$name].Count) Zeilen)" ($cpp[$name].Count -gt 15 -and $diff.Count -eq 0)
         $diff | Select-Object -First 12 | ForEach-Object { Write-Host "  $($_.SideIndicator) $($_.InputObject)" }
     }

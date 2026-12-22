@@ -171,6 +171,35 @@ pub fn is_secure_object(path: &str) -> bool {
     true
 }
 
+/// Gehoeren beide Dateien demselben Konto? `false` auch, wenn sich ein Besitzer nicht lesen laesst.
+pub fn same_owner(a: &str, b: &str) -> bool {
+    let owner = |path: &str| {
+        let (h, _) = open_no_reparse(path, READ_CONTROL).ok()?;
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let null = std::ptr::null_mut();
+        // SAFETY: Ausgabezeiger beschreibbar; sd wird mit LocalFree freigegeben, owner zeigt hinein.
+        let se = unsafe {
+            GetSecurityInfo(
+                h.raw(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                null,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        (se == 0 && !owner.is_null()).then_some((owner, Local(sd)))
+    };
+    match (owner(a), owner(b)) {
+        // SAFETY: beide SIDs gelten, solange die Beschreiber leben.
+        (Some((x, _x)), Some((y, _y))) => unsafe { windows_sys::Win32::Security::EqualSid(x, y) != 0 },
+        _ => false,
+    }
+}
+
 /// `ConfigIsSecure`: Datenordner und config.ini sicher; sonst die Meldung (mit Pfad der config.ini).
 pub fn config_is_secure(p: &Paths) -> Result<(), String> {
     if is_secure_object(&p.data_dir) && is_secure_object(&p.cfg) {

@@ -23,15 +23,15 @@ use crate::store::acl::{SDDL_ADMIN_DIR, admin_sddl, create_secure_dir, service_s
 use crate::store::files::{read_small_file, write_new_secure_file};
 use crate::store::paths::Paths;
 use crate::tunnels::{
-    TunnelUndo, finish_tunnel_tx, install_tunnel_tx, leftover_tunnel_bak, read_tunnel_config, rollback_tunnel,
-    tunnel_config_exists, tunnel_file_path, tunnel_files, tunnel_service_conf_path,
+    Existing, TunnelUndo, existing, finish_tunnel_tx, install_tunnel_tx, leftover_tunnel_bak, read_tunnel_config,
+    rollback_tunnel, tunnel_config_exists, tunnel_file_path, tunnel_files, tunnel_service_conf_path,
 };
 use crate::win::{Secret, last_error};
 use wgas_core::backup::{K_BACKUP_CONFIG, K_BACKUP_TUNNEL};
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_FORMAT, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_DATA, ERROR_INVALID_PASSWORD,
 };
-use windows_sys::Win32::System::Services::SC_MANAGER_CONNECT;
+use windows_sys::Win32::System::Services::{SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE};
 
 /// `CheckRestoreConfig`: Inhalt wie bei setconfig pruefen, ohne die aktive Datei anzufassen.
 fn check_config(p: &Paths, data: &[u8], sid: Option<&str>) -> bool {
@@ -75,8 +75,10 @@ fn check_all(p: &Paths, config: &[u8], tunnels: &[&Entry], sid: Option<&str>) ->
             return false;
         }
     }
-    if !tunnels.is_empty() && !file_exists(&p.wg_exe) {
-        print_error(t("WireGuard für Windows nicht installiert"), ERROR_FILE_NOT_FOUND);
+    if !tunnels.is_empty()
+        && let Err(e) = crate::runtime::source(p)
+    {
+        print_error(t("WireGuard-Bestandteile bereitstellen"), e);
         return false;
     }
     true
@@ -117,7 +119,8 @@ fn restore_tunnels(
             out(&cfmt(t("Tunnel «%ls» ist unverändert.\n"), &name));
             continue;
         }
-        let existed = query_tunnel(scm, &e.name) != TState::Missing || tunnel_config_exists(p, &e.name);
+        let existed =
+            matches!(existing(scm, p, &e.name), Existing::Own | Existing::Ours) || tunnel_config_exists(p, &e.name);
         let Some(u) = install_tunnel_tx(p, scm, &e.name, data, sid, true) else {
             err(&cfmt(t("Fehler: Tunnel «%ls» konnte nicht wiederhergestellt werden (siehe oben).\n"), &name));
             return false;
@@ -168,7 +171,7 @@ fn restore_entries(p: &Paths, entries: &[Entry]) -> i32 {
         out(t("Es wurde nichts geändert.\n"));
         return 1;
     };
-    let Some(scm) = Scm::open(SC_MANAGER_CONNECT) else {
+    let Some(scm) = Scm::open(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE) else {
         print_error(t("Dienststeuerung öffnen"), last_error());
         return 1;
     };

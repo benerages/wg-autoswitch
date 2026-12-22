@@ -1,0 +1,25 @@
+[package]
+name = "wgas-tunnel"
+version = "2.1.0"
+description = "WG-AutoSwitch: hostet einen WireGuard-Tunnel als Windows-Dienst (wgas-tunnel.exe)"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[lib]
+name = "wgas_tunnel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wgas-tunnel"
+path = "src/main.rs"
+
+[dependencies]
+wgas-core = { path = "../wgas-core" }
+
+[target.'cfg(windows)'.dependencies]
+# nur Pfade und Rechtepruefung (store::paths, store::acl)
+wgas = { path = "../wgas" }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

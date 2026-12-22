@@ -11,6 +11,7 @@
 use super::Ctx;
 use super::common::{SVC_NAME, commit_failsafe, file_exists, print_error, validate_config};
 use super::out::{self, Mode, out, warn};
+use super::takeover::{self, InstallGuard};
 use crate::cfmt::{Arg, cfmt};
 use crate::i18n::t;
 use crate::scm::{self, SVC_WAIT_MS, Scm, TState, query_tunnel};
@@ -27,6 +28,7 @@ use crate::tunnels::{
 use crate::win::{last_error, secure_zero, wide};
 use std::os::windows::fs::MetadataExt;
 use wgas_core::backup::K_MAX_TUNNEL_BYTES;
+use wgas_core::types::LeakMode;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_GEN_FAILURE};
 use windows_sys::Win32::Storage::FileSystem::{
     CopyFileW, CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -95,14 +97,6 @@ fn step<T>(what: &str, r: Result<T, u32>) -> Option<T> {
 
 pub fn run(ctx: &Ctx) -> i32 {
     let p = &ctx.paths;
-    if !file_exists(&p.wg_exe) {
-        warn(&cfmt(
-            t(
-                "WARNUNG: WireGuard für Windows nicht gefunden (%ls).\n         Bitte zuerst installieren: https://www.wireguard.com/install/\n",
-            ),
-            &[Arg::S(&p.wg_exe)],
-        ));
-    }
     let Some(scm) = Scm::open(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE | SC_MANAGER_ENUMERATE_SERVICE) else {
         print_error(t("Dienststeuerung öffnen"), last_error());
         return 1;
@@ -110,7 +104,10 @@ pub fn run(ctx: &Ctx) -> i32 {
     let mut svc = scm.service(SVC_NAME, SERVICE_ALL_ACCESS).ok();
     // lief die alte Version, startet ein Abbruch sie wieder
     let was_active = svc.as_ref().and_then(scm::service_status).is_some_and(|ss| ss.dwCurrentState != SERVICE_STOPPED);
-    let Some(done) = set_up(p, &scm, &mut svc) else {
+    // Hat das MSI bzw. "wgas update" ihn angehalten, bleibt er nach einem Fehler aus: ein laufender neuer Dienst sperrte
+    // wgas.exe, und die alte Version kaeme nicht zurueck
+    let start_anyway = was_active || svc.is_none();
+    let Some(done) = set_up(p, &scm, &mut svc, start_anyway) else {
         if let Some(s) = svc.as_ref().filter(|_| was_active) {
             let _ = scm::start_service(s);
         }
@@ -134,7 +131,8 @@ struct Done {
 }
 
 /// Alle Schritte; `None` = abgebrochen (Meldung ausgegeben). `svc` ist danach der Dienst, falls es ihn gibt.
-fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>) -> Option<Done> {
+/// `start_anyway`: den Dienst auch dann starten, wenn vorher etwas fehlschlug.
+fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>, start_anyway: bool) -> Option<Done> {
     // Aktualisierung: alte Version anhalten - Dateien erst ersetzen, wenn sie wirklich steht.
     if let Some(s) = svc.as_ref() {
         step(t("Dienst anhalten"), scm::stop_and_wait(s, SVC_WAIT_MS))?;
@@ -149,12 +147,29 @@ fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>) -> Option<Done> {
     };
     let (cfg_secure, mut had_fail) = prepare_data(p, &sid)?;
 
+    // Eigene Tunneldienste laufen aus einer Kopie der mitgelieferten Dateien; ohne sie bleibt alles, wie es ist
+    let host = takeover::needed(p, scm)
+        .then(|| crate::runtime::deploy(p))
+        .and_then(|r| r.map_err(|e| warn_failed(t("WireGuard-Bestandteile bereitstellen"), e)).ok());
+    // Der Dienst steht und kann nicht sperren: das uebernimmt dieses Programm, solange ein laufender Tunnel wechselt
+    let mode = config_is_secure(p).and_then(|()| crate::config::load_config(&p.cfg));
+    let mode = mode.map_or(LeakMode::SWITCHING, |c| c.leak_mode);
+    let running = host.as_ref().and_then(|h| takeover::running_to_switch(p, scm, h));
+    let guard = match &running {
+        Some(name) => InstallGuard::hold(mode, p, name),
+        None => InstallGuard::default(),
+    };
     // Tunnel: Klartext-Altbestand verschluesseln, Starttyp Manuell + Start/Stop-Recht fuer den Dienst
-    if !migrate_legacy_tunnels(p, &sid) {
+    let plain = takeover::plain_services(p, scm);
+    if host.is_some() && !migrate_legacy_tunnels(p, &sid) {
         warn(t(
             "WARNUNG: Nicht alle Tunnel wurden auf verschlüsselte Speicherung umgestellt; die betroffenen Dateien und Dienste sind unverändert.\n",
         ));
     }
+    if let Some(name) = &running {
+        guard.refresh(name);
+    }
+    let changes = host.as_ref().map_or_else(Vec::new, |h| takeover::run(p, scm, &sid, h, &guard, plain));
     prepare_all_tunnels(p, Some(&sid)); // meldet Probleme selbst als Warnung
     // Portal-Anmeldung: Das Dienstkonto darf WFP-Transaktionen oeffnen und eigene Filter anlegen
     // (die Standardrechte der Filter-Engine erlauben das nur Administratoren und Netzwerkdiensten).
@@ -176,16 +191,32 @@ fn set_up(p: &Paths, scm: &Scm, svc: &mut Option<Scm>) -> Option<Done> {
         }
     }
 
+    // Gescheitert heisst: das MSI stellt die alte Version wieder her. Vor dem Start, damit der Dienst nicht dazwischenschaltet
+    if had_fail {
+        takeover::undo(p, scm, &sid, &changes, &guard);
+        if !start_anyway {
+            return None;
+        }
+    }
     // Starten - Erfolg erst, wenn der Dienst wirklich laeuft
     match scm::start_and_wait(s, SVC_WAIT_MS) {
         Err(e) => {
             print_error(t("Dienst starten"), e);
+            if !had_fail {
+                takeover::undo(p, scm, &sid, &changes, &guard);
+            }
             had_fail = true;
         }
-        Ok(()) => out(&cfmt(
-            t("Dienst «%ls» installiert und gestartet (startet automatisch mit Windows).\n"),
-            &[Arg::S(SVC_NAME)],
-        )),
+        Ok(()) => {
+            out(&cfmt(
+                t("Dienst «%ls» installiert und gestartet (startet automatisch mit Windows).\n"),
+                &[Arg::S(SVC_NAME)],
+            ));
+            guard.hand_over();
+        }
+    }
+    if !had_fail {
+        takeover::clean_up(p, scm);
     }
     Some(Done { had_fail, tunnels_ok })
 }
@@ -206,10 +237,18 @@ fn copy_programs(p: &Paths) -> Option<()> {
         return Some(());
     }
     step(t("Kopieren nach Programme"), copy_file(&own, &p.exe))?;
-    // Oberflaeche aus demselben Ordner mitnehmen, falls vorhanden.
+    // Oberflaeche und WireGuard-Bestandteile aus demselben Ordner mitnehmen, falls vorhanden.
     if let Some((folder, _)) = own.rsplit_once('\\') {
+        // nur alle zusammen: nie verschiedene Staende mischen
+        let files = || crate::runtime::FILES.iter().chain(&[crate::runtime::LICENSES]);
+        if files().all(|f| crate::runtime::trusted(&own, &format!(r"{folder}\{f}"))) {
+            for f in files() {
+                let from = format!(r"{folder}\{f}");
+                step(t("Kopieren nach Programme"), copy_file(&from, &format!(r"{}\{f}", p.prog_dir)))?;
+            }
+        }
         let gui = format!(r"{folder}\wgas-gui.exe");
-        if file_exists(&gui) && copy_file(&gui, &p.gui_exe).is_err() {
+        if crate::runtime::trusted(&own, &gui) && copy_file(&gui, &p.gui_exe).is_err() {
             warn(t("WARNUNG: wgas-gui.exe liess sich nicht kopieren (läuft sie noch? Im Tray beenden).\n"));
         }
     }
@@ -312,7 +351,7 @@ fn migrate_legacy_tunnels(p: &Paths, sid: &str) -> bool {
     if stems.is_empty() {
         return ok;
     }
-    let Some(scm) = Scm::open(SC_MANAGER_CONNECT) else {
+    let Some(scm) = Scm::open(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE) else {
         print_error(t("Dienststeuerung öffnen"), last_error());
         return false;
     };
