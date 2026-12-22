@@ -73,6 +73,11 @@ try {
     $null = Wgas @('connect', 'wgas-ci-b')
     $null = Run 'import ersetzt laufenden Tunnel' 0 @('import', "$work\neu\wgas-ci-b.conf")
     Check 'ersetzter Tunnel laeuft weiter, neue Gegenstelle antwortet' ((State 'wgas-ci-b') -eq 'Running' -and (Wait-Until { Test-Traffic $b2.Address }) -and -not (Test-Traffic $b.Address 2))
+    # Neuer Tunnel startet nicht (ungueltige Adresse): der bisherige laeuft weiter
+    New-Item -ItemType Directory -Force "$work\defekt" | Out-Null
+    Set-Content -Encoding ascii "$work\defekt\wgas-ci-b.conf" ($b2.Conf -replace 'Address = \S+', 'Address = 999.1.1.1/32')
+    $r = Run 'import eines Tunnels, der nicht startet' 1 @('import', "$work\defekt\wgas-ci-b.conf")
+    Check 'danach laeuft der bisherige' ((State 'wgas-ci-b') -eq 'Running' -and (Wait-Until { Test-Traffic $b2.Address })) $r.Out
     # abgebrochen, nachdem b schon ersetzt ist: config.ini laesst sich nicht sichern
     Remove-Item "$data\config.ini.bak" -Force -ErrorAction SilentlyContinue
     $null = New-Item -ItemType SymbolicLink "$data\config.ini.bak" -Target "$work\own.ini"
@@ -101,7 +106,7 @@ try {
     Write-Host "FEHLER  Abbruch: $_ $($_.ScriptStackTrace)"
 } finally {
     if ($script:failed) {
-        Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'WgAutoSwitch' } -MaxEvents 40 -ErrorAction SilentlyContinue | Sort-Object TimeCreated |
+        Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='WgAutoSwitch']]]" -MaxEvents 40 -ErrorAction SilentlyContinue | Sort-Object TimeCreated |
             ForEach-Object { Write-Host "$($_.TimeCreated.ToString('HH:mm:ss.fff')) $($_.Properties[0].Value)" }
     }
     $null = Wgas @('uninstall', '/purge')

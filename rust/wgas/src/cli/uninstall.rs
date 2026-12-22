@@ -12,12 +12,12 @@ use super::common::{SVC_NAME, print_error};
 use super::out::{err, out, warn};
 use crate::cfmt::{Arg, cfmt};
 use crate::i18n::t;
-use crate::scm::{self, Owner, SVC_WAIT_MS, Scm, TState, query_tunnel};
+use crate::scm::{self, Owner, SVC_WAIT_MS, Scm};
 use crate::store::acl::service_sid;
 use crate::store::files::{is_reparse_point, wipe_file};
 use crate::store::paths::Paths;
 use crate::store::registry;
-use crate::tunnels::{delete_own_service, remove_tunnel, tunnel_stem_from_file};
+use crate::tunnels::{Existing, delete_own_service, existing, remove_tunnel, tunnel_stem_from_file};
 use crate::win::{last_error, wide};
 use std::os::windows::fs::MetadataExt;
 use windows_sys::Win32::Foundation::{
@@ -134,7 +134,7 @@ pub fn purge_data(p: &Paths, scm: &Scm) -> bool {
             names.sort_by_key(|n| tunnel_stem_from_file(n).is_none());
             for name in names {
                 if let Some(stem) = tunnel_stem_from_file(&name) {
-                    let had_service = query_tunnel(scm, &stem) != TState::Missing;
+                    let had_service = matches!(existing(scm, p, &stem), Existing::Own | Existing::Ours);
                     if !remove_tunnel(p, scm, &stem) {
                         ok = false;
                     } else if had_service {
@@ -265,10 +265,20 @@ pub fn run(ctx: &Ctx, flags: Flags) -> i32 {
     i32::from(had_fail)
 }
 
+/// Alle eigenen Tunneldienste; `false` = Liste unvollstaendig (Meldung ausgegeben).
+fn own_tunnels(scm: &Scm) -> (Vec<scm::Known>, bool) {
+    let (mut known, ok) = scm::enum_tunnels(Some(scm), None);
+    if !ok {
+        print_error(t("Tunnel-Dienste auflisten"), last_error());
+    }
+    known.retain(|k| k.owner == Owner::Own);
+    (known, ok)
+}
+
 /// Eigene Tunnel anhalten, auch solche ohne Tunneldatei: sie halten sonst log.bin im Tunnelordner offen.
 fn stop_own_tunnels(scm: &Scm) -> bool {
-    let (known, mut ok) = scm::enum_tunnels(Some(scm), None);
-    for k in known.iter().filter(|k| k.owner == Owner::Own) {
+    let (known, mut ok) = own_tunnels(scm);
+    for k in known {
         let e = scm::stop_service(scm, Owner::Own, &k.name, scm::TUNNEL_WAIT_MS);
         if e != 0 {
             print_error(t("Tunnel anhalten"), e);
@@ -280,8 +290,8 @@ fn stop_own_tunnels(scm: &Scm) -> bool {
 
 /// Alle eigenen Tunneldienste und die Laufzeitkopien entfernen; `false` = etwas bleibt zurueck (Meldung ausgegeben).
 fn remove_own_tunnels(p: &Paths, scm: &Scm) -> bool {
-    let (known, mut ok) = scm::enum_tunnels(Some(scm), None);
-    for k in known.iter().filter(|k| k.owner == Owner::Own) {
+    let (known, mut ok) = own_tunnels(scm);
+    for k in known {
         if let Err(e) = delete_own_service(scm, &k.name) {
             print_error(t("Tunnel-Dienst entfernen"), e);
             ok = false;

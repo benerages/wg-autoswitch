@@ -136,6 +136,34 @@ fn clean_unused_keeps_running_hosts() {
     }
     assert_eq!(std::fs::read(other.join("tunnel.dll")).unwrap(), b"fremd");
     drop(lock);
+    // der ganze Laufzeitordner als Umleitung: nichts dahinter loeschen
+    let junction = d.root.join("runtime2");
+    let ok =
+        std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&junction).arg(&d.runtime).output();
+    assert!(ok.unwrap().status.success());
+    runtime::clean_unused_in(junction.to_str().unwrap(), &[]);
+    assert!(Path::new(&used).exists());
+}
+
+#[test]
+fn staged_copies_are_no_hosts() {
+    let d = Dirs::new("staged");
+    let host = runtime::deploy_in(&d.src, &d.runtime).unwrap();
+    let tmp = Path::new(&d.runtime).join(".2.1.0-0123abcd.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    std::fs::write(tmp.join(runtime::HOST), b"halb").unwrap();
+    assert_eq!(runtime::hosts_in(&d.runtime), [host]);
+}
+
+#[test]
+fn only_files_of_the_same_owner_are_trusted() {
+    let d = Dirs::new("trusted");
+    let (exe, dll) = (format!(r"{}\wgas-tunnel.exe", d.src), format!(r"{}\tunnel.dll", d.src));
+    let system = format!(r"{}\System32\kernel32.dll", std::env::var("SystemRoot").unwrap());
+    assert!(runtime::trusted(&exe, &dll));
+    assert!(runtime::trusted(&exe, &system)); // nur TrustedInstaller schreibt
+    assert!(!runtime::trusted(&system, &dll)); // fremde Datei neben dem Programm
+    assert!(!runtime::trusted(&exe, &format!(r"{}\fehlt", d.src)));
 }
 
 #[test]

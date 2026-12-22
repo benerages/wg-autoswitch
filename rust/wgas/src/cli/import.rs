@@ -37,7 +37,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, GetFileInformationByHandle, GetFileSizeEx, OPEN_EXISTING, ReadFile,
 };
-use windows_sys::Win32::System::Services::SC_MANAGER_CONNECT;
+use windows_sys::Win32::System::Services::{SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE};
 
 fn w16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -246,7 +246,7 @@ pub fn import(ctx: &Ctx, files: &[String]) -> i32 {
         print_error(t("Dateirechte setzen"), e);
         return 1;
     }
-    let Some(scm) = Scm::open(SC_MANAGER_CONNECT) else {
+    let Some(scm) = Scm::open(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE) else {
         print_error(t("Dienststeuerung öffnen"), last_error());
         return 1;
     };

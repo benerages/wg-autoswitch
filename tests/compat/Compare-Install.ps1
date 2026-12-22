@@ -42,11 +42,15 @@ $fwLayers = '', 'c38d57d1-05a7-4c33-904f-7fbceee60e82', '4a72393b-319f-44bc-84c3
 $wgFiles = 'wgas-tunnel.exe', 'tunnel.dll', 'wireguard.dll', 'LICENSES-WireGuard.txt'
 
 # Bekannte Unterschiede ab 2.1 angleichen: eigene Tunneldienste (Name, Programm, Anzeigename), mitgelieferte Dateien,
-# Protokoll von WireGuard im Tunnelordner. wgas-ci-c wird in 2.1 zum eigenen Dienst und geht bei uninstall mit.
-function ConvertTo-Common([string[]] $lines) {
+# Protokoll von WireGuard im Tunnelordner. wgas-ci-c wird in 2.1 zum eigenen Dienst und geht schon bei uninstall /nofiles
+# mit. restore vor install legt fuer die Laufzeitkopie den Programmordner an.
+function ConvertTo-Common([string[]] $lines, [string] $step) {
     $lines = $lines -replace 'WgAutoSwitchTunnel\$', 'WireGuardTunnel$'
     $lines = $lines -replace 'BINARY_PATH_NAME\s+: "[^"]+" /(?:tunnelservice|service) "?([^"]+?)"? / ', 'KONFIGURATION $1 / ' -replace 'DISPLAY_NAME\s+: (WireGuard Tunnel: |WG-AutoSwitch tunnel: )', 'ANZEIGE '
-    $lines -notmatch "\\log\.bin \||^Programm ($(($wgFiles | ForEach-Object { [regex]::Escape($_) }) -join '|')) |Tunnel\$wgas-ci-c |^Tunnel .wgas-ci-c. removed"
+    $lines = $lines -notmatch "\\log\.bin \||^Programm ($(($wgFiles | ForEach-Object { [regex]::Escape($_) }) -join '|')) "
+    if ($step -in 'uninstall /nofiles', 'uninstall /purge') { $lines = $lines -notmatch 'Tunnel\$wgas-ci-c |^Tunnel .wgas-ci-c. removed' }
+    if ($step -like 'restore*' -and $step -ne 'restore mit laufendem Dienst') { $lines = $lines -notmatch "^Rechte $([regex]::Escape($progDir)) \|" }
+    $lines
 }
 
 function Get-Sddl([string] $path) {
@@ -108,6 +112,11 @@ function Invoke-InstallRun([string] $label, [string] $exe, [string] $ini) {
 
     # Leerer Rechner: Beispielkonfiguration, Dienst laeuft, Hinweise fuer die naechsten Schritte
     & $step 'install auf leerem Rechner' 0 @('install')
+    if ($label -eq 'Rust') {
+        $want = Get-Sddl $svcExe
+        $bad = @($wgFiles | Where-Object { -not (Test-Path "$progDir\$_") -or (Get-FileHash "$progDir\$_").Hash -ne (Get-FileHash "$zip\$_").Hash -or (Get-Sddl "$progDir\$_") -ne $want })
+        Check "$($label): WireGuard-Bestandteile kopiert, Rechte wie wgas.exe" ($bad.Count -eq 0) ($bad -join ', ')
+    }
     & $step 'uninstall behaelt Daten' 0 @('uninstall')
 
     # Altbestand: c = Klartext mit Dienst (<= 1.5.2), d = nur Klartextdatei, e = verschluesselt und Klartext
@@ -175,7 +184,7 @@ function Compare-InstallRuns($cpp, $rust) {
     foreach ($name in $cpp.Keys) {
         $known = @($rust[$name] -match '\b1052\b')
         Check "${name}: Rust haelt gestartete Tunnel an" ($known.Count -eq 0) ($known -join ' | ')
-        $diff = @(Compare-Object -CaseSensitive -SyncWindow 0 @((ConvertTo-Common $cpp[$name]) -replace $title, '$1<Version>' -notmatch '\b1052\b|^Tunnelstatus ') @((ConvertTo-Common $rust[$name]) -replace $title, '$1<Version>' -notmatch '^Tunnelstatus '))
+        $diff = @(Compare-Object -CaseSensitive -SyncWindow 0 @((ConvertTo-Common $cpp[$name] $name) -replace $title, '$1<Version>' -notmatch '\b1052\b|^Tunnelstatus ') @((ConvertTo-Common $rust[$name] $name) -replace $title, '$1<Version>' -notmatch '^Tunnelstatus '))
         Check "$name wie C++ ($($cpp[$name].Count) Zeilen)" ($cpp[$name].Count -gt 15 -and $diff.Count -eq 0)
         $diff | Select-Object -First 12 | ForEach-Object { Write-Host "  $($_.SideIndicator) $($_.InputObject)" }
     }

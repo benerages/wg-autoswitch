@@ -202,7 +202,7 @@ fn copy_programs(p: &Paths) -> Option<()> {
     if let Some((folder, _)) = own.rsplit_once('\\') {
         for f in crate::runtime::FILES.iter().chain(&[crate::runtime::LICENSES]) {
             let from = format!(r"{folder}\{f}");
-            if file_exists(&from) {
+            if crate::runtime::trusted(&own, &from) {
                 step(t("Kopieren nach Programme"), copy_file(&from, &format!(r"{}\{f}", p.prog_dir)))?;
             }
         }
@@ -310,7 +310,7 @@ fn migrate_legacy_tunnels(p: &Paths, sid: &str) -> bool {
     if stems.is_empty() {
         return ok;
     }
-    let Some(scm) = Scm::open(SC_MANAGER_CONNECT) else {
+    let Some(scm) = Scm::open(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE) else {
         print_error(t("Dienststeuerung öffnen"), last_error());
         return false;
     };

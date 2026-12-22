@@ -11,12 +11,12 @@
 )]
 
 use crate::crypto::cng::{sha256, sha256_file};
-use crate::store::acl::create_secure_dir;
-use crate::store::files::file_exists;
+use crate::store::acl::{create_secure_dir, is_secure_object, same_owner};
+use crate::store::files::{file_exists, is_reparse_point};
 use crate::store::paths::Paths;
 use crate::win::{last_error, wide};
 use std::os::windows::fs::MetadataExt;
-use windows_sys::Win32::Foundation::{ERROR_CRC, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_CRC, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE};
 use windows_sys::Win32::Storage::FileSystem::{
     CopyFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
@@ -56,11 +56,17 @@ fn runtime_dir(p: &Paths) -> String {
     format!(r"{}\runtime", p.prog_dir)
 }
 
+/// Darf `file` neben dem laufenden Programm `exe` uebernommen werden? Nicht, wenn es jemand anders dazugelegt hat (ZIP in
+/// einem Ordner, in den alle schreiben): gleicher Besitzer wie das Programm, oder nur Administratoren schreiben.
+pub fn trusted(exe: &str, file: &str) -> bool {
+    file_exists(file) && (same_owner(exe, file) || is_secure_object(file))
+}
+
 /// Ordner mit den mitgelieferten Dateien: der dieses Programms (auch ein entpacktes ZIP), sonst der Programmordner.
 pub fn source(p: &Paths) -> Result<String, u32> {
-    let own = crate::process::own_path()?;
-    let own = own.rsplit_once('\\').map_or("", |(dir, _)| dir);
-    let complete = |dir: &&str| FILES.iter().all(|f| file_exists(&format!(r"{dir}\{f}")));
+    let exe = crate::process::own_path()?;
+    let own = exe.rsplit_once('\\').map_or("", |(dir, _)| dir);
+    let complete = |dir: &&str| FILES.iter().all(|f| trusted(&exe, &format!(r"{dir}\{f}")));
     [own, p.prog_dir.as_str()].into_iter().find(complete).map(str::to_string).ok_or(ERROR_FILE_NOT_FOUND)
 }
 
@@ -72,9 +78,18 @@ pub fn deploy(p: &Paths) -> Result<String, u32> {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(code(&e)),
         _ => {}
     }
+    // Von hier laeuft Code als SYSTEM: niemand ausser Administratoren darf Ordner oder Dateien austauschen koennen
+    if !is_secure_object(&p.prog_dir) {
+        return Err(ERROR_ACCESS_DENIED);
+    }
     let dir = runtime_dir(p);
     create_secure_dir(&dir, SDDL)?;
-    deploy_in(&src, &dir)
+    let host = deploy_in(&src, &dir)?;
+    let target = host.rsplit_once('\\').map_or("", |(d, _)| d);
+    if is_secure_object(target) && FILES.iter().all(|f| is_secure_object(&format!(r"{target}\{f}"))) {
+        return Ok(host);
+    }
+    Err(ERROR_ACCESS_DENIED)
 }
 
 /// Alle Kopien entfernen (Deinstallation, nachdem die Dienste weg sind).
@@ -128,6 +143,9 @@ fn copy_all(src: &str, dst: &str) -> Result<(), u32> {
 /// Einen Ordner mit unseren drei Dateien entfernen; fehlt er, ist das kein Fehler. Das Startprogramm zuerst: laeuft es
 /// noch, scheitert schon das, und der Ordner bleibt vollstaendig.
 fn remove(dir: &str) -> Result<(), u32> {
+    if is_reparse_point(dir) {
+        return std::fs::remove_dir(dir).map_err(|e| code(&e)); // nur die Umleitung selbst
+    }
     let gone = |r: std::io::Result<()>| match r {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(code(&e)),
         _ => Ok(()),
@@ -159,7 +177,10 @@ pub fn hosts(p: &Paths) -> Vec<String> {
 }
 
 pub fn hosts_in(runtime: &str) -> Vec<String> {
-    folders(runtime).into_iter().map(|d| format!(r"{d}\{HOST}")).filter(|h| file_exists(h)).collect()
+    // ".<Kennung>.tmp" ist ein Zwischenstand
+    let staged = |d: &String| d.rsplit_once('\\').is_some_and(|(_, n)| n.starts_with('.'));
+    let ready = folders(runtime).into_iter().filter(|d| !staged(d));
+    ready.map(|d| format!(r"{d}\{HOST}")).filter(|h| file_exists(h)).collect()
 }
 
 /// Kopien entfernen, auf die kein Dienst mehr zeigt (`used`: Startprogramme aller eigenen Dienste). Was noch laeuft,
@@ -169,6 +190,9 @@ pub fn clean_unused(p: &Paths, used: &[String]) {
 }
 
 pub fn clean_unused_in(runtime: &str, used: &[String]) {
+    if is_reparse_point(runtime) {
+        return; // nie durch eine Umleitung hindurch loeschen
+    }
     for dir in folders(runtime) {
         let host = format!(r"{dir}\{HOST}");
         if !used.iter().any(|u| u.eq_ignore_ascii_case(&host)) {
