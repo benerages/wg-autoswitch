@@ -52,6 +52,15 @@ function New-TestTunnel([string] $peer, [string] $name, [int] $nr, [string] $end
     [pscustomobject]@{ Name = $name; Conf = $conf; Address = "10.215.$nr.1"; Log = "$log.err" }
 }
 
+# Datenordner wie von wgas angelegt: Besitzer und Schreibrechte nur Administratoren und SYSTEM
+function Set-SecureData {
+    New-Item -ItemType Directory -Force $tunDir | Out-Null
+    foreach ($d in (Split-Path $tunDir), $tunDir) {
+        & icacls.exe $d /setowner '*S-1-5-32-544' /q | Out-Null
+        & icacls.exe $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /q | Out-Null
+    }
+}
+
 # Antwortet die Gegenstelle durch den Tunnel?
 function Test-Traffic([string] $address, [int] $timeout = 3) {
     try { (Invoke-WebRequest "http://$address/" -TimeoutSec $timeout -NoProxy).Content -eq 'wgas-peer' } catch { $false }

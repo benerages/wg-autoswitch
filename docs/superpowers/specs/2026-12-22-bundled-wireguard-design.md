@@ -47,7 +47,8 @@ Die Tunnel laufen dann über WireGuard-Bestandteile, die WG-AutoSwitch selbst mi
 - `tunnel.dll` (wireguard-windows, MIT) wird in der CI aus einem festen Commit gebaut (zuerst Tag v1.1.1), mit den
   dort festgelegten Versionen von Go und llvm-mingw, alle Downloads mit fester Prüfsumme. Kein eigener Patch.
 - Lizenztexte aller mitgelieferten Teile (wireguard-nt, wireguard-windows, Go und die Go-Module) kommen ins Paket.
-- Startprogramm in Rust mit derselben Härtung wie `wgas.exe` (statische Laufzeit, CFG, CET auf x64).
+- Startprogramm in Rust mit derselben Härtung wie `wgas.exe` (statische Laufzeit, CFG), aber ohne CET: `tunnel.dll`
+  enthält Go-Code, der seine Stapel selbst wechselt.
 - Paketgrösse: geschätzt 4 bis 6 MB statt 1,1 MB, kein festes Ziel.
 - Unsere Dateien bleiben ohne Authenticode-Signatur, wie heute.
 

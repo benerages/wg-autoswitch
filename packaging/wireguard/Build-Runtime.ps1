@@ -3,7 +3,8 @@
 #   wireguard.dll  unveraendert aus dem offiziellen Paket von wireguard-nt (signiert von WireGuard LLC)
 #   LICENSES-WireGuard.txt  Lizenzen aller Teile, die darin stecken (auch Go und seine Module)
 # Ergebnis: <OutDir>\{x64,arm64}\{tunnel.dll,wireguard.dll} und <OutDir>\LICENSES-WireGuard.txt. Alles wird vor der Ausgabe
-# geprueft. Laeuft auf jedem Windows-Rechner mit git; installiert nichts (Werkzeuge liegen unter -WorkDir).
+# geprueft. Laeuft mit PowerShell 7 auf jedem Windows-Rechner mit git; installiert nichts (Werkzeuge liegen unter -WorkDir).
+#Requires -Version 7
 param(
     [Parameter(Mandatory)] [string] $OutDir,
     [Parameter(Mandatory)] [string] $WorkDir
@@ -46,14 +47,15 @@ $mingw = (Get-ChildItem (Get-Archive 'mingw' $v.llvmMingw) -Directory | Select-O
 
 $src = Join-Path $WorkDir 'src'
 if (Test-Path $src) { Remove-Item -Recurse -Force $src }
-Invoke-Tool 'git clone' { git -c advice.detachedHead=false clone --quiet --depth 1 --branch $v.wireguardWindows.tag $v.wireguardWindows.repository $src }
+Invoke-Tool 'git clone' { git -c advice.detachedHead=false clone --quiet --no-checkout --depth 1 --branch $v.wireguardWindows.tag $v.wireguardWindows.repository $src }
 $commit = git -C $src rev-parse HEAD
 if ($commit -ne $v.wireguardWindows.commit) { throw "Tag $($v.wireguardWindows.tag) zeigt auf $commit, erwartet $($v.wireguardWindows.commit)" }
+Invoke-Tool 'git checkout' { git -C $src checkout --quiet $commit }
 
 # Schalter wie embeddable-dll-service/build.bat; GOTOOLCHAIN=local: nie ein anderes Go nachladen
 $saved = @{}
 $vars = @{
-    GOOS = 'windows'; CGO_ENABLED = '1'; GOTOOLCHAIN = 'local'; GOFLAGS = '-mod=readonly'; GOROOT = $go
+    GOOS = 'windows'; CGO_ENABLED = '1'; GOTOOLCHAIN = 'local'; GOWORK = 'off'; GOENV = 'off'; CGO_LDFLAGS = ''; GOFLAGS = '-mod=readonly'; GOROOT = $go
     GOPATH = (Join-Path $WorkDir 'gopath'); GOCACHE = (Join-Path $WorkDir 'gocache')
     CGO_CFLAGS = '-O3 -Wall -Wno-unused-function -Wno-switch -std=gnu11 -DWINVER=0x0A00'
     PATH = "$go\bin;$mingw\bin;$env:PATH"; GOARCH = ''; CC = ''
@@ -83,8 +85,17 @@ try {
         if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'WireGuard LLC') {
             throw "$($a.Out)\wireguard.dll: Signatur $($sig.Status), $($sig.SignerCertificate.Subject)"
         }
-        # eingebaute Module: "dep <pfad> <version>", bei Ersetzung folgt "=> <pfad> <version>"
-        $modules += go version -m $dll | ForEach-Object { if ($_ -match '^\t(dep|=>)\t(\S+)\t(\S+)') { [pscustomobject]@{ Kind = $Matches[1]; Path = $Matches[2]; Version = $Matches[3] } } }
+        # eingebaute Module: "dep <pfad> <version>"; eine Zeile "=> <pfad> <version>" danach ersetzt das vorige
+        $lines = @(go version -m $dll)
+        if ($LASTEXITCODE -ne 0) { throw "go version -m fehlgeschlagen ($LASTEXITCODE)" }
+        $found = [Collections.Generic.List[object]]::new()
+        foreach ($l in $lines) {
+            if ($l -notmatch '^\t(dep|=>)\t(\S+)\t(\S+)') { continue }
+            if ($Matches[1] -eq '=>') { $found.RemoveAt($found.Count - 1) }
+            $found.Add([pscustomobject]@{ Path = $Matches[2]; Version = $Matches[3] })
+        }
+        if ($found.Count -eq 0) { throw "$($a.Out)\tunnel.dll: keine Module gefunden" }
+        $modules += $found
         Write-Host ('{0}: tunnel.dll {1:N0} Bytes, wireguard.dll {2:N0} Bytes' -f $a.Out, (Get-Item $dll).Length, (Get-Item (Join-Path $dir 'wireguard.dll')).Length)
     }
 
@@ -99,6 +110,8 @@ try {
     & $add "wireguard.dll: wireguard-nt $($v.wireguardNt.version), unmodified, https://download.wireguard.com/wireguard-nt/" (Join-Path $nt 'LICENSE.txt')
     & $add "tunnel.dll: wireguard-windows $($v.wireguardWindows.tag), https://git.zx2c4.com/wireguard-windows/" (Join-Path $src 'COPYING')
     & $add "tunnel.dll: Go standard library and runtime, https://go.dev/" (Join-Path $go 'LICENSE')
+    & $add "tunnel.dll: LLVM compiler-rt (llvm-mingw), https://github.com/mstorsjo/llvm-mingw" (Join-Path $mingw 'LICENSE.TXT')
+    & $add "tunnel.dll: MinGW-w64 runtime, https://www.mingw-w64.org/" (Join-Path $PSScriptRoot 'COPYING.MinGW-w64-runtime.txt')
     foreach ($m in $modules | Sort-Object Path, Version -Unique) {
         # Gross geschriebene Buchstaben stehen im Modul-Cache als "!x"
         $rel = [regex]::Replace("$($m.Path)@$($m.Version)", '[A-Z]', { param($c) '!' + $c.Value.ToLower() })

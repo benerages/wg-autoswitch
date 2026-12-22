@@ -25,6 +25,9 @@ pub fn tunnel_file(args: &[String], data_dir: &str) -> Option<String> {
     // WChar ist unter Windows u16, sonst u32
     #[allow(clippy::useless_conversion)]
     let units: Vec<wgas_core::WChar> = stem.encode_utf16().map(wgas_core::WChar::from).collect();
-    let ok = head.eq_ignore_ascii_case(&dir) && suffix == SUFFIX && wgas_core::validate::is_valid_tunnel_name(&units);
+    let ok = !stem.contains('\0')
+        && head.eq_ignore_ascii_case(&dir)
+        && suffix == SUFFIX
+        && wgas_core::validate::is_valid_tunnel_name(&units);
     ok.then(|| file.clone())
 }

@@ -35,6 +35,7 @@ fn only_our_tunnel_files_are_accepted() {
         r"C:\ProgramData\WgAutoSwitch\tunnels\x:wg-home.conf.dpapi",
         r"C:\ProgramData\WgAutoSwitch\tunnels\bad name.conf.dpapi",
         r"C:\ProgramData\WgAutoSwitch\tunnels\CON.conf.dpapi",
+        "C:\\ProgramData\\WgAutoSwitch\\tunnels\\a\0..\\evil.conf.dpapi",
         r"C:\ProgramData\WgAutoSwitch\tunnels\wäg.conf.dpapi",
         r"C:\ProgramData\WgAutoSwitch\wg-home.conf.dpapi",
         r"C:\ProgramData\WgAutoSwitchX\tunnels\wg-home.conf.dpapi",

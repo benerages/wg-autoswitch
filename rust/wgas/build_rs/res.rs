@@ -5,10 +5,13 @@
 /// mit unklarer Meldung ab oder - leer - es fehlt still die Ressource).
 pub fn res_to_link(res: Option<&str>, require: bool, exists: impl Fn(&str) -> bool) -> Result<Option<String>, String> {
     match res {
-        Some(r) if r.trim().is_empty() => Err("WGAS_RES ist leer".into()),
-        Some(r) if !exists(r) => Err(format!("WGAS_RES zeigt auf keine Datei: {r}")),
+        Some(r) if r.trim().is_empty() => Err("Pfad der .res ist leer".into()),
+        Some(r) if !exists(r) => Err(format!("Pfad der .res zeigt auf keine Datei: {r}")),
         Some(r) => Ok(Some(r.to_string())),
-        None if require => Err("WGAS_RES fehlt: build.cmd uebersetzt src/wgas.rc und setzt den Pfad der .res".into()),
+        None if require => {
+            Err("Pfad der .res fehlt: build.cmd uebersetzt die .rc aus src/ und setzt WGAS_RES bzw. WGAS_TUNNEL_RES"
+                .into())
+        }
         None => Ok(None),
     }
 }

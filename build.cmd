@@ -109,11 +109,11 @@ exit /b 0
 rem --- Haertung im fertigen Programm pruefen (dumpbin): Control Flow Guard, ASLR, NX, auf x64 CET-Kompatibilitaet,
 rem keine vcruntime-DLL (statisch). %2 = static: auch die UCRT statisch (Rust mit +crt-static), keine api-ms-win-crt-DLL.
 rem %3 = nocet: ohne CET (wgas-tunnel.exe laedt Go-Code, der seine Stapel selbst wechselt).
-rem --- Einzelpruefung von Hand oder im Test: build.cmd hardening <exe> [static]
+rem --- Einzelpruefung von Hand oder im Test: build.cmd hardening <exe> [static] [nocet]
 :hardeningcmd
 set "ARCH=%HOSTARCH%"
 call :vsenv %ARCH% || exit /b 1
-call :hardening "%~2" %~3
+call :hardening "%~2" %~3 %~4
 exit /b %ERRORLEVEL%
 
 :hardening

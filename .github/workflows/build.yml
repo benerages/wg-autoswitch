@@ -134,7 +134,8 @@ jobs:
         shell: pwsh
         working-directory: tests/tunnel/peer
         run: |
-          $env:PATH = "$env:RUNNER_TEMP\wgas-runtime\go\go\bin;$env:PATH"
+          $env:GOROOT = "$env:RUNNER_TEMP\wgas-runtime\go\go"
+          $env:PATH = "$env:GOROOT\bin;$env:PATH"
           $env:GOTOOLCHAIN = 'local'; $env:CGO_ENABLED = '0'; $env:GOFLAGS = '-mod=readonly'
           foreach ($a in @(@('amd64', 'x64'), @('arm64', 'arm64'))) {
             $env:GOARCH = $a[0]

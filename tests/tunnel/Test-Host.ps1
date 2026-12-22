@@ -19,7 +19,13 @@ $hostExe = "$prog\wgas-tunnel.exe"
 $file = "$tunDir\$name.conf.dpapi"
 
 try {
-    # --- Aufrufe von Hand
+    # --- Aufrufe von Hand. Zuerst mit den geerbten Rechten: jeder Benutzer darf in den Ordner schreiben
+    [IO.File]::WriteAllBytes($file, [byte[]](1, 2, 3))
+    $p = Start-Process $hostExe -ArgumentList '/service', "`"$file`"" -PassThru -Wait -WindowStyle Hidden
+    Check 'unsicherer Tunnelordner abgewiesen' ($p.ExitCode -eq 5) "Exitcode $($p.ExitCode)"
+    Remove-Item $file
+    Set-SecureData
+    [IO.File]::WriteAllBytes($file, [byte[]](1, 2, 3))
     $alone = Join-Path $env:RUNNER_TEMP 'host-allein'
     $fake = Join-Path $env:RUNNER_TEMP 'host-attrappe'
     New-Item -ItemType Directory -Force $alone, $fake | Out-Null
@@ -54,8 +60,8 @@ try {
         if ($ok) { $works = $endpoint }
         Stop-Service $service
         Check 'Dienst angehalten, Adapter weg' ((Get-Service $service).Status -eq 'Stopped' -and (Wait-Until { -not (Get-NetAdapter -Name $name -IncludeHidden -ErrorAction SilentlyContinue) }))
-        Check 'ohne Tunnel keine Antwort' (-not (Test-Traffic $t.Address 2))
-        if (-not $ok) { Get-Content $t.Log -Tail 15 | ForEach-Object { Write-Host "        $_" } }
+        if ($ok) { Check 'ohne Tunnel keine Antwort' (-not (Test-Traffic $t.Address 2)) }
+        else { Get-Content $t.Log -Tail 15 | ForEach-Object { Write-Host "        $_" } }
     }
     Check 'echter Verkehr durch den Tunnel' ($null -ne $works) 'weder ueber 127.0.0.1 noch ueber die Adresse des Rechners'
     Check 'kein Dienst WireGuardTunnel$ entstanden' (-not (Get-Service 'WireGuardTunnel$*' -ErrorAction SilentlyContinue))
