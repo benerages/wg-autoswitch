@@ -129,3 +129,38 @@ fn purge_removes_everything_and_accepts_missing_folders() {
     assert!(std::path::Path::new(&p.data_dir).join("fremd.txt").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn purge_never_follows_redirected_folders() {
+    // Ohne Installation darf jeder Benutzer Ordner unter ProgramData anlegen: eine untergeschobene Umleitung darf ein
+    // "uninstall /purge" des Administrators nie auf fremde Dateien lenken.
+    let root = temp("purge-link");
+    let other = root.join("other");
+    let make = |link: &std::path::Path| {
+        std::fs::create_dir_all(other.join("tunnels")).unwrap();
+        for f in ["wichtig.txt", "config.ini", "update.log", "tunnels\\wichtig.txt"] {
+            std::fs::write(other.join(f), b"wichtig").unwrap();
+        }
+        let ok = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(link).arg(&other).output();
+        assert!(ok.unwrap().status.success());
+    };
+    let intact = || {
+        ["wichtig.txt", "config.ini", "update.log", "tunnels\\wichtig.txt"]
+            .iter()
+            .all(|f| std::fs::read(other.join(f)).is_ok_and(|d| d == b"wichtig"))
+    };
+    let p = wgas::store::paths::Paths::from_dirs(root.to_str().unwrap(), root.to_str().unwrap()).unwrap();
+    let scm = wgas::scm::Scm::open_connect().unwrap();
+    // Datenordner selbst umgeleitet
+    make(std::path::Path::new(&p.data_dir));
+    assert!(!purge_data(&p, &scm));
+    assert!(intact(), "Datenordner");
+    std::fs::remove_dir(&p.data_dir).unwrap();
+    // nur der Tunnelordner
+    std::fs::create_dir(&p.data_dir).unwrap();
+    make(std::path::Path::new(&p.tun_dir));
+    assert!(!purge_data(&p, &scm));
+    assert!(intact(), "Tunnelordner");
+    std::fs::remove_dir(&p.tun_dir).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

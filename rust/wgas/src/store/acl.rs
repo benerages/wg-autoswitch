@@ -12,7 +12,7 @@
 use super::paths::Paths;
 use crate::cfmt::{Arg, cfmt};
 use crate::i18n::t;
-use crate::win::{Handle, Local, from_wide_ptr, last_error, wide};
+use crate::win::{Handle, Local, from_wide_ptr, last_error, set_last_error, wide};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GENERIC_ALL, GENERIC_WRITE,
 };
@@ -228,6 +228,33 @@ pub fn apply_sddl(path: &str, sddl: &str) -> Result<(), u32> {
     apply_sddl_handle(&h, sddl)
 }
 
+/// Ordner ohne Reparse-Point, der SYSTEM/Administratoren/TrustedInstaller gehoert? Sonst `ERROR_ACCESS_DENIED` bzw. der
+/// Fehler beim Oeffnen.
+pub fn check_dir_owner(path: &str) -> Result<(), u32> {
+    let (h, attrs) = open_no_reparse(path, READ_CONTROL)?;
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: Ausgaben beschreibbar; sd wird freigegeben.
+    let se = unsafe {
+        GetSecurityInfo(
+            h.raw(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    let _free = Local(sd);
+    if se == 0 && attrs & FILE_ATTRIBUTE_DIRECTORY != 0 && is_trusted_sid(owner) {
+        Ok(())
+    } else {
+        Err(ERROR_ACCESS_DENIED)
+    }
+}
+
 /// `CreateSecureDir`: Ordner mit `sddl` anlegen; ein vorhandener muss ein Ordner ohne Reparse-Point sein und
 /// SYSTEM/Administratoren/TrustedInstaller gehoeren (Schutz vor Vorab-Anlage), dann werden die Rechte gesetzt.
 pub fn create_secure_dir(path: &str, sddl: &str) -> Result<(), u32> {
@@ -376,6 +403,9 @@ pub fn service_sid() -> Option<String> {
         )
     };
     if ok == 0 {
+        let e = last_error();
+        drop(name);
+        set_last_error(e); // Aufrufer melden diesen Fehler
         return None;
     }
     sid_to_string(sid.as_mut_ptr().cast())

@@ -140,6 +140,12 @@ function Invoke-InstallRun([string] $label, [string] $exe, [string] $ini) {
     New-Item -ItemType Directory $dataDir | Out-Null
     & icacls.exe $dataDir /setowner '*S-1-5-32-545' | Out-Null
     & $step 'install in fremden Datenordner' 1 @('install')
+    if ($label -eq 'Rust') {
+        # Nur Rust: 1.10 raeumt auch einen fremden Ordner auf
+        Set-Content "$dataDir\config.ini" 'fremd'
+        $r = Wgas $new @('uninstall', '/purge')
+        Check "${label}: uninstall /purge laesst fremden Ordner stehen" ($r.Code -eq 1 -and (Test-Path "$dataDir\config.ini")) $r.Out
+    }
     Remove-Item $dataDir -Recurse -Force
     # leerer Ordner statt keinem: 1.10 meldet ohne Datenordner faelschlich einen Fehler, Rust nicht (deploy_parts.rs)
     New-Item -ItemType Directory $dataDir | Out-Null
@@ -150,10 +156,11 @@ function Invoke-InstallRun([string] $label, [string] $exe, [string] $ini) {
 # Bekannte Abweichung: 1.10 kann einen gerade gestarteten Tunnel nicht anhalten (Warnung 1052, er laeuft weiter), Rust
 # wartet den Start ab (scm.rs: stop_tunnel). Verglichen wird ohne diese Zeilen; Rust darf die Warnung nie zeigen.
 function Compare-InstallRuns($cpp, $rust) {
+    Check 'beide Versionen: gleiche Schritte' ((@($cpp.Keys) -join '|') -ceq (@($rust.Keys) -join '|'))
     foreach ($name in $cpp.Keys) {
         $known = @($rust[$name] -match '\b1052\b')
         Check "${name}: Rust haelt gestartete Tunnel an" ($known.Count -eq 0) ($known -join ' | ')
-        $diff = @(Compare-Object -CaseSensitive @($cpp[$name] -notmatch '\b1052\b|^Tunnelstatus ') @($rust[$name] -notmatch '^Tunnelstatus '))
+        $diff = @(Compare-Object -CaseSensitive -SyncWindow 0 @($cpp[$name] -notmatch '\b1052\b|^Tunnelstatus ') @($rust[$name] -notmatch '^Tunnelstatus '))
         Check "$name wie C++ ($($cpp[$name].Count) Zeilen)" ($cpp[$name].Count -gt 15 -and $diff.Count -eq 0)
         $diff | Select-Object -First 12 | ForEach-Object { Write-Host "  $($_.SideIndicator) $($_.InputObject)" }
     }

@@ -7,7 +7,7 @@
     clippy::arithmetic_side_effects
 )]
 
-use crate::win::{Handle, last_error, wide};
+use crate::win::{Handle, last_error, set_last_error, wide};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT,
     ERROR_WRITE_FAULT, GENERIC_READ, GENERIC_WRITE,
@@ -120,7 +120,10 @@ pub fn wipe_file(path: &str) -> bool {
     if unsafe { DeleteFileW(w.as_ptr()) } != 0 {
         return true;
     }
-    matches!(last_error(), ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+    let e = last_error();
+    drop(w);
+    set_last_error(e); // Aufrufer melden diesen Fehler
+    matches!(e, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
 }
 
 /// `FileExists`: vorhandene Datei (kein Ordner).

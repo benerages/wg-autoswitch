@@ -2,7 +2,9 @@
 //! selbst freigeben. Alles `unsafe` der Aufrufer bleibt in kleinen Funktionen mit sicherer Schnittstelle.
 #![cfg(windows)]
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, SetLastError,
+};
 
 /// Text als nullterminiertes UTF-16.
 pub fn wide(s: &str) -> Vec<u16> {
@@ -30,6 +32,12 @@ pub unsafe fn from_wide_ptr(p: *const u16) -> String {
 pub fn last_error() -> u32 {
     // SAFETY: ohne Argumente.
     unsafe { GetLastError() }
+}
+
+/// Fehlercode wieder setzen, nachdem Aufraeumen (z. B. Speicher freigeben) ihn ueberschrieben haben koennte.
+pub fn set_last_error(e: u32) {
+    // SAFETY: einfacher Systemaufruf.
+    unsafe { SetLastError(e) };
 }
 
 /// Handle, das beim Verlassen geschlossen wird.

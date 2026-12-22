@@ -20,7 +20,9 @@ use crate::store::registry;
 use crate::tunnels::{remove_tunnel, tunnel_stem_from_file};
 use crate::win::{last_error, wide};
 use std::os::windows::fs::MetadataExt;
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, DeleteFileW, FILE_ATTRIBUTE_DIRECTORY, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW, RemoveDirectoryW,
 };
@@ -116,6 +118,11 @@ pub fn clean_dir(dir: &str, overwrite: bool) -> bool {
 /// `PurgeData`: alle Tunnel ueber denselben Weg wie "remove", Schluesseldateien ueberschrieben, dann Konfiguration und
 /// Ordner. `false`, wenn etwas zurueckbleibt.
 pub fn purge_data(p: &Paths, scm: &Scm) -> bool {
+    // Strenger als 1.10: durch eine Umleitung hindurch wuerden fremde Dateien ueberschrieben und geloescht.
+    if let Some(dir) = [&p.data_dir, &p.tun_dir].into_iter().find(|d| is_reparse_point(d)) {
+        print_error(dir, ERROR_ACCESS_DENIED);
+        return false;
+    }
     let mut ok = true;
     match file_names(&p.tun_dir) {
         Err(e) => {
@@ -199,6 +206,20 @@ fn remove_service(scm: &Scm) -> bool {
     ok
 }
 
+/// Daten- und Tunnelordner gehoeren SYSTEM/Administratoren (oder fehlen)? Ohne Installation darf jeder Benutzer Ordner
+/// unter ProgramData anlegen - einen untergeschobenen raeumt der Administrator-Prozess nicht auf.
+fn own_folders(p: &Paths) -> bool {
+    for dir in [&p.data_dir, &p.tun_dir] {
+        if let Err(e) = crate::store::acl::check_dir_owner(dir)
+            && !missing(e)
+        {
+            print_error(dir, e);
+            return false;
+        }
+    }
+    true
+}
+
 pub fn run(ctx: &Ctx, flags: Flags) -> i32 {
     let p = &ctx.paths;
     let Some(scm) = Scm::open_connect() else {
@@ -223,7 +244,7 @@ pub fn run(ctx: &Ctx, flags: Flags) -> i32 {
             t("Konfiguration und Tunnel bleiben erhalten (%ls). Alles entfernen: wgas uninstall /purge\n"),
             &dir,
         ));
-    } else if purge_data(p, &scm) {
+    } else if own_folders(p) && purge_data(p, &scm) {
         out(t("Konfiguration und Tunnel-Dateien entfernt.\n"));
     } else {
         err(&cfmt(

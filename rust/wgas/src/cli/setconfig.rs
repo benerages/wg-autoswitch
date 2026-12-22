@@ -17,7 +17,7 @@ use crate::i18n::t;
 use crate::store::acl::{admin_sddl, create_secure_dir, service_sid};
 use crate::store::files::{is_reparse_point, read_small_file, write_new_secure_file};
 use crate::store::paths::Paths;
-use crate::win::{last_error, wide};
+use crate::win::{last_error, set_last_error, wide};
 use wgas_core::backup::K_MAX_CONFIG_BYTES;
 use wgas_core::config::write_config;
 use wgas_core::types::Config;
@@ -36,7 +36,13 @@ pub(super) fn fits_path(s: &str) -> bool {
 pub(super) fn delete(path: &str) -> bool {
     let w = wide(path);
     // SAFETY: w nullterminiert.
-    unsafe { DeleteFileW(w.as_ptr()) != 0 }
+    if unsafe { DeleteFileW(w.as_ptr()) } != 0 {
+        return true;
+    }
+    let e = last_error();
+    drop(w);
+    set_last_error(e); // Aufrufer werten diesen Fehler aus
+    false
 }
 
 /// `CommitConfigBytes`: Zwischenstand im geschuetzten Datenordner neu anlegen, pruefen, bisherige Datei als

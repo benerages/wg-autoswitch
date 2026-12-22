@@ -69,11 +69,11 @@ pub fn get(pwfile: Option<&str>, purpose: Purpose) -> Option<Secret> {
         let pw = read_password_file(path)?;
         return std::str::from_utf8(&pw).is_ok_and(|s| acceptable(s, purpose)).then_some(pw);
     }
-    let first = prompt(t(match purpose {
-        Purpose::Backup => "Passwort für die Sicherung: ",
-        Purpose::Restore => "Passwort der Sicherung: ",
-        Purpose::Export => "Passwort für das ZIP-Archiv (ohne Umlaute): ",
-    }))?;
+    let first = prompt(match purpose {
+        Purpose::Backup => t("Passwort für die Sicherung: "),
+        Purpose::Restore => t("Passwort der Sicherung: "),
+        Purpose::Export => t("Passwort für das ZIP-Archiv (ohne Umlaute): "),
+    })?;
     if first.is_empty() {
         err(t("Fehler: Kein Passwort angegeben.\n"));
         return None;

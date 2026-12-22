@@ -255,8 +255,8 @@ fn restart_service(svc: Option<&Scm>, ulog: &UpdateLog, stop_accepted: bool) -> 
         }
     });
     let e = result.err().unwrap_or(0);
-    // Exitcode 0 des Dienstes trotz Fehler gibt es nicht: result ist dann ERROR_SERVICE_NOT_ACTIVE
-    ulog.line(&format!("Dienst wieder starten: {} (Fehler {e}, Zustand {state})", word(e)));
+    let done = if result.is_ok() { "ok" } else { "FEHLGESCHLAGEN" };
+    ulog.line(&format!("Dienst wieder starten: {done} (Fehler {e}, Zustand {state})"));
     result.is_ok()
 }
 

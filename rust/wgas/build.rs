@@ -35,10 +35,10 @@ fn generate_translations() {
 fn generate_keys() {
     println!("cargo:rerun-if-env-changed=WGAS_TEST_KEY_DIR");
     println!("cargo:rerun-if-changed=build_rs/keys.rs");
-    let path = match env::var("WGAS_TEST_KEY_DIR").ok().filter(|d| !d.is_empty()) {
+    let path = match env::var_os("WGAS_TEST_KEY_DIR").filter(|d| !d.is_empty()) {
         Some(dir) => {
             assert!(Path::new(&dir).is_absolute(), "WGAS_TEST_KEY_DIR: voller Pfad noetig");
-            println!("cargo:warning=Testbuild mit Wegwerf-Release-Schluessel aus {dir}");
+            println!("cargo:warning=Testbuild mit Wegwerf-Release-Schluessel aus {}", dir.display());
             Path::new(&dir).join("release_key_test.h")
         }
         None => PathBuf::from("../../src/release_key.h"),
