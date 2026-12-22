@@ -311,7 +311,7 @@ inline unsigned long long HealthBackoffMs(int fails) { return wgas_health_backof
 // ------------------------------------------------------------ Schutz vor Datenlecks
 //
 // Ein WFP-Filtersatz ("Guard") sperrt in nicht vertrauten Netzen allen Verkehr ausser Infrastruktur
-// (Loopback, DHCP, DNS zum Netz, IPv6-Nachbarerkennung), wireguard.exe und dem laufenden Tunnel-Adapter.
+// (Loopback, DHCP, DNS zum Netz, IPv6-Nachbarerkennung), den Tunneldiensten und dem laufenden Tunnel-Adapter.
 //   switching: nur waehrend des Umschaltens zu einem Tunnel, hoechstens kGuardSwitchMs; laeuft der Tunnel
 //              dann noch nicht, wird der Schutz aufgehoben (Ereignis "ungeschuetzt").
 //   strict:    immer, wenn die Entscheidung ein Tunnel ist - auch waehrend der Tunnel laeuft (dann ist

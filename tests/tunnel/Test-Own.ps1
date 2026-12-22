@@ -89,6 +89,9 @@ try {
     $r = Run 'status' 0 @('status')
     Check 'status nennt beide Tunnel' ($r.Out.Contains('wgas-ci-a') -and $r.Out.Contains('wgas-ci-b')) $r.Out
 
+    # Oberflaeche ohne WireGuard-App, zur Sichtpruefung (x64)
+    if (Test-Path "$BinDir\wgas-gui.exe") { & (Join-Path $PSScriptRoot 'Save-Screens.ps1') -Gui (Resolve-Path "$BinDir\wgas-gui.exe").Path -OutDir 'screens' }
+
     # --- strenger Leckschutz mit eigenem Tunnel. Der Waechter gibt das Netz frei, falls das Skript haengt.
     $watchdog = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', "Start-Sleep 150; & '$wgas' --silent uninstall /purge" -PassThru -WindowStyle Hidden
     try {

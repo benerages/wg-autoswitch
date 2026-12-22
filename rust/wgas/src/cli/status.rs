@@ -231,7 +231,7 @@ fn print_service_status(rsp: &str) {
             _ => t("beim Umschalten"),
         };
         let active = if sm.guard_active {
-            t(" – Sperre aktiv: nur Tunnel, wireguard.exe, DHCP und DNS dürfen ins Netz")
+            t(" – Sperre aktiv: nur Tunnel, WireGuard, DHCP und DNS dürfen ins Netz")
         } else {
             ""
         };

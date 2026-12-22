@@ -11,36 +11,35 @@ on the network you are connected to: off at home, on everywhere else.
 
 Requirements
   - Windows 11, ARM64 or x64 (use the package that matches your device)
-  - The official WireGuard for Windows: https://www.wireguard.com/install/
-    Do NOT add tunnels in the WireGuard app itself - WG-AutoSwitch manages
-    them.
+  - Nothing else: WireGuard is included. The WireGuard app is not needed.
+    If you use it, it can stay: WG-AutoSwitch also switches tunnels that you
+    added there. Tunnels created with older versions of WG-AutoSwitch are
+    taken over automatically.
 
-Install with winget (also installs WireGuard for Windows if missing)
+Install with winget
       winget install benerages.WgAutoSwitch
 
 Install with the installer (.msi)
-  1. Install WireGuard for Windows.
-  2. Run wg-autoswitch-<version>-windows-arm64.msi (Surface, Snapdragon) or
+  1. Run wg-autoswitch-<version>-windows-arm64.msi (Surface, Snapdragon) or
      ...-windows-x64.msi (Intel, AMD). SmartScreen warns because the file is
      not code-signed: "More info" > "Run anyway". Setup installs to
      C:\Program Files\WgAutoSwitch\, sets up the service (starts with
-     Windows) and starts the tray app. Continue with step 5 below.
+     Windows) and starts the tray app. Continue with step 4 below.
 
 Install from the ZIP
-  1. Install WireGuard for Windows.
-  2. Unzip this package to any folder.
-  3. Start wgas-gui.exe and click "Install service ..." (UAC prompt).
-     This copies both programs to C:\Program Files\WgAutoSwitch\ and sets up
+  1. Unzip this package to any folder.
+  2. Start wgas-gui.exe and click "Install service ..." (UAC prompt).
+     This copies all programs to C:\Program Files\WgAutoSwitch\ and sets up
      the service, which starts with Windows.
-  4. Exit the tray app once (tray menu > Exit) and start it again from
+  3. Exit the tray app once (tray menu > Exit) and start it again from
      C:\Program Files\WgAutoSwitch\wgas-gui.exe. From now on it starts
      automatically at sign-in. You can delete the unzipped folder.
 
 Then
-  5. Open the window (tray flyout > "Manage rules and tunnels"), page
+  4. Open the window (tray flyout > "Manage rules and tunnels"), page
      "Tunnels": "Import" (a .conf file, e.g. from the OPNsense peer
      generator) or "From clipboard".
-  6. While connected to your home network: tray flyout > "Save as trusted"
+  5. While connected to your home network: tray flyout > "Save as trusted"
      (or page "Rules" > "From current network"), then "Apply". Done.
 
 Your tunnel keys
@@ -54,7 +53,7 @@ Backup and moving to a new PC
   or move your setup: page "Behaviour" > "Backup" > "Back up ..." saves
   rules, settings and all tunnels to one .wgasbackup file, protected by a
   password (at least 8 characters). On the new PC (after installing
-  WG-AutoSwitch and WireGuard for Windows): "Restore ...", choose the file,
+  WG-AutoSwitch): "Restore ...", choose the file,
   enter the password. Rules and settings are replaced by those in the
   backup; tunnels are added, a tunnel with the same name is overwritten,
   other tunnels are kept. Command line (administrator):
@@ -130,39 +129,38 @@ verbundenem Netz ein oder aus: zuhause aus, überall sonst an.
 
 Voraussetzungen
   - Windows 11, ARM64 oder x64 (das passende Paket für dein Gerät)
-  - Das offizielle WireGuard für Windows: https://www.wireguard.com/install/
-    Tunnel NICHT in der WireGuard-App selbst anlegen - das übernimmt
-    WG-AutoSwitch.
+  - Sonst nichts: WireGuard ist enthalten, die WireGuard-App ist nicht nötig.
+    Wer sie benutzt, kann sie behalten: WG-AutoSwitch schaltet auch Tunnel,
+    die dort angelegt sind. Tunnel aus älteren Versionen von WG-AutoSwitch
+    werden automatisch übernommen.
 
-Installation mit winget (installiert bei Bedarf auch WireGuard für Windows)
+Installation mit winget
       winget install benerages.WgAutoSwitch
 
 Installation mit dem Installer (.msi)
-  1. WireGuard für Windows installieren.
-  2. wg-autoswitch-<Version>-windows-arm64.msi (Surface, Snapdragon) oder
+  1. wg-autoswitch-<Version>-windows-arm64.msi (Surface, Snapdragon) oder
      ...-windows-x64.msi (Intel, AMD) ausführen. SmartScreen warnt, weil die
      Datei nicht signiert ist: "Weitere Informationen" > "Trotzdem
      ausführen". Das Setup installiert nach C:\Program Files\WgAutoSwitch\,
      richtet den Dienst ein (startet mit Windows) und startet die Tray-App.
-     Weiter mit Schritt 5 unten.
+     Weiter mit Schritt 4 unten.
 
 Installation aus dem ZIP
-  1. WireGuard für Windows installieren.
-  2. Dieses Paket in einen beliebigen Ordner entpacken.
-  3. wgas-gui.exe starten und auf "Dienst installieren ..." klicken
-     (UAC-Abfrage). Damit werden beide Programme nach
+  1. Dieses Paket in einen beliebigen Ordner entpacken.
+  2. wgas-gui.exe starten und auf "Dienst installieren ..." klicken
+     (UAC-Abfrage). Damit werden alle Programme nach
      C:\Program Files\WgAutoSwitch\ kopiert und der Dienst eingerichtet,
      der mit Windows startet.
-  4. Die Tray-App einmal beenden (Tray-Menü > Beenden) und aus
+  3. Die Tray-App einmal beenden (Tray-Menü > Beenden) und aus
      C:\Program Files\WgAutoSwitch\wgas-gui.exe neu starten. Ab jetzt startet
      sie automatisch bei der Anmeldung. Der entpackte Ordner kann gelöscht
      werden.
 
 Danach
-  5. Das Fenster öffnen (Tray-Flyout > "Regeln und Tunnel verwalten"),
+  4. Das Fenster öffnen (Tray-Flyout > "Regeln und Tunnel verwalten"),
      Seite "Tunnel": "Importieren" (eine .conf-Datei, z. B. aus dem
      Peer-Generator von OPNsense) oder "Aus Zwischenablage".
-  6. Während du im Heimnetz bist: Tray-Flyout > "Als vertraut speichern"
+  5. Während du im Heimnetz bist: Tray-Flyout > "Als vertraut speichern"
      (oder Seite "Regeln" > "Aus aktuellem Netz"), dann "Übernehmen". Fertig.
 
 Deine Tunnel-Schlüssel
@@ -178,7 +176,7 @@ Sicherung und Umzug auf einen neuen PC
   "Sicherung" > "Sichern ..." speichert Regeln, Einstellungen und alle
   Tunnel in einer .wgasbackup-Datei, geschützt durch ein Passwort
   (mindestens 8 Zeichen). Auf dem neuen PC (nach der Installation von
-  WG-AutoSwitch und WireGuard für Windows): "Wiederherstellen ...", Datei
+  WG-AutoSwitch): "Wiederherstellen ...", Datei
   wählen, Passwort eingeben. Regeln und Einstellungen werden durch die der
   Sicherung ersetzt; Tunnel werden ergänzt, ein Tunnel mit gleichem Namen
   wird überschrieben, andere Tunnel bleiben erhalten. Kommandozeile

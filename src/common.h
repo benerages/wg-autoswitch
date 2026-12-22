@@ -38,7 +38,8 @@ inline constexpr wchar_t kSvcName[]      = L"WgAutoSwitch";
 inline constexpr wchar_t kSvcDisplay[]   = L"WG-AutoSwitch";
 inline constexpr wchar_t kSvcAccount[]   = L"NT SERVICE\\WgAutoSwitch";
 inline constexpr wchar_t kRegKey[]       = L"SOFTWARE\\WgAutoSwitch";
-inline constexpr wchar_t kTunnelPrefix[] = L"WireGuardTunnel$";
+inline constexpr wchar_t kOwnTunnelPrefix[] = L"WgAutoSwitchTunnel$";
+inline constexpr wchar_t kAppTunnelPrefix[] = L"WireGuardTunnel$";
 inline constexpr wchar_t kPipeName[]     = L"\\\\.\\pipe\\WgAutoSwitch";
 inline constexpr wchar_t kStateEvent[]   = L"Global\\WgAutoSwitchState";   // Ping-Pong-Signal 0
 inline constexpr wchar_t kStateEvent1[]  = L"Global\\WgAutoSwitchState1";  // Ping-Pong-Signal 1
@@ -88,7 +89,6 @@ struct Paths {
     wchar_t dataDir[MAX_PATH];
     wchar_t cfg[MAX_PATH];
     wchar_t tunDir[MAX_PATH];
-    wchar_t wgExe[MAX_PATH];      // offizielle WireGuard-Installation
 };
 // Nur lesbar; InitPaths fuellt die Pfade einmal beim Start.
 extern const Paths& g_paths;
@@ -243,14 +243,8 @@ struct KnownTunnels {
     wchar_t names[kMaxKnown][kNameLen];
 };
 
-void   TunnelSvcName(const wchar_t* tunnel, wchar_t* out, size_t cap);
+// Zustand des Tunneldienstes: der eigene gilt vor dem gleichnamigen der WireGuard-App.
 TState QueryTunnel(SC_HANDLE scm, const wchar_t* tunnel);
-// waitMs: Frist fuer STOPPED (0 = nur Stopp anfordern und Zustand pruefen; dann ERROR_TIMEOUT, solange er laeuft).
-DWORD  StopTunnel(SC_HANDLE scm, const wchar_t* tunnel, DWORD waitMs = kTunnelWaitMs);
-DWORD  StartTunnel(SC_HANDLE scm, const wchar_t* tunnel);
-bool   WaitWhile(SC_HANDLE h, DWORD pendingState, DWORD timeoutMs);
-// Tunnel aus der Konfiguration plus alle installierten WireGuardTunnel$*-Dienste.
-bool   EnumTunnels(SC_HANDLE scm, const Config* cfg, KnownTunnels& k);
 int    FindKnown(const KnownTunnels& k, const wchar_t* name);
 // Empfangene/gesendete Bytes des WireGuard-Adapters (Alias = Tunnelname); optional die verworfenen
 // ausgehenden Pakete (WireGuardNT ohne Handshake: Warteschlange uebergelaufen oder Handshake aufgegeben).

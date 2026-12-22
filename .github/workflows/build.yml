@@ -167,6 +167,14 @@ jobs:
         timeout-minutes: 15
         run: ./tests/tunnel/Test-Own.ps1 -BinDir build/x64 -Peer build/peer/x64/peer.exe
 
+      - name: Upload screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: screens
+          path: screens/
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Upload tunnel host (ARM64)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
