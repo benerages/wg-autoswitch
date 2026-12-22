@@ -161,11 +161,11 @@ pub fn prepare_all_tunnels(paths: &Paths, svc_sid: Option<&str>) -> bool {
 
 use crate::cli::common::print_error;
 use crate::cli::out::{err, out};
-use crate::scm::{TUNNEL_WAIT_MS, stop_tunnel};
+use crate::scm::{TUNNEL_WAIT_MS, start_tunnel, stop_tunnel};
 use crate::store::files::{file_exists, read_small_file, wipe_file, write_new_secure_file};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_DATA, ERROR_INVALID_NAME,
-    ERROR_PATH_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_TIMEOUT, ERROR_WRITE_FAULT, MAX_PATH,
+    ERROR_PATH_NOT_FOUND, ERROR_TIMEOUT, ERROR_WRITE_FAULT, MAX_PATH,
 };
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use windows_sys::Win32::System::Services::{QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SERVICE_QUERY_CONFIG};
@@ -264,7 +264,43 @@ fn service_command(scm: &Scm, service: &str) -> Option<String> {
 
 /// `TunnelServiceConfPath`: Konfigurationspfad des massgebenden Dienstes.
 pub fn tunnel_service_conf_path(scm: &Scm, tunnel: &str) -> Option<String> {
-    conf_from_command(&service_command(scm, &svc_name(owner_of(scm, tunnel), tunnel))?)
+    service_conf_path(scm, owner_of(scm, tunnel), tunnel)
+}
+
+/// Konfigurationspfad genau dieses Dienstes.
+fn service_conf_path(scm: &Scm, owner: Owner, tunnel: &str) -> Option<String> {
+    conf_from_command(&service_command(scm, &svc_name(owner, tunnel))?)
+}
+
+/// Welcher Dienst unter diesem Namen schon da ist.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Existing {
+    None,
+    /// eigener Dienst (wgas-tunnel.exe)
+    Own,
+    /// Dienst der WireGuard-App mit einer Datei aus unserem Tunnelordner (von WG-AutoSwitch bis 2.0 angelegt)
+    Ours,
+    /// Tunnel, den der Benutzer in der WireGuard-App angelegt hat: nie veraendern
+    Foreign,
+    /// Zustand nicht abfragbar
+    Unknown,
+}
+
+pub fn existing(scm: &Scm, p: &Paths, tunnel: &str) -> Existing {
+    match query_service(scm, Owner::Own, tunnel) {
+        TState::Missing => {}
+        TState::Error => return Existing::Unknown,
+        _ => return Existing::Own,
+    }
+    match query_service(scm, Owner::App, tunnel) {
+        TState::Missing => return Existing::None,
+        TState::Error => return Existing::Unknown,
+        _ => {}
+    }
+    let Some(conf) = service_conf_path(scm, Owner::App, tunnel) else { return Existing::Unknown };
+    let ours =
+        [true, false].iter().any(|&d| tunnel_file_path(p, tunnel, d).is_some_and(|f| f.eq_ignore_ascii_case(&conf)));
+    if ours { Existing::Ours } else { Existing::Foreign }
 }
 
 /// Startprogramm eines eigenen Tunneldienstes.
@@ -297,15 +333,20 @@ pub fn set_own_command(scm: &Scm, p: &Paths, tunnel: &str) -> Result<(), u32> {
 
 /// Eigenen Tunneldienst anhalten und loeschen; wartet, bis er wirklich weg ist. Fehlt er, ist das kein Fehler.
 pub fn delete_own_service(scm: &Scm, tunnel: &str) -> Result<(), u32> {
-    let missing = || query_service(scm, Owner::Own, tunnel) == TState::Missing;
+    delete_tunnel_service(scm, Owner::Own, tunnel)
+}
+
+/// Wie `delete_own_service`, fuer genau diesen Dienst (`App`: nur, wenn er `Existing::Ours` ist).
+pub fn delete_tunnel_service(scm: &Scm, owner: Owner, tunnel: &str) -> Result<(), u32> {
+    let missing = || query_service(scm, owner, tunnel) == TState::Missing;
     if missing() {
         return Ok(());
     }
-    match stop_service(scm, Owner::Own, tunnel, TUNNEL_WAIT_MS) {
+    match stop_service(scm, owner, tunnel, TUNNEL_WAIT_MS) {
         0 => {}
         e => return Err(e), // laeuft noch: nie nur zum Loeschen vormerken
     }
-    crate::scm::delete_service(&scm.service(&svc_name(Owner::Own, tunnel), SERVICE_DELETE)?)?;
+    crate::scm::delete_service(&scm.service(&svc_name(owner, tunnel), SERVICE_DELETE)?)?;
     for _ in 0..100 {
         if missing() {
             return Ok(());
@@ -314,19 +355,6 @@ pub fn delete_own_service(scm: &Scm, tunnel: &str) -> Result<(), u32> {
         unsafe { windows_sys::Win32::System::Threading::Sleep(100) };
     }
     Err(ERROR_TIMEOUT)
-}
-
-/// `UninstallTunnelService`: stoppen, deinstallieren, Verschwinden abwarten.
-pub fn uninstall_tunnel_service(paths: &Paths, scm: &Scm, name: &str) -> u32 {
-    if query_tunnel(scm, name) == TState::Missing {
-        return 0;
-    }
-    let _ = stop_tunnel(scm, name, TUNNEL_WAIT_MS); // Ergebnis egal: /uninstalltunnelservice stoppt ebenfalls
-    let rc = run_wireguard(paths, "/uninstalltunnelservice", name);
-    if rc != 0 {
-        return rc;
-    }
-    if wait_service_exists(scm, name, false) { 0 } else { ERROR_TIMEOUT }
 }
 
 /// `WipeTunnelFiles`: alle Dateien eines Tunnels ueberschreiben und loeschen; false, wenn eine bleibt.
@@ -345,11 +373,16 @@ pub fn wipe_tunnel_files(paths: &Paths, name: &str) -> bool {
     ok
 }
 
-/// `RemoveTunnel`: einziger Weg, einen Tunnel zu entfernen; Dateien erst, wenn der Dienst sicher weg ist.
+/// `RemoveTunnel`: einziger Weg, einen Tunnel zu entfernen; Dateien erst, wenn der Dienst sicher weg ist. Ein
+/// gleichnamiger Tunnel, den der Benutzer in der WireGuard-App angelegt hat, bleibt unberuehrt.
 pub fn remove_tunnel(paths: &Paths, scm: &Scm, name: &str) -> bool {
-    let e = uninstall_tunnel_service(paths, scm, name);
-    if e != 0 {
-        print_error("wireguard.exe /uninstalltunnelservice", e);
+    let removed = delete_own_service(scm, name).and_then(|()| match existing(scm, paths, name) {
+        Existing::Ours => delete_tunnel_service(scm, Owner::App, name),
+        Existing::Unknown => Err(ERROR_ACCESS_DENIED),
+        _ => Ok(()),
+    });
+    if let Err(e) = removed {
+        print_error(t("Tunnel-Dienst entfernen"), e);
         return false;
     }
     wipe_tunnel_files(paths, name)
@@ -442,7 +475,8 @@ pub struct TunnelUndo {
     pub stem: String,
     /// <name>.conf.dpapi gab es schon; sie liegt jetzt als .bak daneben
     pub had_final: bool,
-    pub had_service: bool,
+    /// bisheriger Dienst (`Own`, oder `App` mit unserer Datei); `None`: keiner, der uns gehoert
+    pub old: Option<Owner>,
     pub was_running: bool,
     /// Konfigurationspfad des bisherigen Dienstes ("" = unbekannt)
     pub old_conf: String,
@@ -468,20 +502,25 @@ pub fn rollback_tunnel(paths: &Paths, scm: &Scm, u: &TunnelUndo, moved: bool, si
         print_error(&u.stem, ERROR_FILENAME_EXCED_RANGE);
         return false;
     };
-    let was_new = !u.had_final && !u.had_service;
+    let was_new = !u.had_final && u.old.is_none();
     let mut keep = if u.had_final {
         f.bak.clone()
-    } else if u.had_service {
+    } else if u.old.is_some() {
         if u.old_conf.is_empty() { f.legacy.clone() } else { u.old_conf.clone() }
     } else {
         paths.tun_dir.clone()
     };
     let mut restored = true;
     if moved {
-        if uninstall_tunnel_service(paths, scm, &u.stem) != 0 {
-            restored = false;
-        } else {
+        // Der eigene Dienst bleibt derselbe (nur anhalten); ein neu angelegter verschwindet wieder.
+        let released = match u.old {
+            Some(Owner::Own) => stop_service(scm, Owner::Own, &u.stem, TUNNEL_WAIT_MS) == 0,
+            _ => delete_own_service(scm, &u.stem).is_ok(),
+        };
+        if released {
             wipe_file(&f.final_path);
+        } else {
+            restored = false;
         }
     } else {
         wipe_file(&f.staged);
@@ -493,7 +532,7 @@ pub fn rollback_tunnel(paths: &Paths, scm: &Scm, u: &TunnelUndo, moved: bool, si
             restored = false;
         }
     }
-    if restored && u.had_service && query_tunnel(scm, &u.stem) == TState::Missing {
+    if restored && u.old == Some(Owner::App) && query_service(scm, Owner::App, &u.stem) == TState::Missing {
         let conf = if !u.old_conf.is_empty() {
             u.old_conf.as_str()
         } else if u.had_final {
@@ -512,6 +551,10 @@ pub fn rollback_tunnel(paths: &Paths, scm: &Scm, u: &TunnelUndo, moved: bool, si
                 let _ = stop_tunnel(scm, &u.stem, TUNNEL_WAIT_MS);
             }
         }
+    }
+    // auch, wenn der Dienst der WireGuard-App nur angehalten, aber nicht geloescht wurde
+    if restored && u.old.is_some() && u.was_running && start_tunnel(scm, &u.stem) != 0 {
+        restored = false;
     }
     if restored {
         out(&cfmt(t("Der bisherige Stand von «%ls» wurde wiederhergestellt.\n"), &[Arg::S(&u.stem)]));
@@ -574,19 +617,23 @@ pub fn install_tunnel_tx(
         return None;
     }
     // 2. Bisherigen Stand festhalten: Dienst, dessen Konfigurationspfad, Datei als Sicherung.
-    let before = query_tunnel(scm, stem);
-    if before == TState::Error {
-        wipe_file(&f.staged);
-        print_error(stem, ERROR_ACCESS_DENIED);
-        return None;
-    }
-    let had_service = before != TState::Missing;
+    let old = match existing(scm, paths, stem) {
+        Existing::Unknown => {
+            wipe_file(&f.staged);
+            print_error(stem, ERROR_ACCESS_DENIED);
+            return None;
+        }
+        Existing::Own => Some(Owner::Own),
+        Existing::Ours => Some(Owner::App),
+        Existing::None | Existing::Foreign => None,
+    };
+    let state = old.map_or(TState::Missing, |o| query_service(scm, o, stem));
     let mut u = TunnelUndo {
         stem: stem.to_string(),
         had_final: file_exists(&f.final_path),
-        had_service,
-        was_running: matches!(before, TState::Running | TState::StartPending),
-        old_conf: if had_service { tunnel_service_conf_path(scm, stem).unwrap_or_default() } else { String::new() },
+        old,
+        was_running: matches!(state, TState::Running | TState::StartPending),
+        old_conf: old.and_then(|o| service_conf_path(scm, o, stem)).unwrap_or_default(),
     };
     if u.had_final {
         // nie eine .bak ersetzen
@@ -597,14 +644,18 @@ pub fn install_tunnel_tx(
             return None;
         }
     }
-    // 3. Alten Dienst entfernen, neue Datei einsetzen, neuen Dienst installieren.
+    // 3. Alten Dienst anhalten (eigener) bzw. entfernen (WireGuard-App), neue Datei einsetzen, Dienst bereitstellen.
     let mut e = 0u32;
     let mut what = String::new();
     let mut moved = false;
-    if u.had_service {
+    if let Some(owner) = u.old {
         out(&cfmt(t("Bestehender Tunnel «%ls» wird ersetzt.\n"), &[Arg::S(stem)]));
-        e = uninstall_tunnel_service(paths, scm, stem);
-        what = "wireguard.exe /uninstalltunnelservice".to_string();
+        (e, what) = match owner {
+            Owner::Own => (stop_service(scm, owner, stem, TUNNEL_WAIT_MS), t("Tunnel anhalten").to_string()),
+            Owner::App => {
+                (delete_tunnel_service(scm, owner, stem).err().unwrap_or(0), t("Tunnel-Dienst entfernen").to_string())
+            }
+        };
     }
     if e == 0 {
         match move_file(&f.staged, &f.final_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) {
@@ -614,13 +665,12 @@ pub fn install_tunnel_tx(
             }
             Ok(()) => {
                 moved = true;
-                what = "wireguard.exe /installtunnelservice".to_string();
-                let rc = run_wireguard(paths, "/installtunnelservice", &f.final_path);
-                if rc != 0 {
-                    e = rc;
-                } else if !wait_service_exists(scm, stem, true) {
-                    e = ERROR_SERVICE_DOES_NOT_EXIST;
-                }
+                what = t("Tunnel-Dienst anlegen").to_string();
+                let ready = match u.old {
+                    Some(Owner::Own) => set_own_command(scm, paths, stem),
+                    _ => create_own_service(scm, paths, stem, sid),
+                };
+                e = ready.err().unwrap_or(0);
             }
         }
     }
@@ -637,11 +687,10 @@ pub fn install_tunnel_tx(
             &[Arg::S(stem)],
         ));
     }
-    if !u.was_running {
-        // WireGuard startet den Tunnel sofort - ab jetzt entscheidet WG-AutoSwitch.
-        let se = stop_tunnel(scm, stem, TUNNEL_WAIT_MS);
+    if u.was_running {
+        let se = start_tunnel(scm, stem);
         if se != 0 {
-            warn_failed(t("Tunnel anhalten"), se);
+            warn_failed(t("Tunnel starten"), se);
         }
     }
     if !keep_undo {

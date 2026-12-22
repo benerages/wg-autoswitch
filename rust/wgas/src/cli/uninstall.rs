@@ -12,12 +12,12 @@ use super::common::{SVC_NAME, print_error};
 use super::out::{err, out, warn};
 use crate::cfmt::{Arg, cfmt};
 use crate::i18n::t;
-use crate::scm::{self, SVC_WAIT_MS, Scm, TState, query_tunnel};
+use crate::scm::{self, Owner, SVC_WAIT_MS, Scm, TState, query_tunnel};
 use crate::store::acl::service_sid;
 use crate::store::files::{is_reparse_point, wipe_file};
 use crate::store::paths::Paths;
 use crate::store::registry;
-use crate::tunnels::{remove_tunnel, tunnel_stem_from_file};
+use crate::tunnels::{delete_own_service, remove_tunnel, tunnel_stem_from_file};
 use crate::win::{last_error, wide};
 use std::os::windows::fs::MetadataExt;
 use windows_sys::Win32::Foundation::{
@@ -129,7 +129,9 @@ pub fn purge_data(p: &Paths, scm: &Scm) -> bool {
             print_error(&p.tun_dir, e);
             ok = false;
         }
-        Ok(names) => {
+        Ok(mut names) => {
+            // Tunnel zuerst: solange einer laeuft, haelt er WireGuards log.bin offen
+            names.sort_by_key(|n| tunnel_stem_from_file(n).is_none());
             for name in names {
                 if let Some(stem) = tunnel_stem_from_file(&name) {
                     let had_service = query_tunnel(scm, &stem) != TState::Missing;
@@ -244,7 +246,7 @@ pub fn run(ctx: &Ctx, flags: Flags) -> i32 {
             t("Konfiguration und Tunnel bleiben erhalten (%ls). Alles entfernen: wgas uninstall /purge\n"),
             &dir,
         ));
-    } else if own_folders(p) && purge_data(p, &scm) {
+    } else if stop_own_tunnels(&scm) && own_folders(p) && purge_data(p, &scm) {
         out(t("Konfiguration und Tunnel-Dateien entfernt.\n"));
     } else {
         err(&cfmt(
@@ -253,10 +255,43 @@ pub fn run(ctx: &Ctx, flags: Flags) -> i32 {
         ));
         had_fail = true;
     }
+    // Ihr Programm verschwindet: eigene Tunneldienste gehen mit, die Tunneldateien bleiben (ausser /purge)
+    if !remove_own_tunnels(p, &scm) {
+        had_fail = true;
+    }
     if !flags.keep_files {
         remove_programs(p);
     }
     i32::from(had_fail)
+}
+
+/// Eigene Tunnel anhalten, auch solche ohne Tunneldatei: sie halten sonst log.bin im Tunnelordner offen.
+fn stop_own_tunnels(scm: &Scm) -> bool {
+    let (known, mut ok) = scm::enum_tunnels(Some(scm), None);
+    for k in known.iter().filter(|k| k.owner == Owner::Own) {
+        let e = scm::stop_service(scm, Owner::Own, &k.name, scm::TUNNEL_WAIT_MS);
+        if e != 0 {
+            print_error(t("Tunnel anhalten"), e);
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// Alle eigenen Tunneldienste und die Laufzeitkopien entfernen; `false` = etwas bleibt zurueck (Meldung ausgegeben).
+fn remove_own_tunnels(p: &Paths, scm: &Scm) -> bool {
+    let (known, mut ok) = scm::enum_tunnels(Some(scm), None);
+    for k in known.iter().filter(|k| k.owner == Owner::Own) {
+        if let Err(e) = delete_own_service(scm, &k.name) {
+            print_error(t("Tunnel-Dienst entfernen"), e);
+            ok = false;
+        }
+    }
+    if let Err(e) = crate::runtime::remove_all(p) {
+        print_error(&format!(r"{}\runtime", p.prog_dir), e);
+        ok = false;
+    }
+    ok
 }
 
 fn delete_at_reboot(path: &str) {
@@ -272,6 +307,9 @@ fn delete_or_defer(path: &str) {
 }
 
 fn remove_programs(p: &Paths) {
+    for f in crate::runtime::FILES.iter().chain(&[crate::runtime::LICENSES]) {
+        delete_or_defer(&format!(r"{}\{f}", p.prog_dir));
+    }
     if crate::process::own_path().is_ok_and(|own| own.eq_ignore_ascii_case(&p.exe)) {
         delete_at_reboot(&p.exe); // laufende Datei
         delete_or_defer(&p.gui_exe);

@@ -75,8 +75,10 @@ fn check_all(p: &Paths, config: &[u8], tunnels: &[&Entry], sid: Option<&str>) ->
             return false;
         }
     }
-    if !tunnels.is_empty() && !file_exists(&p.wg_exe) {
-        print_error(t("WireGuard für Windows nicht installiert"), ERROR_FILE_NOT_FOUND);
+    if !tunnels.is_empty()
+        && let Err(e) = crate::runtime::source(p)
+    {
+        print_error(t("WireGuard-Bestandteile bereitstellen"), e);
         return false;
     }
     true

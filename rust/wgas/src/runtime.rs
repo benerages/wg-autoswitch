@@ -25,6 +25,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 pub const HOST: &str = "wgas-tunnel.exe";
 /// Alles, was ein Tunnel zum Laufen braucht.
 pub const FILES: [&str; 3] = [HOST, "tunnel.dll", "wireguard.dll"];
+/// Lizenztexte der mitgelieferten Bestandteile.
+pub const LICENSES: &str = "LICENSES-WireGuard.txt";
 /// Nur Administratoren und SYSTEM schreiben, Benutzer lesen (wie im Programmordner).
 const SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
@@ -54,11 +56,34 @@ fn runtime_dir(p: &Paths) -> String {
     format!(r"{}\runtime", p.prog_dir)
 }
 
-/// Kopie der Dateien aus dem Programmordner bereitstellen; Ergebnis: voller Pfad des Startprogramms.
+/// Ordner mit den mitgelieferten Dateien: der dieses Programms (auch ein entpacktes ZIP), sonst der Programmordner.
+pub fn source(p: &Paths) -> Result<String, u32> {
+    let own = crate::process::own_path()?;
+    let own = own.rsplit_once('\\').map_or("", |(dir, _)| dir);
+    let complete = |dir: &&str| FILES.iter().all(|f| file_exists(&format!(r"{dir}\{f}")));
+    [own, p.prog_dir.as_str()].into_iter().find(complete).map(str::to_string).ok_or(ERROR_FILE_NOT_FOUND)
+}
+
+/// Kopie der mitgelieferten Dateien bereitstellen; Ergebnis: voller Pfad des Startprogramms.
 pub fn deploy(p: &Paths) -> Result<String, u32> {
+    let src = source(p)?;
+    // vor "wgas install" (Import aus dem ZIP) fehlt der Programmordner noch; Rechte erbt er von %ProgramFiles%
+    match std::fs::create_dir(&p.prog_dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(code(&e)),
+        _ => {}
+    }
     let dir = runtime_dir(p);
     create_secure_dir(&dir, SDDL)?;
-    deploy_in(&p.prog_dir, &dir)
+    deploy_in(&src, &dir)
+}
+
+/// Alle Kopien entfernen (Deinstallation, nachdem die Dienste weg sind).
+pub fn remove_all(p: &Paths) -> Result<(), u32> {
+    clean_unused(p, &[]);
+    match std::fs::remove_dir(runtime_dir(p)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(code(&e)),
+        _ => Ok(()),
+    }
 }
 
 /// Wie `deploy`, mit vorhandenem Zielordner. Erst nach vollstaendiger, geprueter Kopie erscheint der Ordner unter

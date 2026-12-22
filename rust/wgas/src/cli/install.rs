@@ -95,14 +95,6 @@ fn step<T>(what: &str, r: Result<T, u32>) -> Option<T> {
 
 pub fn run(ctx: &Ctx) -> i32 {
     let p = &ctx.paths;
-    if !file_exists(&p.wg_exe) {
-        warn(&cfmt(
-            t(
-                "WARNUNG: WireGuard für Windows nicht gefunden (%ls).\n         Bitte zuerst installieren: https://www.wireguard.com/install/\n",
-            ),
-            &[Arg::S(&p.wg_exe)],
-        ));
-    }
     let Some(scm) = Scm::open(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE | SC_MANAGER_ENUMERATE_SERVICE) else {
         print_error(t("Dienststeuerung öffnen"), last_error());
         return 1;
@@ -206,8 +198,14 @@ fn copy_programs(p: &Paths) -> Option<()> {
         return Some(());
     }
     step(t("Kopieren nach Programme"), copy_file(&own, &p.exe))?;
-    // Oberflaeche aus demselben Ordner mitnehmen, falls vorhanden.
+    // Oberflaeche und WireGuard-Bestandteile aus demselben Ordner mitnehmen, falls vorhanden.
     if let Some((folder, _)) = own.rsplit_once('\\') {
+        for f in crate::runtime::FILES.iter().chain(&[crate::runtime::LICENSES]) {
+            let from = format!(r"{folder}\{f}");
+            if file_exists(&from) {
+                step(t("Kopieren nach Programme"), copy_file(&from, &format!(r"{}\{f}", p.prog_dir)))?;
+            }
+        }
         let gui = format!(r"{folder}\wgas-gui.exe");
         if file_exists(&gui) && copy_file(&gui, &p.gui_exe).is_err() {
             warn(t("WARNUNG: wgas-gui.exe liess sich nicht kopieren (läuft sie noch? Im Tray beenden).\n"));

@@ -36,7 +36,8 @@ function Test-Export([string] $label, [hashtable] $expected) {
 }
 
 function Reset-Machine {
-    $null = Wgas $Cpp @('uninstall', '/purge')
+    $r = Remove-Everything
+    if ($r.Code -ne 0) { throw "Rechner nicht leer: $($r.Out)" }
     Get-ChildItem $work -File -ErrorAction SilentlyContinue | Remove-Item -Force
     New-Item -ItemType Directory -Force $work | Out-Null
 }
@@ -113,13 +114,14 @@ function Invoke-RestoreRun($run, [byte[]] $backup) {
     $null = Wgas $run.Exe @('export', $zip, (New-PwFile $zipPw))
     Test-Export "$n nach restore" $all
     # laufender, unveraenderter Tunnel wird nicht unterbrochen
-    Start-Service "WireGuardTunnel`$$a"
-    $before = (Get-CimInstance Win32_Service -Filter "Name='WireGuardTunnel`$$a'").ProcessId
+    $svc = (Get-TunnelService $a).Name
+    Start-Service $svc
+    $before = (Get-CimInstance Win32_Service -Filter "Name='$svc'").ProcessId
     Invoke-Step $run 'restore unveraendert' 0 @('restore', $bak, (New-PwFile $pw))
-    Check "${n}: laufender Tunnel nicht unterbrochen" ($before -and $before -eq (Get-CimInstance Win32_Service -Filter "Name='WireGuardTunnel`$$a'").ProcessId)
+    Check "${n}: laufender Tunnel nicht unterbrochen" ($before -and $before -eq (Get-CimInstance Win32_Service -Filter "Name='$svc'").ProcessId)
 
     # b anders: ersetzt
-    $edit = { $null = New-Item -ItemType Directory -Force "$work\anders"; Copy-Item "$dir\$a.conf" "$work\anders\$b.conf"; $null = Wgas $Cpp @('import', "$work\anders\$b.conf") }
+    $edit = { $null = New-Item -ItemType Directory -Force "$work\anders"; Copy-Item "$dir\$a.conf" "$work\anders\$b.conf"; $null = Wgas $run.Exe @('import', "$work\anders\$b.conf") }
     & $edit
     Invoke-Step $run 'restore ersetzt geaenderten Tunnel' 0 @('restore', $bak, (New-PwFile $pw))
     # Fehler nach dem Ersetzen: alles zurueck. Nur Rust - 1.10 kann den eben gestarteten Tunnel nicht anhalten und damit
@@ -144,7 +146,7 @@ function Invoke-RestoreRun($run, [byte[]] $backup) {
     Remove-Item "$tunDir\$b.conf.dpapi.bak"
 
     # mit laufendem Dienst: er uebernimmt die Regeln
-    $null = Wgas $Cpp @('install')
+    $null = Wgas $run.Exe @('install')
     Invoke-Step $run 'restore mit laufendem Dienst' 0 @('restore', $bak, (New-PwFile $pw))
     Check "${n}: Dienst schaltet den Standardtunnel" (Wait-Until { (Tunnel $a) -eq 'Running' })
 }

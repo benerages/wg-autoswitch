@@ -157,12 +157,20 @@ jobs:
         timeout-minutes: 10
         run: ./tests/tunnel/Test-Host.ps1 -BinDir build/x64 -Peer build/peer/x64/peer.exe
 
+      # wgas.exe ohne WireGuard-App: importieren, schalten, sichern, wiederherstellen, entfernen.
+      - name: Test own tunnels (x64)
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./tests/tunnel/Test-Own.ps1 -BinDir build/x64 -Peer build/peer/x64/peer.exe
+
       - name: Upload tunnel host (ARM64)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tunnel-host-arm64
           path: |
+            build/arm64/wgas.exe
             build/arm64/wgas-tunnel.exe
+            build/arm64/LICENSES-WireGuard.txt
             build/arm64/tunnel.dll
             build/arm64/wireguard.dll
             build/peer/arm64/peer.exe
@@ -439,6 +447,11 @@ jobs:
         shell: pwsh
         timeout-minutes: 10
         run: ./tests/tunnel/Test-Host.ps1 -BinDir tunnel-host/arm64 -Peer tunnel-host/peer/arm64/peer.exe
+
+      - name: Test own tunnels (ARM64)
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./tests/tunnel/Test-Own.ps1 -BinDir tunnel-host/arm64 -Peer tunnel-host/peer/arm64/peer.exe
 
       - name: Test MSI install (ARM64)
         shell: pwsh
