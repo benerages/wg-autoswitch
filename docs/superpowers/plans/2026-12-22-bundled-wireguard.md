@@ -166,12 +166,13 @@
 
 **Interfaces:** Consumes `runtime`, `delete_own_service`, `set_own_command`, `InstallGuard`. Die drei Laufzeitdateien und `LICENSES.txt` sind im MSI und im ZIP.
 
-- [ ] **Step 1:** `Test-Msi.ps1` neu: Installation ohne App auf x64 und ARM64 mit Tunnel und Verkehr; Update 2.1.0 → nächste Version bei laufendem Tunnel: msiexec-Code 0 (kein 3010), Tunnel läuft danach aus dem neuen
-  Laufzeitordner, alter Ordner weg; Update abgebrochen (gesperrte Oberfläche): alter Ordner, Tunnel und Dienst laufen; Deinstallation entfernt eigene Dienste und `runtime\`, lässt Tunneldateien stehen; Neuinstallation
+- [ ] **Step 1:** `Test-Msi.ps1` neu: Installation ohne App auf x64 und ARM64 mit Tunnel und Verkehr; Update 2.1.0 → nächste Version bei laufendem Tunnel: msiexec-Code 0 (kein 3010) in zwei Fällen: DLLs gleich – Tunnel läuft ohne
+  Unterbrechung weiter (gleiche Prozess-ID), nach dem nächsten Start aus dem neuen Laufzeitordner; DLLs geändert (Testpaket mit angehängtem Byte an `tunnel.dll`) – Tunnel läuft danach aus dem neuen Ordner, alter Ordner weg; Update abgebrochen (gesperrte Oberfläche): alter Ordner, Tunnel und Dienst laufen; Deinstallation entfernt eigene Dienste und `runtime\`, lässt Tunneldateien stehen; Neuinstallation
   legt die Tunnel wieder an; App-Tunnel bleiben in allen Fällen unberührt. Erwartet: FAIL.
 - [ ] **Step 2:** WiX: Komponenten für die drei Dateien und `LICENSES.txt`. `uninstall`: eigene Dienste anhalten und löschen, dann `runtime\` entfernen, dann
   `WireGuardDeleteDriver` aus der mitgelieferten `wireguard.dll` (Fehler = Treiber wird noch gebraucht, nur protokollieren); alles auch mit `/nofiles`.
-- [ ] **Step 3:** Laufende Tunnel wechseln beim Update auf die neue Laufzeit nur, wenn sich deren Kennung ohne Programmversion geändert hat; sonst nur die Befehlszeile für den nächsten Start. So unterbricht ein Update ohne neues WireGuard keinen Tunnel.
+- [ ] **Step 3:** Laufende Tunnel wechseln beim Update auf die neue Laufzeit sofort (unter `InstallGuard`), wenn sich `tunnel.dll` oder
+  `wireguard.dll` geändert haben (`runtime::same_wireguard(old_dir: &str, new_dir: &str) -> bool`); sonst wechselt nur die Befehlszeile für den nächsten Start. So unterbricht ein Update ohne neues WireGuard keinen Tunnel.
 - [ ] **Step 4:** CI grün. Commit `msi: bundled WireGuard`.
 
 ### Task 10: Oberfläche und Texte
