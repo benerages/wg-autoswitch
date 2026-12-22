@@ -84,7 +84,7 @@ The names of networks and tunnels, the DNS suffix and the gateway MAC in the scr
 
 **Tunnels** – all tunnels with their status and what they are used for. Import a `.conf` file or paste one from the clipboard.
 
-<img src="docs/images/window-tunnels.png" alt="Tunnels page: three tunnels with the rules that use them, buttons to import from a file or the clipboard" />
+<img src="docs/images/window-tunnels.png" alt="Tunnels page: three tunnels with the rules that use them, buttons to export them as a ZIP file and to import from a file or the clipboard" />
 
 **Behaviour** – captive portals, the wait time after a network change, tunnel monitoring with a fallback tunnel, leak protection, and backup and restore.
 
