@@ -28,6 +28,8 @@ function Run([string] $what, [int] $code, [string[]] $argv) {
 }
 function Service([string] $name) { Get-Service "WgAutoSwitchTunnel`$$name" -ErrorAction SilentlyContinue }
 function State([string] $name) { "$((Service $name).Status)" }
+# Nur vorhandene Ordner: fuer einen fehlenden sucht Get-ChildItem -Recurse minutenlang im Ordner darueber
+function Get-Rest([string] $dir) { if (Test-Path $dir) { (Get-ChildItem $dir -Recurse -Force).FullName -join ', ' } }
 function PwFile([string] $text) {
     [IO.File]::WriteAllText("$work\pw.txt", $text)
     & icacls.exe "$work\pw.txt" /setowner $env:USERNAME /q | Out-Null
@@ -53,12 +55,12 @@ function Get-AppName($node) { ($node.SelectNodes('.//asString') | ForEach-Object
 try {
     $a = New-TestTunnel $Peer 'wgas-ci-a' 11
     $b = New-TestTunnel $Peer 'wgas-ci-b' 12
-    # gleicher Name wie b, andere Gegenstelle: zum Ersetzen
-    $b2 = New-TestTunnel $Peer 'wgas-ci-b2' 13
+    # ersetzt spaeter a, mit anderer Gegenstelle (a: den Standardtunnel schaltet der Dienst nach jeder Aenderung wieder ein)
+    $a2 = New-TestTunnel $Peer 'wgas-ci-a2' 13
     New-Item -ItemType Directory -Force "$work\neu" | Out-Null
     Set-Content -Encoding ascii "$work\wgas-ci-a.conf" $a.Conf
     Set-Content -Encoding ascii "$work\wgas-ci-b.conf" $b.Conf
-    Set-Content -Encoding ascii "$work\neu\wgas-ci-b.conf" $b2.Conf
+    Set-Content -Encoding ascii "$work\neu\wgas-ci-a.conf" $a2.Conf
     [IO.File]::WriteAllText("$work\own.ini", "[general]`r`ndefault_tunnel = wgas-ci-a`r`ndebounce_ms = 500`r`n`r`n[network.ci]`r`ndns_suffix = wgas-ci.invalid`r`ntunnel = wgas-ci-b`r`n", [Text.Encoding]::Unicode)
 
     [IO.File]::WriteAllText("$work\strict.ini", [IO.File]::ReadAllText("$work\own.ini").Replace('debounce_ms = 500', "debounce_ms = 500`r`nleak_protection = strict"), [Text.Encoding]::Unicode)
@@ -116,37 +118,38 @@ try {
 
     # --- sichern, ersetzen, wiederherstellen
     $null = Run 'backup' 0 @('backup', "$work\s.wgasbackup", (PwFile 'Sicherung 1'))
-    $null = Wgas @('connect', 'wgas-ci-b')
-    $null = Run 'import ersetzt laufenden Tunnel' 0 @('import', "$work\neu\wgas-ci-b.conf")
-    Check 'ersetzter Tunnel laeuft weiter, neue Gegenstelle antwortet' ((State 'wgas-ci-b') -eq 'Running' -and (Wait-Until { Test-Traffic $b2.Address }) -and -not (Test-Traffic $b.Address 2))
+    $null = Wgas @('auto')
+    Check 'Standardtunnel laeuft wieder' (Wait-Until { (State 'wgas-ci-a') -eq 'Running' })
+    $null = Run 'import ersetzt laufenden Tunnel' 0 @('import', "$work\neu\wgas-ci-a.conf")
+    Check 'ersetzter Tunnel laeuft weiter, neue Gegenstelle antwortet' ((State 'wgas-ci-a') -eq 'Running' -and (Wait-Until { Test-Traffic $a2.Address }) -and -not (Test-Traffic $a.Address 2))
     # Neuer Tunnel startet nicht (ungueltige Adresse): der bisherige laeuft weiter
     New-Item -ItemType Directory -Force "$work\defekt" | Out-Null
-    Set-Content -Encoding ascii "$work\defekt\wgas-ci-b.conf" ($b2.Conf -replace 'Address = \S+', 'Address = 999.1.1.1/32')
-    $r = Run 'import eines Tunnels, der nicht startet' 1 @('import', "$work\defekt\wgas-ci-b.conf")
-    Check 'danach laeuft der bisherige' ((State 'wgas-ci-b') -eq 'Running' -and (Wait-Until { Test-Traffic $b2.Address })) $r.Out
-    # abgebrochen, nachdem b schon ersetzt ist: config.ini laesst sich nicht sichern
+    Set-Content -Encoding ascii "$work\defekt\wgas-ci-a.conf" ($a2.Conf -replace 'Address = \S+', 'Address = 999.1.1.1/32')
+    $r = Run 'import eines Tunnels, der nicht startet' 1 @('import', "$work\defekt\wgas-ci-a.conf")
+    Check 'danach laeuft der bisherige' ((State 'wgas-ci-a') -eq 'Running' -and (Wait-Until { Test-Traffic $a2.Address })) $r.Out
+    # abgebrochen, nachdem a schon ersetzt ist: config.ini laesst sich nicht sichern
     Remove-Item "$data\config.ini.bak" -Force -ErrorAction SilentlyContinue
     $null = New-Item -ItemType SymbolicLink "$data\config.ini.bak" -Target "$work\own.ini"
     $r = Run 'restore scheitert an config.ini' 1 @('restore', "$work\s.wgasbackup", (PwFile 'Sicherung 1'))
     Remove-Item "$data\config.ini.bak" -Force
-    Check 'danach wieder der vorige Tunnel, laufend' ((State 'wgas-ci-b') -eq 'Running' -and (Wait-Until { Test-Traffic $b2.Address })) $r.Out
+    Check 'danach wieder der vorige Tunnel, laufend' ((State 'wgas-ci-a') -eq 'Running' -and (Wait-Until { Test-Traffic $a2.Address })) $r.Out
     Check 'keine Reste im Tunnelordner' (-not (Get-ChildItem $tunDir -File | Where-Object Name -notmatch '^(wgas-ci-[ab]\.conf\.dpapi|log\.bin)$')) "$((Get-ChildItem $tunDir -File).Name)"
     $null = Run 'restore' 0 @('restore', "$work\s.wgasbackup", (PwFile 'Sicherung 1'))
-    Check 'restore bringt b zurueck' ((Wait-Until { (State 'wgas-ci-b') -eq 'Running' }) -and (Wait-Until { Test-Traffic $b.Address }))
+    Check 'restore bringt a zurueck' ((Wait-Until { (State 'wgas-ci-a') -eq 'Running' }) -and (Wait-Until { Test-Traffic $a.Address }))
     $null = Run 'export' 0 @('export', "$work\t.zip", (PwFile 'Export Test 1'))
 
     # --- entfernen
     $null = Run 'remove: Tunnel in Verwendung bleibt' 1 @('remove', 'wgas-ci-b')
-    Copy-Item "$work\neu\wgas-ci-b.conf" "$work\wgas-ci-c.conf"
+    Copy-Item "$work\neu\wgas-ci-a.conf" "$work\wgas-ci-c.conf"
     $null = Run 'import c' 0 @('import', "$work\wgas-ci-c.conf")
     $null = Run 'remove c' 0 @('remove', 'wgas-ci-c')
     Check 'c ist weg, Dienst und Datei' (-not (Service 'wgas-ci-c') -and -not (Test-Path "$tunDir\wgas-ci-c.conf.dpapi"))
 
     # --- deinstallieren: Dienste und Laufzeit weg, Tunneldateien bleiben; danach alles
     $null = Run 'uninstall' 0 @('uninstall')
-    Check 'uninstall entfernt Dienste und Programme, behaelt Tunneldateien' (-not (Get-Service 'WgAutoSwitchTunnel$*' -ErrorAction SilentlyContinue) -and -not (Test-Path $prog) -and (Test-Path "$tunDir\wgas-ci-a.conf.dpapi")) "$(Get-ChildItem $prog -Recurse -ErrorAction SilentlyContinue)"
+    Check 'uninstall entfernt Dienste und Programme, behaelt Tunneldateien' (-not (Get-Service 'WgAutoSwitchTunnel$*' -ErrorAction SilentlyContinue) -and -not (Test-Path $prog) -and (Test-Path "$tunDir\wgas-ci-a.conf.dpapi")) (Get-Rest $prog)
     $null = Run 'uninstall /purge' 0 @('uninstall', '/purge')
-    Check 'uninstall /purge entfernt alles' (-not (Test-Path $data)) "$(Get-ChildItem $data -Recurse -ErrorAction SilentlyContinue)"
+    Check 'uninstall /purge entfernt alles' (-not (Test-Path $data)) (Get-Rest $data)
 } catch {
     $script:failed++
     Write-Host "FEHLER  Abbruch: $_ $($_.ScriptStackTrace)"

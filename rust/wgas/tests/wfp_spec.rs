@@ -120,15 +120,7 @@ fn guard_without_any_host_fails() {
     // Fehler vor jedem Zugriff auf die Firewall: hier wird nie ein Filter gesetzt
     let mut fw = wgas::wfp::Firewall::default();
     assert_eq!(fw.guard_apply(&[], 0), 2);
-    assert_eq!(
-        fw.guard_apply(
-            &[r"C:gibtes
-ichtwgas-tunnel.exe"
-                .to_string()],
-            0
-        ),
-        2
-    );
+    assert_eq!(fw.guard_apply(&[r"C:\gibt\es\nicht\wgas-tunnel.exe".to_string()], 0), 2);
     assert!(!fw.guard_active());
 }
 
@@ -149,7 +141,7 @@ fn dns_servers_unknown_or_one_family() {
 
 #[test]
 fn guard_signature_unchanged_no_rebuild() {
-    let hosts = || vec![r"C:awgas-tunnel.exe".to_string()];
+    let hosts = || vec![r"C:\a\wgas-tunnel.exe".to_string()];
     let a = GuardSig { hosts: hosts(), dns: dns(), luid: 7 };
     assert!(!needs_rebuild(Some(&a), &GuardSig { hosts: hosts(), dns: dns(), luid: 7 }));
     assert!(needs_rebuild(None, &a), "kein aktiver Satz");
@@ -158,7 +150,7 @@ fn guard_signature_unchanged_no_rebuild() {
         needs_rebuild(Some(&a), &GuardSig { hosts: hosts(), dns: DnsServers::default(), luid: 7 }),
         "andere DNS-Server"
     );
-    let two = vec![hosts().remove(0), r"C:wgas-tunnel.exe".to_string()];
+    let two = vec![hosts().remove(0), r"C:\b\wgas-tunnel.exe".to_string()];
     assert!(needs_rebuild(Some(&a), &GuardSig { hosts: two, dns: dns(), luid: 7 }), "neuer Laufzeitordner");
     // Neuaufbau in der jeweils anderen Unterschicht: der alte Satz bleibt bis zum Ende bestehen
     assert_eq!((next_slot(None), next_slot(Some(0)), next_slot(Some(1))), (0, 1, 0));
