@@ -158,11 +158,12 @@ function Invoke-InstallRun([string] $label, [string] $exe, [string] $ini) {
 # Bekannte Abweichung: 1.10 kann einen gerade gestarteten Tunnel nicht anhalten (Warnung 1052, er laeuft weiter), Rust
 # wartet den Start ab (scm.rs: stop_tunnel). Verglichen wird ohne diese Zeilen; Rust darf die Warnung nie zeigen.
 function Compare-InstallRuns($cpp, $rust) {
+    $title = '^(WG-AutoSwitch )[0-9]+.[0-9]+.[0-9]+$'   # Kopfzeile des Hilfetexts: jede Version nennt sich selbst
     Check 'beide Versionen: gleiche Schritte' ((@($cpp.Keys) -join '|') -ceq (@($rust.Keys) -join '|'))
     foreach ($name in $cpp.Keys) {
         $known = @($rust[$name] -match '\b1052\b')
         Check "${name}: Rust haelt gestartete Tunnel an" ($known.Count -eq 0) ($known -join ' | ')
-        $diff = @(Compare-Object -CaseSensitive -SyncWindow 0 @($cpp[$name] -notmatch '\b1052\b|^Tunnelstatus ') @($rust[$name] -notmatch '^Tunnelstatus '))
+        $diff = @(Compare-Object -CaseSensitive -SyncWindow 0 @($cpp[$name] -replace $title, '$1<Version>' -notmatch '\b1052\b|^Tunnelstatus ') @($rust[$name] -replace $title, '$1<Version>' -notmatch '^Tunnelstatus '))
         Check "$name wie C++ ($($cpp[$name].Count) Zeilen)" ($cpp[$name].Count -gt 15 -and $diff.Count -eq 0)
         $diff | Select-Object -First 12 | ForEach-Object { Write-Host "  $($_.SideIndicator) $($_.InputObject)" }
     }
