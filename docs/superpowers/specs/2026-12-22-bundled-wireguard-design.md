@@ -87,7 +87,8 @@ Alle in `%ProgramFiles%\WgAutoSwitch` (nur Administratoren schreiben):
 - `wgas.exe` legt die Dienste selbst an und löscht sie selbst (über die Dienststeuerung statt über `wireguard.exe`).
 - `tunnel.dll` meldet sich intern unter dem Namen `WireGuardTunnel$…` an. Bei Diensten mit eigenem Prozess wertet Windows
   diesen Namen nicht aus. **Das wird im ersten Arbeitsschritt mit einem Probebuild in der CI belegt.** Stimmt es nicht,
-  wird vor dem Weiterbauen neu entschieden (Ausweichplan: Dienstname wie heute, unterschieden am Programmpfad).
+  entscheidet der Benutzer vor dem Weiterbauen neu: Mit dem heutigen Dienstnamen würde die Deinstallation der
+  WireGuard-App auch unsere Tunnel entfernen, ein Ziel fiele also weg.
 
 ### Eigene Tunnel und Tunnel der App
 
@@ -105,8 +106,12 @@ Alle in `%ProgramFiles%\WgAutoSwitch` (nur Administratoren schreiben):
   auf „läuft“ warten. Die Tunneldatei wird dabei nie verändert.
 - Scheitert ein Schritt, wird dieser Tunnel auf den alten Dienst zurückgestellt und als Warnung gemeldet; das Update geht
   weiter. Der Tunnel schaltet dann wie bisher über die WireGuard-App. Der nächste `wgas install` versucht es erneut.
-- Die Übernahme unterbricht einen laufenden Tunnel für einige Sekunden. Währenddessen gilt der Leckschutz nach der
-  eingestellten Regel.
+- Die Übernahme unterbricht einen laufenden Tunnel für einige Sekunden. **Dabei entsteht keine Schutzlücke** (Festlegung
+  beim Schreiben, nach der Vorgabe „Sicherheit zuerst“): Die Sperre des Dienstes endet, sobald er für das Update anhält,
+  und WireGuards eigener Schutz endet mit dem Tunnel. Ist der Leckschutz nicht ausgeschaltet und lief ein Tunnel, hält
+  deshalb das installierende Programm die Sperre selbst, bis der neue Tunnel läuft.
+- Diese Sperre darf nie hängen bleiben: Sie endet mit dem installierenden Programm, bei einem Fehler und in der Einstellung
+  „beim Umschalten“ spätestens nach 30 Sekunden. Bei „streng“ übernimmt sie danach wieder der Dienst.
 
 ### Leckschutz und Portal-Anmeldung
 
@@ -117,8 +122,8 @@ Alle in `%ProgramFiles%\WgAutoSwitch` (nur Administratoren schreiben):
 ### Updates der mitgelieferten Teile
 
 - Während eines Updates dürfen laufende Tunnel die drei Dateien geöffnet halten. Das Update darf daran nicht scheitern und
-  keinen Neustart verlangen. Eine Unterbrechung des Tunnels von einigen Sekunden ist erlaubt; danach läuft er mit den
-  neuen Dateien.
+  keinen Neustart verlangen. Eine Unterbrechung des Tunnels von einigen Sekunden ist erlaubt, aber nur unter derselben
+  Sperre wie bei der Übernahme; danach läuft er mit den neuen Dateien.
 - Scheitert das Update, laufen Dienst und Tunnel wieder mit den alten Dateien (wie heute bei `wgas.exe`).
 - Ein wöchentlicher CI-Lauf vergleicht die festgelegten Versionen mit den neuesten von WireGuard und legt bei einer neuen
   Version ein Issue im Projekt an. Ein Sicherheitsfix von WireGuard bedeutet ein eigenes Patch-Release.
@@ -145,6 +150,8 @@ In der CI, zusätzlich zu den bestehenden Tests:
 - **Update** von 1.7.2, 1.9.2, 1.10.0 und 2.0.0 mit laufendem Tunnel; danach WireGuard-App entfernen, Tunnel laufen weiter.
 - **Übernahme mit eingebautem Fehler** in jedem Schritt: Der Tunnel läuft danach auf dem alten Dienst.
 - **Update von 2.1.0 auf die nächste Version** bei laufendem Tunnel, auch abgebrochen.
+- **Keine Schutzlücke:** Während Übernahme und Update kommt mit eingeschaltetem Leckschutz kein Verkehr am Tunnel vorbei;
+  wird das installierende Programm mittendrin beendet, ist das Netz sofort wieder frei.
 - **Gemischt:** eigener und App-Tunnel, auch mit gleichem Namen.
 - **Startprogramm:** falsche Aufrufe, fremde Pfade, untergeschobene DLL im Arbeitsordner werden abgewiesen.
 - Prüfsummen, Signatur von `wireguard.dll` und Lizenztexte im Paket.
