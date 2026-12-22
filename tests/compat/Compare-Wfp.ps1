@@ -64,7 +64,8 @@ function Invoke-FirewallCheck([string] $label, [string] $strictIni, [string] $no
     $watchdog = Start-Watchdog
     $res = @{ Guard = @(); Portal = @() }
     try {
-        Check "${label}: Ziel vorher erreichbar" (Test-Reachable $outside 443)
+        # 1.10.0 kann einen eben gestarteten Tunnel nicht schalten (1052); solange sperrt der Dienst bis zu 30 s
+        Check "${label}: Ziel vorher erreichbar" (Wait-Until { Test-Reachable $outside 443 } 45)
 
         # --- Leckschutz streng: nur der Tunnel darf ins Netz. Erst trennen: So entsteht die Sperre ohne Tunnel und wird
         # nach dessen Start in der zweiten Unterschicht neu aufgebaut.

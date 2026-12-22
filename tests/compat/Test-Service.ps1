@@ -119,7 +119,8 @@ try {
 
     # --- Umstellen auf die Rust-Programmdatei: gleicher Pfad, gleiches Konto, gleiche Rechte
     Stop-Service WgAutoSwitch
-    Copy-Item $Rust $svcExe -Force
+    # der eben beendete Dienstprozess gibt die Datei manchmal erst nach einem Moment frei
+    if (-not (Wait-Until { try { Copy-Item $Rust $svcExe -Force; $true } catch { $false } })) { throw "$svcExe bleibt gesperrt" }
     # Ab hier zaehlen Fehler im Protokoll: 1.10.0 kann einen eben gestarteten Tunnel nicht anhalten (Fehler 1052/1061)
     $rustSince = Get-Date
     Start-Service WgAutoSwitch

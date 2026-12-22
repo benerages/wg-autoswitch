@@ -319,6 +319,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Testbuild $arch fehlgeschlagen ($LASTEXITCODE)" }
           }
           Remove-Item Env:WGAS_TEST_KEY_DIR
+          function Add-Byte([string] $file) { $s = [IO.File]::Open((Resolve-Path $file).Path, 'Append'); $s.WriteByte(0); $s.Dispose() }
           function Build-Msi([string] $arch, [string] $ver, [string] $bin, [string] $out) {
             wix build packaging/msi/WgAutoSwitch.wxs -arch $arch -d "Version=$ver" -d "BinDir=$((Resolve-Path $bin).Path)" `
               -d "RepoDir=$repo" -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext -o $out
@@ -329,9 +330,9 @@ jobs:
             $dir = "test-msi/tunnel-$arch"
             New-Item -ItemType Directory -Force $dir, "build/changed-$arch" | Out-Null
             foreach ($f in 'wgas.exe', 'wgas-gui.exe', 'wgas-tunnel.exe', 'tunnel.dll', 'wireguard.dll', 'LICENSES-WireGuard.txt') { Copy-Item "build/$arch/$f" "build/changed-$arch" }
-            Add-Content -AsByteStream "build/changed-$arch/wgas-tunnel.exe" ([byte] 0)
+            Add-Byte "build/changed-$arch/wgas-tunnel.exe"
             Build-Msi $arch $next "build/changed-$arch" "$dir/host.msi"
-            Add-Content -AsByteStream "build/changed-$arch/tunnel.dll" ([byte] 0)
+            Add-Byte "build/changed-$arch/tunnel.dll"
             Build-Msi $arch "$($v.Major).$($v.Minor).$($v.Build + 2)" "build/changed-$arch" "$dir/wireguard.msi"
             $dir = "test-msi/inapp-$arch"
             New-Item -ItemType Directory -Force "$dir/update" | Out-Null
