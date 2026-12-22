@@ -77,7 +77,6 @@ if ($hasWg) {
 
 foreach ($v in $Versions) {
     foreach ($way in 'msi', 'inapp') {
-        if ($way -eq 'inapp' -and [version]$v -lt [version]'1.8.0') { continue }   # von dort nur von Hand
         $id = "$v $way"
         Write-Host "--- $id -> $newVersion"
         Invoke-Msi '/i' $old[$v] "up-$v-$way-old.log"
@@ -114,9 +113,9 @@ foreach ($v in $Versions) {
         Assert ($diff.Count -eq 0) "${id}: config.ini, Tunnel und Fail-safe unveraendert" (($diff | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ' | ')
         $r = Wgas $exe @('check')
         Assert ($r.Code -eq 0) "${id}: neue Version findet die Konfiguration gueltig" $r.Out
-        # alter Client am neuen Dienst
+        # alter Client am neuen Dienst; die Zeile "Automatik" gibt es nur mit Antwort des Dienstes, nicht beim Ausweichen auf config.ini
         $r = Wgas $client @('status')
-        Assert ($r.Code -eq 0 -and $r.Out.Contains($a)) "${id}: alter Client liest den Status" $r.Out
+        Assert ($r.Code -eq 0 -and $r.Out.Contains($a) -and $r.Out -match 'Automati[ko]') "${id}: alter Client liest den Status vom Dienst" $r.Out
         $r = Wgas $client @('pause', '1')
         Assert ($r.Code -eq 0) "${id}: alter Client: pause" $r.Out
         $r = Wgas $client @('resume')

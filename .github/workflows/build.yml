@@ -157,12 +157,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $latin = [Text.Encoding]::Latin1
           $hdr = Get-Content -Raw src/release_key.h
-          $rows = [regex]::Matches($hdr, '\{((?:\s*0x[0-9a-f]{2},?){64})\s*\}')
+          $rows = [regex]::Matches($hdr, '\{((?:\s*0x[0-9a-fA-F]{2},?){64})\s*\}')
           if ($rows.Count -lt 1) { throw 'kein Schluessel in src/release_key.h gefunden' }
           foreach ($exe in 'build/x64/wgas.exe', 'build/x64/wgas-gui.exe', 'build/arm64/wgas.exe', 'build/arm64/wgas-gui.exe') {
             $text = $latin.GetString([IO.File]::ReadAllBytes((Resolve-Path $exe).Path))
             foreach ($r in $rows) {
-              $key = [byte[]]@([regex]::Matches($r.Groups[1].Value, '0x([0-9a-f]{2})') | ForEach-Object { [Convert]::ToByte($_.Groups[1].Value, 16) })
+              $key = [byte[]]@([regex]::Matches($r.Groups[1].Value, '0x([0-9a-fA-F]{2})') | ForEach-Object { [Convert]::ToByte($_.Groups[1].Value, 16) })
               if ($text.IndexOf($latin.GetString($key), [StringComparison]::Ordinal) -lt 0) { throw "$exe enthaelt den Release-Schluessel nicht" }
             }
           }
