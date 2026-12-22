@@ -114,6 +114,8 @@ try {
     # --- Umstellen auf die Rust-Programmdatei: gleicher Pfad, gleiches Konto, gleiche Rechte
     Stop-Service WgAutoSwitch
     Copy-Item $Rust $svcExe -Force
+    # Ab hier zaehlen Fehler im Protokoll: 1.10.0 kann einen eben gestarteten Tunnel nicht anhalten (Fehler 1052/1061)
+    $rustSince = Get-Date
     Start-Service WgAutoSwitch
     (Get-Service WgAutoSwitch).WaitForStatus('Running', '00:00:30')
     $svcPid = (Get-CimInstance Win32_Service -Filter "Name='WgAutoSwitch'").ProcessId
@@ -204,7 +206,7 @@ try {
     Check 'Neustarts: Dienst und Pipe wieder da' (Wait-Until { try { (Raw-Status).StartsWith("V`t2") } catch { $false } })
     Check 'Neustart: genau der Standardtunnel laeuft' (Wait-Until { (Tunnel $a) -eq 'Running' -and (Tunnel $b) -eq 'Stopped' }) "a=$(Tunnel $a) b=$(Tunnel $b)"
 
-    $leak = @(Events | Where-Object { $_.Level -eq 3 -and $_.Text -match 'Leak protection|Datenlecks' })
+    $leak = @(Events | Where-Object { $_.Time -ge $rustSince -and $_.Level -eq 3 -and $_.Text -match 'Leak protection|Datenlecks' })
     Check 'Sperre nie ausgefallen' ($leak.Count -eq 0) (($leak | ForEach-Object { $_.Text }) -join ' | ')
     Check 'keine Filter uebrig' ((Get-OurFilters (@($PortalLayer) + $GuardLayers)).Count -eq 0)
 
@@ -231,7 +233,7 @@ try {
     }
 
     # Protokoll: keine Fehler
-    $errors = @(Events | Where-Object { $_.Level -eq 2 })
+    $errors = @(Events | Where-Object { $_.Time -ge $rustSince -and $_.Level -eq 2 })
     Check 'keine Fehler im Ereignisprotokoll' ($errors.Count -eq 0) (($errors | ForEach-Object { $_.Text }) -join ' | ')
 
     # --- install/uninstall: gleicher Ablauf mit beiden Versionen, von einem leeren Rechner aus
