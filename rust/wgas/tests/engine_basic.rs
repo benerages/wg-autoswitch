@@ -149,6 +149,59 @@ fn retry_backoff_30s_2min_10min() {
     assert!(logs(&a).is_empty());
 }
 
+/// Status (START): letzter Startfehler und Zeit bis zum naechsten Versuch, solange der Tunnel nicht laeuft.
+#[test]
+fn start_error_and_next_try_are_visible() {
+    let w = untrusted(1_000);
+    let (mut e, _) = started(cfg("starterr", ""), &w);
+    assert_eq!(e.start_error(1_000), None);
+    let _ = e.handle(Event::Debounce, &w);
+    let _ = e.handle(Event::Applied { ok: true, err: 11001 }, &w);
+    assert_eq!(e.start_error(1_000), Some((11001, 30)));
+    assert_eq!(e.start_error(11_500), Some((11001, 20)), "angebrochene Sekunden aufrunden");
+    assert_eq!(e.start_error(99_000), Some((11001, 0)));
+    // Wiederholungen aufgebraucht: kein naechster Zeitpunkt mehr
+    for _ in 0..3 {
+        let _ = e.handle(Event::Retry, &w);
+        let _ = e.handle(Event::Applied { ok: true, err: 11001 }, &w);
+    }
+    assert_eq!(e.start_error(1_000), Some((11001, 0)));
+    // Automatik neu anstossen (Knopf "Jetzt erneut versuchen"): Erfolg loescht den Fehler
+    let _ = e.handle(req(ReqKind::Auto), &w);
+    let _ = e.handle(ok(), &w);
+    assert_eq!(e.start_error(1_000), None);
+    // Pause: der Dienst versucht nichts mehr
+    let _ = e.handle(Event::Debounce, &w);
+    let _ = e.handle(Event::Applied { ok: true, err: 11001 }, &w);
+    let _ = e.handle(req(ReqKind::Pause("5".into())), &w);
+    assert_eq!(e.start_error(1_000), None);
+    // von Hand verbunden: Fehler ja, aber kein geplanter Versuch
+    let _ = e.handle(req(ReqKind::Resume), &w);
+    let _ = e.handle(ok(), &w);
+    let _ = e.handle(req(ReqKind::Connect("wg-office".into())), &w);
+    let _ = e.handle(Event::Applied { ok: true, err: 5 }, &w);
+    assert_eq!(e.start_error(1_000), Some((5, 0)));
+}
+
+/// Ohne Netz ist ein gescheiterter Start zu erwarten: Hinweis statt Fehler, naechster Versuch beim naechsten Netz.
+#[test]
+fn failed_start_without_network_is_only_a_hint() {
+    let none = world(0, vec![], Connectivity::NONE);
+    let (mut e, _) = started(cfg("nonet-hint", "no_network = on\r\n"), &none);
+    let _ = e.handle(Event::Debounce, &none);
+    let a = e.handle(Event::Applied { ok: true, err: 11001 }, &none);
+    let l = logs(&a);
+    assert_eq!(l.len(), 1, "{l:?}");
+    assert!(l[0].0 == Level::Info && l[0].1.contains("wg-home") && l[0].1.contains("No network"), "{l:?}");
+    assert_eq!(timers(&a, Timer::Retry), vec![30_000]);
+    let mut later = Vec::new();
+    for _ in 0..3 {
+        let _ = e.handle(Event::Retry, &none);
+        later.extend(logs(&e.handle(Event::Applied { ok: true, err: 11001 }, &none)));
+    }
+    assert!(later.is_empty(), "{later:?}");
+}
+
 #[test]
 fn pause_until_and_resume() {
     let w = untrusted(1000);

@@ -530,7 +530,7 @@ pub unsafe extern "C" fn wgas_config_write(c: *const Config, out: *mut WChar, ca
 #[repr(C)]
 pub struct StatusLayout {
     pub size: [u32; 2],
-    pub offset: [u32; 45],
+    pub offset: [u32; 47],
 }
 
 /// Layout von `TunInfo` und `StatusModel`, wie wgas-core sie sieht (Abgleich in tests/test_parsers.cpp).
@@ -579,6 +579,8 @@ pub fn status_layout() -> StatusLayout {
             o!(S, guard_failed),
             o!(S, guard_seq),
             o!(S, guard_event),
+            o!(S, start_err),
+            o!(S, start_retry),
             o!(S, conn),
             o!(S, why),
             o!(S, n_if),

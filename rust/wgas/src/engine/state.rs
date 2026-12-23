@@ -20,6 +20,10 @@ pub struct SvcState {
     /// letzte Dienstliste vollstaendig
     pub tun_list_ok: bool,
     pub retry_stage: usize,
+    /// START: der Soll-Tunnel liess sich nicht starten (Fehlercode, 0 = keiner)
+    pub start_err: u32,
+    /// Zeitpunkt (ms) des naechsten Versuchs; 0 = keiner geplant
+    pub retry_at: u64,
     /// Benutzer hat manuell geschaltet
     pub manual: bool,
     /// "" = manuell getrennt

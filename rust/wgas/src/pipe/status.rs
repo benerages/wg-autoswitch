@@ -118,6 +118,10 @@ pub fn build_status(e: &Engine, inp: &StatusInputs) -> String {
         st.guard_event,
         b(st.guard_err_logged)
     );
+    // START: nur bei einem Startfehler, sonst bleibt der Statusblock wie bisher
+    if let Some((err, secs)) = e.start_error(inp.now_ms) {
+        let _ = writeln!(o, "START\t{err}\t{secs}");
+    }
     for f in &snap.ifs {
         let mac = if f.has_mac { mac_to_str(&f.gw_mac) } else { String::new() };
         let bssid = if f.has_bssid { mac_to_str(&f.bssid) } else { String::new() };

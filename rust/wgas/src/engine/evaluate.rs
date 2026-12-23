@@ -220,6 +220,10 @@ impl Engine {
     /// Ergebnis des Schaltens: Wiederholungen bei Startfehler bzw. unvollstaendiger Dienstliste, Antworten.
     pub(super) fn applied(&mut self, list_ok: bool, err: u32, w: &World, a: &mut Vec<Action>) {
         self.st.tun_list_ok = list_ok;
+        self.st.start_err = if self.st.last_target.is_empty() { 0 } else { err };
+        self.st.retry_at = 0;
+        // Ohne Netz kann kein Tunnel starten: kein Fehler, nur ein Hinweis
+        let no_net = self.last_snap.ok && self.last_snap.ifs.is_empty();
         match self.pending.take() {
             Some(Pending::Manual) => {
                 self.guard_after(w, a);
@@ -260,7 +264,16 @@ impl Engine {
                 } else if let Some(&ms) = RETRY_MS.get(self.st.retry_stage) {
                     // Wiederholen bei Startfehler und bei unvollstaendiger Dienstliste; gemeldet wird nur ein
                     // echter Startfehler.
-                    if self.st.retry_stage == 0 && err != 0 {
+                    if self.st.retry_stage == 0 && err != 0 && no_net {
+                        log(
+                            a,
+                            Level::Info,
+                            cfmt(
+                                t("Kein Netz: Tunnel «%ls» wird beim nächsten Netz erneut gestartet."),
+                                &[Arg::S(&self.st.last_target)],
+                            ),
+                        );
+                    } else if self.st.retry_stage == 0 && err != 0 {
                         log(
                             a,
                             Level::Error,
@@ -272,9 +285,11 @@ impl Engine {
                             ),
                         );
                     }
-                    let _ = self.arm(Timer::Retry, ms, a);
+                    if self.arm(Timer::Retry, ms, a).is_ok() && err != 0 {
+                        self.st.retry_at = w.now_ms.saturating_add(ms);
+                    }
                     self.st.retry_stage = self.st.retry_stage.saturating_add(1);
-                } else if err != 0 {
+                } else if err != 0 && !no_net {
                     log(
                         a,
                         Level::Error,
