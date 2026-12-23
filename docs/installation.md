@@ -21,7 +21,7 @@ winget install benerages.WgAutoSwitch
 
 **Then**
 
-1. In the window (tray flyout › *Manage rules and tunnels*), page **Tunnels**: choose **Import** (a `.conf` file, e.g. from the OPNsense *Peer generator*) or **Import** › **From clipboard**.
+1. In the window (tray flyout › *Manage rules and tunnels*), page **Tunnels**: choose **Import** › **From file …** (a `.conf` file, e.g. from the OPNsense *Peer generator*) or **Import** › **From clipboard**.
 2. At home: tray flyout › **Save as trusted** (or page **Rules** › **From current network**), then **Apply**.
 
 **Without installer (ZIP):** the `…-windows-<arch>.zip` packages contain the same programs. Unzip, start `wgas-gui.exe` and click **Install service …**; this copies all programs to `%ProgramFiles%\WgAutoSwitch\`. Each package contains `INSTALLATION.txt` with all steps in English and German.

@@ -2191,6 +2191,15 @@ inline constexpr TrEntry kTrTable[] = {
     { L"Fehler und Warnungen",
       nullptr,
       L"Errors and warnings" },
+    { L"Zustand unklar, und es läuft kein Tunnel. Details im Protokoll.",
+      nullptr,
+      L"State unclear, and no tunnel is on. See the log for details." },
+    { L"Leckschutz ausgefallen",
+      nullptr,
+      L"Leak protection failed" },
+    { L"Netz nicht lesbar",
+      nullptr,
+      L"Network not readable" },
 };
 
 } // namespace wgas

@@ -591,19 +591,23 @@ void BuildOffline(FlyState& s) {
 
 // Statusfeld im Hauptfenster: Titel, "Tunnel · Netz" und ein kurzer Grund.
 void FillTile(FlyState& s, const TunInfo* run, bool paused, bool manual) {
-    const bool prot = run && g_m.nIf > 0 && !PortalLoginActive() && !g_m.portal;
+    const bool noNet = g_m.snapOk && g_m.nIf == 0;
+    const bool prot = run && !noNet && !PortalLoginActive() && !s.portalPrompt;
     StrCopy(s.tileHead, _countof(s.tileHead), prot ? T(L"Geschützt") : s.head);
-    if (run) FormatBuf(s.tileNet, _countof(s.tileNet), L"%ls · %ls", run->name, s.netTitle);
+    if (run && (noNet || g_m.nIf > 0)) FormatBuf(s.tileNet, _countof(s.tileNet), L"%ls · %ls", run->name, s.netTitle);
+    else if (run) StrCopy(s.tileNet, _countof(s.tileNet), run->name);
     else if (g_m.nIf > 0) StrCopy(s.tileNet, _countof(s.tileNet), s.netTitle);
     const wchar_t* rule = g_m.nIf > 0 ? g_m.ifRule[0] : L"";
     const wchar_t* runRule = RunRule(run);
-    if (paused) {
+    if (g_m.guardFailed && run && !paused) {
+        StrCopy(s.tileWhy, _countof(s.tileWhy), T(L"Leckschutz ausgefallen"));
+    } else if (paused) {
         wchar_t t[32];
         FormatTimeUi(g_m.pausedUntil, t, _countof(t));
         FormatBuf(s.tileWhy, _countof(s.tileWhy), T(L"Automatik pausiert bis %ls"), t);
     } else if (manual) {
         StrCopy(s.tileWhy, _countof(s.tileWhy), T(L"Von Hand geschaltet"));
-    } else if (PortalLoginActive() || g_m.nIf == 0) {
+    } else if (PortalLoginActive() || noNet) {
         s.tileWhy[0] = 0;
     } else if (!run && g_m.startErr) {
         StrCopy(s.tileWhy, _countof(s.tileWhy), T(L"Tunnel startet nicht"));
@@ -622,7 +626,7 @@ void FillTile(FlyState& s, const TunInfo* run, bool paused, bool manual) {
     }
     // Karte des laufenden Tunnels: derselbe Grund wie im Flyout, beim Standardtunnel mit dem Namen des Netzes
     StrCopy(s.runWhy, _countof(s.runWhy), s.reason);
-    if (run && !paused && !manual && !g_m.portal && !g_m.fallbackActive && !g_m.failsafe && !g_m.conflict && !g_m.guardFailed) {
+    if (run && !paused && !manual && !s.portalPrompt && !g_m.fallbackActive && !g_m.failsafe && !g_m.conflict && !g_m.guardFailed) {
         const IfInfo* un = UnknownNet();
         if (runRule[0]) FormatBuf(s.runWhy, _countof(s.runWhy), T(L"Eingeschaltet durch die Regel %ls."), runRule);
         else if (un) FormatBuf(s.runWhy, _countof(s.runWhy), T(L"Eingeschaltet, weil «%ls» unbekannt ist (Standardtunnel)."), IfTitle(*un));
@@ -700,6 +704,7 @@ void BuildFlyState(FlyState& s) {
             if (blocked) Appendf(s.reason, _countof(s.reason), L" %ls", T(L"Datenverkehr blockiert, bis der Tunnel steht."));
         } else if (blocked && g_m.startErr) {
             StartErrorReason(g_m.target, s.reason, _countof(s.reason));
+            if (manual) Appendf(s.reason, _countof(s.reason), L" %ls", T(L"Beim nächsten Netzwechsel entscheidet wieder die Automatik."));
             Appendf(s.reason, _countof(s.reason), L" %ls", g_m.cfg.leakMode == LeakMode::Strict
                         ? T(L"Bis dahin sperrt der strenge Leckschutz alles.")
                         : T(L"Bis dahin ist der Datenverkehr gesperrt, höchstens 30 Sekunden."));
@@ -733,6 +738,8 @@ void BuildFlyState(FlyState& s) {
         } else if (g_m.fallbackActive && run) {
             FormatBuf(s.reason, _countof(s.reason), T(L"Ersatztunnel aktiv, weil %ls nicht antwortet. Beim nächsten Netzwechsel entscheidet wieder die Automatik."),
                       g_m.fallbackFrom);
+        } else if (g_m.failsafe && !run) {
+            StrCopy(s.reason, _countof(s.reason), T(L"Zustand unklar, und es läuft kein Tunnel. Details im Protokoll."));
         } else if (g_m.failsafe) {
             StrCopy(s.reason, _countof(s.reason), T(L"Zustand unklar – Tunnel zur Sicherheit an."));
         } else if (g_m.conflict && run) {
@@ -794,12 +801,16 @@ void BuildFlyState(FlyState& s) {
             FormatBuf(s.reason, _countof(s.reason), L"%ls. %ls", line,
                       T(L"Nur der Browser hat Netzzugang, der Tunnel ist so lange aus."));
             SetAction(s, FlyAction::PortalStop, T(L"Portal-Anmeldung beenden"));
-        } else if (g_m.portal && !noTunnel) {
+        } else if (g_m.portal && !noTunnel && !noNet && !paused && (run || g_m.target[0] || blocked || g_m.captive)) {
+            // Nicht in der Pause, von Hand getrennt oder im vertrauten Netz: dort ist das Netz frei, und die Karte
+            // sagt, warum kein Tunnel laeuft.
+            s.portalPrompt = true;
             const IfInfo* un = UnknownNet();
             s.card = fc::Orange;
             s.stats[0] = 0;
             StrCopy(s.head, _countof(s.head), T(L"Anmeldung nötig"));
-            FormatBuf(s.reason, _countof(s.reason), T(L"«%ls» verlangt eine Anmeldung. Dafür kommt höchstens 5 Minuten nur dein Browser ins Netz."),
+            if (g_m.captive && !run) StrCopy(s.reason, _countof(s.reason), T(L"Melde dich im Browser an, danach startet der Tunnel."));
+            else FormatBuf(s.reason, _countof(s.reason), T(L"«%ls» verlangt eine Anmeldung. Dafür kommt höchstens 5 Minuten nur dein Browser ins Netz."),
                       un ? IfTitle(*un) : g_m.nIf > 0 ? IfTitle(g_m.ifs[0]) : T(L"Das Netz"));
             SetAction(s, FlyAction::PortalStart, T(L"Im Portal anmelden"));
         }
@@ -813,7 +824,7 @@ void BuildFlyState(FlyState& s) {
         const wchar_t* why = L"";
         s.trustOk = TrustCandidate(&why) >= 0;
         if (g_m.nIf == 0) {
-            StrCopy(s.netTitle, _countof(s.netTitle), T(L"Kein Netz verbunden"));
+            StrCopy(s.netTitle, _countof(s.netTitle), noNet ? T(L"Kein Netz verbunden") : T(L"Netz nicht lesbar"));
         } else {
             const IfInfo& f = g_m.ifs[0];
             StrCopy(s.netTitle, _countof(s.netTitle), f.hasSsid || f.ssidLossy ? f.ssid : f.alias);

@@ -67,7 +67,7 @@ winget install benerages.WgAutoSwitch
 
 **First steps**
 
-1. Open the window (tray flyout › *Manage rules and tunnels*), page **Tunnels**: choose **Import** (a `.conf` file, e.g. from the OPNsense *Peer generator*) or **Import** › **From clipboard**.
+1. Open the window (tray flyout › *Manage rules and tunnels*), page **Tunnels**: choose **Import** › **From file …** (a `.conf` file, e.g. from the OPNsense *Peer generator*) or **Import** › **From clipboard**.
 2. At home: tray flyout › **Save as trusted** (or page **Rules** › **From current network**), then **Apply**.
 
 That is all. From now on the tunnel follows the network.

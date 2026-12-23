@@ -111,6 +111,7 @@ struct FlyState {
     bool     tunDefault[kFlyMaxTun];          // Standardtunnel
     int      moreTun;            // weitere Tunnel, die nicht mehr in die Liste passen
     bool     showPause;
+    bool     portalPrompt;       // Karte fordert zur Portal-Anmeldung auf
     bool     busy;               // ein Befehl an den Dienst laeuft: Schaltknoepfe gesperrt
     bool     trustOk;            // "Als vertraut speichern" moeglich
     bool     locHint;            // Standorthinweis in der Netzkarte

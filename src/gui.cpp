@@ -1486,8 +1486,9 @@ void UpdateUi() {
         info = 2;
         Appendf(s, _countof(s), T(L"Melde dich im Browser an, danach startet der Tunnel."));
     } else if (g_m.failsafe) {
-        info = 2;
-        Appendf(s, _countof(s), T(L"Zustand unklar – Tunnel zur Sicherheit an."));
+        const bool on = RunningTunnel() != nullptr;
+        info = on ? 2 : 1;
+        Appendf(s, _countof(s), L"%ls", on ? T(L"Zustand unklar – Tunnel zur Sicherheit an.") : T(L"Zustand unklar, und es läuft kein Tunnel. Details im Protokoll."));
     } else if (g_m.conflict) {
         info = 2;
         Appendf(s, _countof(s), T(L"Regelkonflikt zwischen Netzen – der Standardtunnel schützt dich."));
@@ -3963,7 +3964,7 @@ void StartService() {
     if (!n || n >= MAX_PATH || !FormatExact(exe, _countof(exe), L"%ls\\sc.exe", sys)) return;
     FormatBuf(params, _countof(params), L"start %ls", kSvcName);
     if (RunElevated(g_main, exe, params, SW_HIDE, Op::StartSvc)) {
-        UpdateButtons();
+        if (MainVisible()) UpdateUi();
         FlyoutUpdate();
     }
 }
