@@ -22,4 +22,4 @@ wgas-core = { path = "../wgas-core" }
 [target.'cfg(windows)'.dependencies]
 # nur Pfade und Rechtepruefung (store::paths, store::acl)
 wgas = { path = "../wgas" }
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
