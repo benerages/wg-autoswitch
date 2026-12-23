@@ -111,6 +111,17 @@ fn status_roundtrip_through_wgas_core() {
     assert_eq!((m.portal_end_seq, m.portal_end_reason), (2, 4));
     assert_eq!(s(&m.target), e.st.last_target);
     assert_eq!(m.conflict, e.st.last_decision.conflict);
+    assert!(!text.contains("\nSTART\t"), "ohne Startfehler keine zusaetzliche Zeile");
+    assert_eq!((m.start_err, m.start_retry), (0, 0));
+    // Startfehler: Fehlercode und Sekunden bis zum naechsten Versuch
+    let _ = e.handle(Event::Debounce, &world);
+    let _ = e.handle(Event::Applied { ok: true, err: 11001 }, &world);
+    if e.st.last_target.is_empty() {
+        panic!("Testnetz braucht einen Tunnel");
+    }
+    let w: Vec<u16> = build_status(&e, &inputs).encode_utf16().collect();
+    parse_status(&w, &mut m);
+    assert_eq!((m.start_err, m.start_retry), (11001, 30));
     // Pause und manuelle Wahl
     e.st.paused_until = 133_000_000_600_000_000;
     let text = build_status(&e, &inputs);

@@ -10,7 +10,7 @@ COLORREF WarnBg, WarnBorder, WarnText, Danger;
 
 bool   g_darkUi;
 HFONT  g_font, g_mono;
-HFONT  g_fontBold, g_fontHead, g_fontSmall, g_fontTitle;
+HFONT  g_fontBold, g_fontHead, g_fontSmall, g_fontTitle, g_fontIcon;
 HBRUSH g_brBg, g_brSurface, g_brWarn, g_brInfo;
 HICON  g_icons[4];
 
@@ -219,7 +219,7 @@ void CreateFonts() {
 }
 
 void CreateMainFonts() {
-    HFONT* all[] = { &g_fontBold, &g_fontHead, &g_fontSmall, &g_fontTitle };
+    HFONT* all[] = { &g_fontBold, &g_fontHead, &g_fontSmall, &g_fontTitle, &g_fontIcon };
     for (HFONT* f : all) if (*f) { DeleteObject(*f); *f = nullptr; }
     NONCLIENTMETRICSW ncm;
     ZeroMemory(&ncm, sizeof ncm);
@@ -239,6 +239,10 @@ void CreateMainFonts() {
     g_fontHead = CreateFontIndirectW(&lf);
     lf.lfHeight = MulDiv(base, 28, 14);
     g_fontTitle = CreateFontIndirectW(&lf);
+    lf.lfHeight = MulDiv(base, 10, 12);
+    lf.lfWeight = FW_NORMAL;
+    FormatBuf(lf.lfFaceName, LF_FACESIZE, L"Segoe Fluent Icons");
+    g_fontIcon = CreateFontIndirectW(&lf);
     if (!g_brBg) g_brBg = CreateSolidBrush(fc::Bg);
     if (!g_brSurface) g_brSurface = CreateSolidBrush(fc::Surface);
     if (!g_brWarn) g_brWarn = CreateSolidBrush(fc::WarnBg);
@@ -280,13 +284,6 @@ BOOL CALLBACK ThemeChildProc(HWND h, LPARAM) {
         SetWindowTheme(h, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
     } else if (StrIEq(cls, L"Edit") || StrIEq(cls, L"ComboBox")) {
         SetWindowTheme(h, dark ? L"DarkMode_CFD" : nullptr, nullptr);
-    } else if (StrIEq(cls, WC_LISTVIEWW)) {
-        SetWindowTheme(h, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
-        HWND header = reinterpret_cast<HWND>(SendMessageW(h, LVM_GETHEADER, 0, 0));
-        if (header) SetWindowTheme(header, dark ? L"DarkMode_ItemsView" : nullptr, nullptr);
-        SendMessageW(h, LVM_SETBKCOLOR, 0, static_cast<LPARAM>(fc::Surface));
-        SendMessageW(h, LVM_SETTEXTBKCOLOR, 0, static_cast<LPARAM>(fc::Surface));
-        SendMessageW(h, LVM_SETTEXTCOLOR, 0, static_cast<LPARAM>(fc::Text));
     }
     return TRUE;
 }
@@ -314,56 +311,86 @@ void ApplyTheme() {
     }
 }
 
-LRESULT DrawCheckbox(const NMCUSTOMDRAW* cd) {
+// Kontrollkaestchen (BS_AUTOCHECKBOX, damit Tastatur und Bildschirmleser wie gewohnt gehen), gezeichnet als
+// Schalter wie in Windows 11. Vierfach vergroessert gezeichnet und verkleinert: glatte Rundungen.
+LRESULT DrawToggle(const NMCUSTOMDRAW* cd) {
     if (cd->dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
     HWND h = cd->hdr.hwndFrom;
     HDC dc = cd->hdc;
     const RECT rc = cd->rc;
-    const int id = GetDlgCtrlID(h);
-    FillRect(dc, &rc, OnCard(id) ? g_brSurface : g_brBg);
-    const bool checked = SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    FillRect(dc, &rc, g_brSurface);
+    const bool on = SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool disabled = (cd->uItemState & CDIS_DISABLED) != 0;
-    int state = checked ? CBS_CHECKEDNORMAL : CBS_UNCHECKEDNORMAL;
-    if (disabled) state += 3;
-    else if (cd->uItemState & CDIS_SELECTED) state += 2;
-    else if (cd->uItemState & CDIS_HOT) state += 1;
-    HTHEME th = OpenThemeData(h, L"Button");
-    SIZE box = { S(16), S(16) };
-    if (th) GetThemePartSize(th, dc, BP_CHECKBOX, state, nullptr, TS_DRAW, &box);
-    RECT br = { rc.left, (rc.top + rc.bottom - box.cy) / 2, rc.left + box.cx, (rc.top + rc.bottom - box.cy) / 2 + box.cy };
-    if (th) {
-        DrawThemeBackground(th, dc, BP_CHECKBOX, state, &br, nullptr);
-        CloseThemeData(th);
-    } else {
-        DrawFrameControl(dc, &br, DFC_BUTTON, DFCS_BUTTONCHECK | (checked ? DFCS_CHECKED : 0) | (disabled ? DFCS_INACTIVE : 0));
+    const bool hot = (cd->uItemState & (CDIS_HOT | CDIS_SELECTED)) != 0;
+    const int w = S(40), ht = S(20);
+    const RECT t = { rc.right - S(4) - w, (rc.top + rc.bottom - ht) / 2, rc.right - S(4), (rc.top + rc.bottom - ht) / 2 + ht };
+    constexpr int k = 4;
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = mem ? CreateCompatibleBitmap(dc, w * k, ht * k) : nullptr;
+    if (bmp) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        const RECT big = { 0, 0, w * k, ht * k };
+        FillRect(mem, &big, g_brSurface);
+        const COLORREF edge = disabled ? fc::Border : on ? fc::Blue : fc::Text2;
+        const COLORREF fill = on ? (disabled ? fc::Border : hot ? Blend(fc::Blue, fc::Text, 14) : fc::Blue)
+                                 : hot && !disabled ? fc::Pressed : fc::Surface;
+        const int line = S(1) > 1 ? S(1) * k : k;
+        FillRound(mem, big, ht * k / 2, edge, edge);
+        const RECT in = { line, line, w * k - line, ht * k - line };
+        FillRound(mem, in, ht * k / 2 - line, fill, fill);
+        const int d = (hot && !disabled ? S(14) : S(12)) * k, m = (ht * k - d) / 2;
+        const int x = on ? w * k - m - d : m;
+        const RECT knob = { x, m, x + d, m + d };
+        const COLORREF kc = on ? (disabled ? fc::Surface : CardFg(fc::Blue)) : disabled ? fc::Border : fc::Text2;
+        FillRound(mem, knob, d / 2, kc, kc);
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, nullptr);
+        StretchBlt(dc, t.left, t.top, w, ht, mem, 0, 0, w * k, ht * k, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
     }
-    if (rc.right - rc.left < S(40)) {
-        const LRESULT ui0 = SendMessageW(h, WM_QUERYUISTATE, 0, 0);
-        if ((cd->uItemState & CDIS_FOCUS) && !(ui0 & UISF_HIDEFOCUS)) {
-            RECT fr = br;
-            InflateRect(&fr, S(3), S(3));
-            FocusRing(dc, fr, 0, S(2), S(4));
-        }
-        return CDRF_SKIPDEFAULT;
-    }
-    wchar_t text[128];
-    GetWindowTextW(h, text, _countof(text));
-    HGDIOBJ of = SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(h, WM_GETFONT, 0, 0)));
-    RECT tr = { br.right + S(8), rc.top, rc.right, rc.bottom };
-    RECT calc = tr;
-    DrawTextW(dc, text, -1, &calc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, disabled ? fc::Text2 : fc::Text);
-    DrawTextW(dc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, of);
-    const LRESULT ui = SendMessageW(h, WM_QUERYUISTATE, 0, 0);
-    if ((cd->uItemState & CDIS_FOCUS) && !(ui & UISF_HIDEFOCUS)) {
-        const int th2 = calc.bottom - calc.top;
-        RECT fr = { tr.left - S(2), (rc.top + rc.bottom - th2) / 2 - S(1), tr.left + (calc.right - calc.left) + S(2),
-                    (rc.top + rc.bottom + th2) / 2 + S(1) };
-        DrawFocusRect(dc, &fr);
+    if (mem) DeleteDC(mem);
+    if ((cd->uItemState & CDIS_FOCUS) && !(SendMessageW(h, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+        RECT fr = t;
+        InflateRect(&fr, S(4), S(4));
+        FocusRing(dc, fr, 0, S(2), S(12));
     }
     return CDRF_SKIPDEFAULT;
+}
+
+// Filterknopf der Seite Protokoll (BS_AUTORADIOBUTTON | BS_PUSHLIKE).
+LRESULT DrawChip(const NMCUSTOMDRAW* cd) {
+    if (cd->dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
+    HWND h = cd->hdr.hwndFrom;
+    HDC dc = cd->hdc;
+    const RECT rc = cd->rc;
+    FillRect(dc, &rc, g_brBg);
+    const bool on = SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool hot = (cd->uItemState & (CDIS_HOT | CDIS_SELECTED)) != 0;
+    const COLORREF fill = on ? fc::Blue : hot ? fc::Pressed : fc::Surface;
+    const int radius = (rc.bottom - rc.top) / 2;
+    FillRound(dc, rc, radius, fill, on ? fc::Blue : fc::Border);
+    wchar_t text[64];
+    GetWindowTextW(h, text, _countof(text));
+    DrawTextIn(dc, on ? g_fontBold : g_font, on ? CardFg(fc::Blue) : fc::Text, rc, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if ((cd->uItemState & CDIS_FOCUS) && !(SendMessageW(h, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS))
+        FocusRing(dc, rc, S(2), S(2), radius);
+    return CDRF_SKIPDEFAULT;
+}
+
+int TagWidth(HFONT f, const wchar_t* s, int pad) { return TextWidth(f, s) + 2 * pad; }
+
+int DrawTag(HDC dc, HFONT f, int x, int cy, const wchar_t* s, int pad, COLORREF fill) {
+    const int w = TagWidth(f, s, pad), h = FontLineHeight(f) + pad / 2;
+    const RECT r = { x, cy - h / 2, x + w, cy - h / 2 + h };
+    FillRound(dc, r, h / 2, fill, fill);
+    DrawTextIn(dc, f, fc::Blue, r, s, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    return w;
+}
+
+void DrawDots(HDC dc, const RECT& r, int radius, COLORREF c) {
+    const int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+    for (int i = -1; i <= 1; ++i) FillDot(dc, cx + i * 5 * radius, cy, radius, c);
 }
 
 void FillRound(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
@@ -609,6 +636,26 @@ LRESULT CALLBACK HoverSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR 
 }
 
 LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR subId, DWORD_PTR) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {   // gepuffert: die Liste wird alle zwei Sekunden aktualisiert und soll nicht flackern
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = mem ? CreateCompatibleBitmap(dc, rc.right > 0 ? rc.right : 1, rc.bottom > 0 ? rc.bottom : 1) : nullptr;
+        if (bmp) {
+            HGDIOBJ old = SelectObject(mem, bmp);
+            FillRect(mem, &rc, GetDlgCtrlID(h) == IDC_LOG ? g_brBg : g_brSurface);
+            DefSubclassProc(h, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(mem), PRF_CLIENT);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+        }
+        if (mem) DeleteDC(mem);
+        EndPaint(h, &ps);
+        return 0;
+    }
     if (msg == WM_MOUSEMOVE) {
         const LRESULT hit = SendMessageW(h, LB_ITEMFROMPOINT, 0, lp);
         const int i = HIWORD(hit) ? -1 : static_cast<int>(LOWORD(hit));
@@ -628,9 +675,7 @@ LRESULT CALLBACK ListSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR s
         if (g_hotList == h) { g_hotList = nullptr; g_hotItem = -1; }
         RemoveWindowSubclass(h, ListSubclass, subId);
     }
-    const LRESULT r = DefSubclassProc(h, msg, wp, lp);
-    if (msg == WM_VSCROLL || msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN) OnListScrolled(h);
-    return r;
+    return DefSubclassProc(h, msg, wp, lp);
 }
 
 bool IsHot(HWND h) { return g_hot == h; }

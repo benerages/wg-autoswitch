@@ -54,6 +54,9 @@ unsigned   g_lastHealthSeq;              // zuletzt gesehenes healthSeq (Tunnel-
 bool       g_guardSeqKnown;              // guardSeq schon einmal gesehen (erster Stand nach dem Start: kein Hinweis)
 unsigned   g_lastGuardSeq;               // zuletzt gesehenes guardSeq (Schutz vor Datenlecks)
 bool       g_iconic;                     // Hauptfenster minimiert
+SvcState   g_svcState;                   // Dienstverwaltung: Zustand bei der letzten Abfrage
+int        g_startPolls;                 // nach "Dienst starten": so oft noch im Sekundentakt nachfragen
+ULONGLONG  g_retryDeadline;              // naechster Startversuch des Dienstes (GetTickCount64), 0 = keiner geplant
 int        g_balloon;                    // letzter Tray-Hinweis: 0 keiner, 1 Update, 2 Captive Portal/Tunnel-Ueberwachung/-wechsel
 SwitchNotifier g_switchNote;             // Hinweis bei Tunnelwechsel: Ausgangsstand und Entprellung
 LocationHint   g_locTrack;               // Standorthinweis: seit wann SSID und BSSID fehlen
@@ -80,13 +83,14 @@ struct CmdWork {
 // Ergebnis einer Statusabfrage aus dem Status-Thread (m.connected/err/installed sind gesetzt).
 struct StatusResult {
     StatusModel m;
+    SvcState    svc;                  // laut Dienstverwaltung
     wchar_t     rsp[kPipeRspChars];   // Rohantwort (nur im Status-Thread benutzt)
 };
 constexpr int kMaxBusy = 3;          // so oft "beschaeftigt" hintereinander, bevor "nicht erreichbar" gilt
 
 // Admin-Aktionen per UAC. Ende wird ueber einen Threadpool-Wait gemeldet (Ersatz: Abfrage per Timer).
 // Editor: Tunnel-Editor (Import, Zwischenablage, Bearbeiten); die Knoepfe einer laufenden Art sind gesperrt.
-enum class Op { None, Install, Editor, Remove, SetConfig, Update, Backup, Restore, Export };
+enum class Op { None, Install, Editor, Remove, SetConfig, Update, Backup, Restore, Export, StartSvc };
 struct Pending {
     HANDLE  process;
     HANDLE  wait;
@@ -111,7 +115,7 @@ constexpr wchar_t kPwFileName[] = L"pw.txt";
 
 constexpr int kNavW    = 240;
 constexpr int kNetCards = 3;     // Karten unter "Aktuelles Netz"; weitere Netze als "+N weitere"
-constexpr int kTunRowH = 60, kTunActH = 48;
+constexpr int kTunRowH = 60;
 
 bool    g_built;
 // Letzte gueltige Konfiguration vom Dienst: wird angezeigt (gesperrt), solange er nicht erreichbar ist,
@@ -124,10 +128,25 @@ wchar_t g_ruleErr[320];
 int     g_info;          // Hinweisbalken auf der Seite Tunnel: 0 keiner, 1 Problem, 2 Hinweis
 int     g_hintW;         // Breite des Regel-Hinweises (IDC_F_HINT) laut Layout
 int     g_hintNeed;      // Hoehe, die sein aktueller Text braucht (MinClientHeight)
-RECT    g_rcTile, g_rcHead, g_rcDefCard, g_rcListCard, g_rcDetail, g_rcOptCard, g_rcNetCard, g_rcBar, g_rcLogCard;
+RECT    g_rcTile, g_rcHead, g_rcDefCard, g_rcListCard, g_rcDetail, g_rcNetCard, g_rcBar;
+bool    g_barShown;      // Leiste "Uebernehmen" bzw. Sperrhinweis gehoert zum aktuellen Layout
 constexpr int kOptRows = 6;   // Verhalten: ohne Netz, Captive Portal, Wartezeit, Ueberwachung, Ersatztunnel, Leak-Schutz
 constexpr int kLeakComboW = 230;   // Auswahlliste "Schutz vor Datenlecks" (unskaliert)
-RECT    g_rcIntro, g_rcInfo, g_rcTunCard, g_rcOptRows[kOptRows], g_rcNetHead;
+RECT    g_rcInfo, g_rcTunCard, g_rcOptRows[kOptRows], g_rcNetHead;
+// Seite Verhalten: Zeilen nach Thema gruppiert (Reihenfolge der Anzeige; Nummern wie OptTitle)
+constexpr int kOptGroups = 2;
+constexpr int kOptOrder[kOptGroups][3] = { { 5, 3, 4 }, { 1, 2, 0 } };   // Schutz | Netzwechsel
+RECT    g_rcOptHead[kOptGroups], g_rcOptCards[kOptGroups];
+// Seite Tunnel: der laufende (oder schaltende) Tunnel hat eine eigene Karte, alle anderen stehen in der Liste
+RECT    g_rcCurCard, g_rcTunLabel, g_rcTunNote;
+int     g_curTun = -1;                // Index in g_m.tun, -1 = keiner
+int     g_tunRow[kMaxKnown];          // Listenzeile -> Index in g_m.tun
+int     g_tunRows;
+wchar_t g_curWhy[360];                // Grund in der Karte
+bool    g_startFailed;                // Hinweisbalken nennt einen Startfehler: Knopf "Jetzt erneut versuchen"
+enum class TunPart { None, Connect, More };   // Knoepfe in einer Listenzeile
+TunPart g_tunHot = TunPart::None, g_tunDown = TunPart::None;
+int     g_tunDownRow = -1;
 RECT    g_rcBackupCard;               // Verhalten: Abschnitt "Sicherung" unter den Optionen
 constexpr int kBackupBtnW = 120, kRestoreBtnW = 170;   // unskaliert
 RECT    g_rcLocBar;                   // Verhalten: Hinweisbalken "WLAN-Name nicht lesbar" (leer = keiner)
@@ -137,8 +156,9 @@ constexpr int kFieldH     = 30;       // Eingabefelder und geschlossene Auswahll
 constexpr int kComboItemH = 24;       // Eintraege der aufgeklappten Auswahlliste
 constexpr int kNetCardH   = 176;      // Karte unter "Aktuelles Netz" mit allen Zeilen
 constexpr int kDebW = 70, kSecW = 80, kFallbackW = 170;   // Verhalten: Wartezeit, "Sekunden", Ersatztunnel
-// Breite des Steuerelements rechts in jeder Zeile der Seite Verhalten (Kontrollkaestchen 24).
-constexpr int kOptCtlW[kOptRows] = { 24, 24, kDebW + 8 + kSecW, 24, kFallbackW, kLeakComboW };
+constexpr int kSwitchW = 48, kSwitchH = 28;   // Schalter (40 x 20) samt Platz fuer den Fokusrahmen
+// Breite des Steuerelements rechts in jeder Zeile der Seite Verhalten.
+constexpr int kOptCtlW[kOptRows] = { kSwitchW, kSwitchW, kDebW + 8 + kSecW, kSwitchW, kFallbackW, kLeakComboW };
 
 // Masse, die mit der Systemschrift wachsen ("Text vergroessern" in Windows). Jedes Textband ist mindestens so
 // hoch wie entworfen; was es darueber hinaus braucht, kommt auf die entworfene Gesamthoehe dazu - bei
@@ -146,7 +166,8 @@ constexpr int kOptCtlW[kOptRows] = { 24, 24, kDebW + 8 + kSecW, 24, kFallbackW, 
 struct MainMetrics {
     int fieldH, comboItemH, btnH;     // Eingabefelder/Auswahllisten, Eintraege der offenen Liste, Knoepfe
     int ruleNameG, ruleSubG, ruleRowH;            // Regelliste: Zuwachs Name/Zusammenfassung, Zeilenhoehe
-    int tunNameG, tunUseG, tunRowH, tunActH;      // Tunnelliste: Zuwachs Name/Verwendung, Zeile, Aktionsleiste
+    int tunNameG, tunUseG, tunRowH;               // Tunnelliste: Zuwachs Name/Verwendung, Zeile
+    int curNameH, curDataH, labelH;               // Karte des laufenden Tunnels: Name, Datenmenge; Gruppentitel
     int detailTitleG, detailSubG;                 // Regel-Detailkarte: Zuwachs Titel und Unterzeile
     int optTitleG, defTitleG;                     // Titel der Zeilen "Verhalten" bzw. "Alle anderen Netze"
     int netHeadG, netRowG, netCardH;              // "Aktuelles Netz": Ueberschrift, Merkmalzeilen, Kartenhoehe
@@ -166,7 +187,9 @@ void MeasureMain() {
     g_mm.tunNameG = Grow(20, g_fontBold);
     g_mm.tunUseG = Grow(22, g_fontSmall);
     g_mm.tunRowH = S(kTunRowH) + g_mm.tunNameG + g_mm.tunUseG;
-    g_mm.tunActH = S(kTunActH) + (g_mm.btnH - S(32));
+    g_mm.curNameH = FitHeight(S(30), g_fontHead, S(2));
+    g_mm.curDataH = FitHeight(S(20), g_fontBold, S(2)) + FitHeight(S(18), g_fontSmall, S(2));
+    g_mm.labelH = FitHeight(S(24), g_fontBold, S(4));
     g_mm.detailTitleG = Grow(28, g_fontHead);
     g_mm.detailSubG = Grow(18, g_fontSmall);
     g_mm.optTitleG = Grow(22, g_font);
@@ -189,14 +212,14 @@ constexpr int kOptPageN = static_cast<int>(sizeof kOptPageIds / sizeof kOptPageI
 bool    g_optInView[kOptPageN];       // Steuerelement liegt ganz im sichtbaren Bereich
 RECT    g_optCtlRc[kOptPageN];        // sichtbare Flaeche (Auswahllisten geschlossen) in Fensterkoordinaten
 
-const int kTunnelIds[] = { IDC_IMPORT, IDC_CLIP, IDC_EXPORT, IDC_TUNLIST };
-const int kTunActIds[] = { IDC_CONNECT, IDC_EDIT, IDC_REMOVE };
+const int kTunnelIds[] = { IDC_IMPORT, IDC_TUNMORE, IDC_TUNLIST };
+const int kCurIds[]    = { IDC_CONNECT, IDC_CURMORE };
 const int kInfoIds[]   = { IDC_STATUS, IDC_INSTALL, IDC_AUTO };
 const int kRuleIds[]   = { IDC_DEFLBL, IDC_DEFAULT, IDC_RULES, IDC_RNEW, IDC_TRUST, IDC_RUP, IDC_RDOWN };
 const int kDetailIds[] = { IDC_RDEL, IDC_L_NAME, IDC_F_NAME, IDC_L_TYPE, IDC_F_TYPE, IDC_L_SSID, IDC_F_SSID,
                            IDC_L_BSSID, IDC_F_BSSID, IDC_L_MAC, IDC_F_MAC, IDC_L_DNS, IDC_F_DNS, IDC_L_TUNNEL, IDC_F_TUNNEL };
 const int kOptIds[]    = { IDC_NONET, IDC_CAPTIVE, IDC_DEBLBL, IDC_DEBOUNCE, IDC_HEALTH, IDC_FALLBACK, IDC_LEAK };
-const int kLogIds[]    = { IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN };
+const int kLogIds[]    = { IDC_LOG, IDC_LOG_OPEN, IDC_LOGF_ALL, IDC_LOGF_SWITCH, IDC_LOGF_ERROR };
 const int kBackupIds[] = { IDC_BACKUP, IDC_RESTORE };
 const int kLocIds[]    = { IDC_LOCTEXT, IDC_LOCATION };
 
@@ -204,6 +227,11 @@ const IfKind kKinds[4] = { IfKind::Ethernet, IfKind::Wifi, IfKind::Mobile, IfKin
 
 void Move(int id, int x, int y, int w, int h) { MoveWindow(Item(id), x, y, w, h, FALSE); }
 int  TunSel() { return static_cast<int>(SendMessageW(Item(IDC_TUNLIST), LB_GETCURSEL, 0, 0)); }
+// Tunnel in Listenzeile row (nullptr ausserhalb).
+const TunInfo* RowTun(int row) {
+    return row >= 0 && row < g_tunRows && g_tunRow[row] < g_m.nTun ? &g_m.tun[g_tunRow[row]] : nullptr;
+}
+const TunInfo* CurTun() { return g_curTun >= 0 && g_curTun < g_m.nTun ? &g_m.tun[g_curTun] : nullptr; }
 
 bool OwnDir(wchar_t* out, size_t cap) {
     const DWORD n = GetModuleFileNameW(nullptr, out, static_cast<DWORD>(cap));
@@ -214,14 +242,20 @@ bool OwnDir(wchar_t* out, size_t cap) {
     return true;
 }
 
-bool ServiceInstalled() {
+SvcState QueryServiceState() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
-    SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_QUERY_STATUS);
-    const bool ok = svc != nullptr;
-    if (svc) CloseServiceHandle(svc);
+    if (!scm) return SvcState::Missing;
+    SvcState st = SvcState::Missing;
+    if (SC_HANDLE svc = OpenServiceW(scm, kSvcName, SERVICE_QUERY_STATUS)) {
+        SERVICE_STATUS ss;
+        ZeroMemory(&ss, sizeof ss);
+        if (!QueryServiceStatus(svc, &ss)) st = SvcState::Running;   // unklar: nicht "gestoppt" behaupten
+        else st = ss.dwCurrentState == SERVICE_STOPPED ? SvcState::Stopped
+                : ss.dwCurrentState == SERVICE_START_PENDING ? SvcState::Starting : SvcState::Running;
+        CloseServiceHandle(svc);
+    }
     CloseServiceHandle(scm);
-    return ok;
+    return st;
 }
 
 bool AutostartEnabled() {
@@ -424,11 +458,15 @@ void UpdateTray(DWORD action);
 void UpdateButtons();
 void LoadRuleFields(bool force);
 void Layout();
-void PositionTunActions();
+void UpdateTunActions();
 void SelectRule(int i);
 void ShowOptControls();
 void GrowToMinHeight();
 int  BarHeight(int w);
+bool BarWanted();
+void LayoutLogPage();
+void OnTunnelRow(const TunInfo* t);
+void TunnelMenu(const TunInfo* t, const RECT* button, const POINT* at);
 
 // Gateway-MAC und BSSID: eingetippte Werte in Festbreitenschrift, das leere Feld (Platzhalter "beliebig") aber in
 // der normalen Schrift wie die anderen Felder - der Platzhalter verwendet immer die Schrift des Feldes.
@@ -496,7 +534,7 @@ void OnCommandDone(DWORD e, CmdWork* w) {
         break;
     case ERROR_SERVICE_NOT_ACTIVE:
     case ERROR_FILE_NOT_FOUND:
-        Msg(g_main, T(L"Der Dienst WG-AutoSwitch läuft nicht. Starte ihn in der Dienstverwaltung (services.msc) oder installiere ihn neu."), MB_ICONERROR);
+        Msg(g_main, T(L"Der Dienst WG-AutoSwitch läuft nicht. Wähle «Dienst starten» im Fenster oder über das Tray-Symbol."), MB_ICONERROR);
         break;
     default: {
         wchar_t why[300];
@@ -583,18 +621,6 @@ TaskDialogIndirectFn TaskDialogFn() {
               : nullptr;
 }
 
-void SetColumns(HWND lv, const wchar_t* const* titles, const int* widths, int n) {
-    while (SendMessageW(lv, LVM_DELETECOLUMN, 0, 0)) {}
-    for (int i = 0; i < n; ++i) {
-        LVCOLUMNW c;
-        ZeroMemory(&c, sizeof c);
-        c.mask = LVCF_TEXT | LVCF_WIDTH;
-        c.pszText = const_cast<LPWSTR>(titles[i]);
-        c.cx = S(widths[i]);
-        SendMessageW(lv, LVM_INSERTCOLUMNW, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(&c));
-    }
-}
-
 void ShowPrivacyNoticeOnce() {
     if (GetUserDword(L"PrivacyNoticeShown", 0)) return;
     SetUserDword(L"PrivacyNoticeShown", 1);   // scheitert das, erscheint der Hinweis beim naechsten Start erneut
@@ -633,7 +659,8 @@ StatusResult* QueryStatus() {
     else ResetConfig(r->m.cfg);
     r->m.connected = e == NO_ERROR;
     r->m.err = e;
-    r->m.installed = r->m.connected || ServiceInstalled();
+    r->svc = r->m.connected ? SvcState::Running : QueryServiceState();
+    r->m.installed = r->svc != SvcState::Missing;
     return r;
 }
 
@@ -1087,7 +1114,7 @@ void MakeUniqueName(Rule& r, const Config& c) {
 void ShowPage(int page) {
     g_page = page;
     for (int id : kTunnelIds) ShowWindow(Item(id), page == 0 ? SW_SHOW : SW_HIDE);
-    if (page == 0 && g_m.nTun == 0) ShowWindow(Item(IDC_TUNLIST), SW_HIDE);
+    if (page == 0 && g_tunRows == 0) ShowWindow(Item(IDC_TUNLIST), SW_HIDE);
     for (int id : kInfoIds) ShowWindow(Item(id), SW_HIDE);
     for (int id : kRuleIds) ShowWindow(Item(id), page == 1 ? SW_SHOW : SW_HIDE);
     const bool detail = page == 1 && g_ruleSel >= 0 && g_ruleSel < g_edit.ruleCount;
@@ -1102,9 +1129,9 @@ void ShowPage(int page) {
     for (int id : kLogIds) ShowWindow(Item(id), page == 3 ? SW_SHOW : SW_HIDE);
     const wchar_t* heads[] = { T(L"Tunnel"), T(L"Regeln"), T(L"Verhalten"), T(L"Protokoll") };
     SetWindowTextW(Item(IDC_HEAD), heads[page]);
-    if (page == 3) FillLog(true);
+    if (page == 3) { FillLog(true); LayoutLogPage(); }
+    else ShowWindow(Item(IDC_LOGTEXT), SW_HIDE);
     UpdateButtons();
-    PositionTunActions();
     RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
@@ -1140,24 +1167,45 @@ void RuleSummary(const Rule& r, const Config& c, wchar_t* title, size_t tcap, wc
     }
 }
 
+bool IsDefaultTunnel(const TunInfo& t) {
+    const Config& c = g_m.cfg;
+    return c.defaultTunnel >= 0 && c.defaultTunnel < c.tunnelCount && StrIEq(c.tunnels[c.defaultTunnel], t.name);
+}
+bool IsFallbackTunnel(const TunInfo& t) {
+    const Config& c = g_m.cfg;
+    return c.fallbackTunnel >= 0 && c.fallbackTunnel < c.tunnelCount && StrIEq(c.tunnels[c.fallbackTunnel], t.name);
+}
+
+// Unterzeile: wofuer der Tunnel verwendet wird ("Standard" und "Ersatztunnel" stehen als Schild beim Namen).
 void TunnelUsage(const TunInfo& t, wchar_t* out, size_t cap) {
-    out[0] = 0;
     if (t.state == static_cast<int>(TState::Missing)) { StrCopy(out, cap, T(L"Nicht installiert")); return; }
     const Config& c = g_m.cfg;
-    if (c.defaultTunnel >= 0 && StrIEq(c.tunnels[c.defaultTunnel], t.name)) Appendf(out, cap, L"%ls", T(L"Standard für unbekannte Netze"));
+    int rules = 0;
+    const wchar_t* first = L"";
     for (int r = 0; r < c.ruleCount; ++r)
-        if (c.rules[r].tunnel >= 0 && StrIEq(c.tunnels[c.rules[r].tunnel], t.name))
-            Appendf(out, cap, T(L"%lsRegel %ls"), out[0] ? L", " : L"", c.rules[r].name);
-    if (c.fallbackTunnel >= 0 && c.fallbackTunnel < c.tunnelCount && StrIEq(c.tunnels[c.fallbackTunnel], t.name))
-        Appendf(out, cap, L"%ls%ls", out[0] ? L", " : L"", T(L"Ersatztunnel"));
-    if (!out[0]) StrCopy(out, cap, T(L"Von keiner Regel verwendet"));
+        if (c.rules[r].tunnel >= 0 && c.rules[r].tunnel < c.tunnelCount && StrIEq(c.tunnels[c.rules[r].tunnel], t.name)) {
+            if (!rules++) first = c.rules[r].name;
+        }
+    wchar_t list[kRuleLen + 32] = L"";
+    if (rules == 1) FormatBuf(list, _countof(list), T(L"Regel %ls"), first);
+    else if (rules > 1) FormatBuf(list, _countof(list), T(L"%d Regeln"), rules);
+    if (IsDefaultTunnel(t)) {
+        StrCopy(out, cap, T(L"Für alle unbekannten Netze"));
+        if (rules) Appendf(out, cap, L" · %ls", list);
+    } else if (rules) {
+        StrCopy(out, cap, list);
+    } else if (IsFallbackTunnel(t)) {
+        StrCopy(out, cap, T(L"Springt ein, wenn ein Tunnel ausfällt"));
+    } else {
+        StrCopy(out, cap, T(L"Von keiner Regel verwendet"));
+    }
 }
 
 void SyncListNames(HWND lb, int count, const wchar_t* (*name)(int)) {
     int have = static_cast<int>(SendMessageW(lb, LB_GETCOUNT, 0, 0));
     while (have > count) SendMessageW(lb, LB_DELETESTRING, static_cast<WPARAM>(--have), 0);
     for (int i = 0; i < count; ++i) {
-        wchar_t cur[kNameLen + kRuleLen] = L"";
+        wchar_t cur[320] = L"";
         if (i < have && SendMessageW(lb, LB_GETTEXTLEN, static_cast<WPARAM>(i), 0) < static_cast<LRESULT>(_countof(cur)))
             SendMessageW(lb, LB_GETTEXT, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(cur));
         if (i < have && wcscmp(cur, name(i)) == 0) continue;
@@ -1167,31 +1215,49 @@ void SyncListNames(HWND lb, int count, const wchar_t* (*name)(int)) {
     }
 }
 
-const wchar_t* TunName(int i) { return g_m.tun[i].name; }
+// Listentext (Bildschirmleser): Name und Verwendung
+const wchar_t* TunRowText(int row) {
+    static wchar_t text[300];
+    text[0] = 0;
+    if (const TunInfo* t = RowTun(row)) {
+        wchar_t use[200];
+        TunnelUsage(*t, use, _countof(use));
+        FormatBuf(text, _countof(text), L"%ls, %ls", t->name, use);
+    }
+    return text;
+}
 const wchar_t* RuleName(int i) { return g_edit.rules[i].name; }
 
-void SetTunRowHeights() {
-    HWND lb = Item(IDC_TUNLIST);
-    const int sel = TunSel();
-    for (int i = 0; i < g_m.nTun; ++i) {
-        const int h = g_mm.tunRowH + (i == sel ? g_mm.tunActH : 0);
-        SendMessageW(lb, LB_SETITEMHEIGHT, static_cast<WPARAM>(i), h > 255 ? 255 : h);
-    }
+// Karte und Listenzeilen neu zuordnen. true: Anordnung aendert sich (Layout noetig).
+bool SyncTunnelRows(const FlyState& fs) {
+    int cur = -1;
+    const TState order[] = { TState::Running, TState::StartPending, TState::StopPending };
+    for (TState want : order)
+        for (int i = 0; i < g_m.nTun && cur < 0; ++i)
+            if (g_m.tun[i].state == static_cast<int>(want)) cur = i;
+    int rows = 0;
+    for (int i = 0; i < g_m.nTun; ++i)
+        if (i != cur) g_tunRow[rows++] = i;
+    const bool changed = (cur >= 0) != (g_curTun >= 0) || rows != g_tunRows || !StrEq(g_curWhy, fs.runWhy);
+    g_curTun = cur;
+    g_tunRows = rows;
+    StrCopy(g_curWhy, _countof(g_curWhy), fs.runWhy);
+    return changed;
 }
 
 void FillTunnels() {
     HWND lb = Item(IDC_TUNLIST);
     const int before = TunSel();
-    wchar_t selName[kNameLen] = L"";
-    if (before >= 0 && SendMessageW(lb, LB_GETTEXTLEN, static_cast<WPARAM>(before), 0) < static_cast<LRESULT>(_countof(selName)))
-        SendMessageW(lb, LB_GETTEXT, static_cast<WPARAM>(before), reinterpret_cast<LPARAM>(selName));
-    SyncListNames(lb, g_m.nTun, TunName);
+    wchar_t selText[320] = L"";
+    if (before >= 0 && SendMessageW(lb, LB_GETTEXTLEN, static_cast<WPARAM>(before), 0) < static_cast<LRESULT>(_countof(selText)))
+        SendMessageW(lb, LB_GETTEXT, static_cast<WPARAM>(before), reinterpret_cast<LPARAM>(selText));
+    SyncListNames(lb, g_tunRows, TunRowText);
     int sel = -1;
-    for (int i = 0; i < g_m.nTun && selName[0]; ++i) if (StrIEq(g_m.tun[i].name, selName)) sel = i;
+    for (int i = 0; i < g_tunRows && selText[0]; ++i) if (StrIEq(TunRowText(i), selText)) sel = i;
     if (TunSel() != sel) SendMessageW(lb, LB_SETCURSEL, static_cast<WPARAM>(sel), 0);
-    SetTunRowHeights();
-    if (g_page == 0) ShowWindow(lb, g_m.nTun ? SW_SHOW : SW_HIDE);
+    if (g_page == 0) ShowWindow(lb, g_tunRows ? SW_SHOW : SW_HIDE);
     InvalidateRect(lb, nullptr, FALSE);
+    if (g_page == 0 && g_curTun >= 0) InvalidateRect(g_main, &g_rcCurCard, FALSE);
 }
 
 void FillRules() {
@@ -1328,39 +1394,13 @@ void LoadRuleFields(bool force) {
     InvalidateRect(g_main, &g_rcDetail, FALSE);
 }
 
-void PositionTunActions() {
-    HWND lb = Item(IDC_TUNLIST);
-    const int sel = TunSel();
-    RECT ir{};
-    const bool show = g_page == 0 && sel >= 0 && sel < g_m.nTun &&
-                      SendMessageW(lb, LB_GETITEMRECT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(&ir)) != LB_ERR;
-    RECT lr;
-    GetClientRect(lb, &lr);
-    const int bh = g_mm.btnH, gap = S(8);
-    const bool visible = show && ir.top + g_mm.tunRowH + bh <= lr.bottom && ir.top + g_mm.tunRowH >= 0;
-    for (int id : kTunActIds) ShowWindow(Item(id), visible ? SW_SHOW : SW_HIDE);
-    if (!visible) return;
-    POINT p = { ir.left + S(38), ir.top + g_mm.tunRowH + S(2) };
-    MapWindowPoints(lb, g_main, &p, 1);
-    int x = p.x;
-    // Breite nach der laengsten Beschriftung (Verbinden ist fett und wechselt den Text)
-    int w[3] = { S(110), S(110), S(90) };
-    const wchar_t* connectTexts[] = { T(L"Verbinden"), T(L"Trennen"), T(L"Schaltet …") };
-    for (const wchar_t* c : connectTexts) w[0] = FitWidth(w[0], g_fontBold, c, S(24));
-    w[1] = FitWidth(w[1], g_font, T(L"Bearbeiten"), S(24));
-    w[2] = FitWidth(w[2], g_font, T(L"Entfernen"), S(24));
-    for (int i = 0; i < 3; ++i) {
-        SetWindowPos(Item(kTunActIds[i]), HWND_TOP, x, p.y, w[i], bh, SWP_NOACTIVATE);
-        x += w[i] + gap;
-    }
-    const TunInfo& t = g_m.tun[sel];
-    SetTextIfChanged(Item(IDC_CONNECT), g_cmdBusy ? T(L"Schaltet …")
-                                        : t.state == static_cast<int>(TState::Running) ? T(L"Trennen") : T(L"Verbinden"));
-    EnableWindow(Item(IDC_CONNECT), g_m.connected && !g_cmdBusy && t.state != static_cast<int>(TState::Missing));
-    EnableWindow(Item(IDC_EDIT), !OpRunning(Op::Editor) && !OpRunning(Op::Remove));
-    EnableWindow(Item(IDC_REMOVE), !OpRunning(Op::Remove));
-    InvalidateRect(Item(IDC_CONNECT), nullptr, FALSE);
-    InvalidateRect(Item(IDC_REMOVE), nullptr, FALSE);
+// Knoepfe der Karte des laufenden Tunnels
+void UpdateTunActions() {
+    const bool show = g_page == 0 && g_curTun >= 0;
+    for (int id : kCurIds) ShowWindow(Item(id), show ? SW_SHOW : SW_HIDE);
+    if (!show) return;
+    SetTextIfChanged(Item(IDC_CONNECT), g_cmdBusy ? T(L"Schaltet …") : T(L"Trennen"));
+    EnableWindow(Item(IDC_CONNECT), g_m.connected && !g_cmdBusy);
 }
 
 void UpdateButtons() {
@@ -1368,19 +1408,21 @@ void UpdateButtons() {
     const bool locked = EditLocked();
     const bool info = g_page == 0 && g_info != 0;
     ShowWindow(Item(IDC_STATUS), info ? SW_SHOW : SW_HIDE);
-    ShowWindow(Item(IDC_INSTALL), (info && g_haveStatus && !g_m.installed) ? SW_SHOW : SW_HIDE);
+    const bool stopped = g_m.installed && !conn && g_svcState == SvcState::Stopped && !ServiceStarting();
+    ShowWindow(Item(IDC_INSTALL), info && g_haveStatus && (!g_m.installed || stopped) ? SW_SHOW : SW_HIDE);
+    SetTextIfChanged(Item(IDC_INSTALL), stopped ? T(L"Dienst starten") : T(L"Dienst installieren …"));
     // Admin-Aktionen: Knoepfe gesperrt, solange die gleiche Aktion noch laeuft (kein zweites UAC-Fenster).
     EnableWindow(Item(IDC_INSTALL), !OpRunning(Op::Install));
     EnableWindow(Item(IDC_IMPORT), !OpRunning(Op::Editor));
-    EnableWindow(Item(IDC_CLIP), !OpRunning(Op::Editor));
-    EnableWindow(Item(IDC_EXPORT), !BackupRunning());
     ShowOptControls();   // u. a. Standorthinweis (nur auf der Seite Verhalten)
-    const bool autoBtn = info && conn && !StrEq(g_m.mode, kModeAuto);
+    const bool isAuto = StrEq(g_m.mode, kModeAuto);
+    const bool autoBtn = info && conn && (!isAuto || g_startFailed);
     ShowWindow(Item(IDC_AUTO), autoBtn ? SW_SHOW : SW_HIDE);
     SetTextIfChanged(Item(IDC_AUTO), g_cmdBusy ? T(L"Schaltet …")
+                                     : isAuto ? T(L"Jetzt erneut versuchen")
                                      : StrEq(g_m.mode, kModePaused) ? T(L"Automatik fortsetzen") : T(L"Zurück zur Automatik"));
     EnableWindow(Item(IDC_AUTO), !g_cmdBusy);
-    PositionTunActions();
+    UpdateTunActions();
     const int r = g_ruleSel;
     const bool full = g_edit.ruleCount >= kMaxRules;
     EnableWindow(Item(IDC_RUP), !locked && r > 0);
@@ -1398,12 +1440,12 @@ void UpdateButtons() {
     EnableWindow(Item(IDC_BACKUP), !BackupRunning());
     EnableWindow(Item(IDC_RESTORE), !BackupRunning() && !g_applyPending);
     // Leiste unten: offene Aenderungen oder Sperrhinweis. Uebernehmen nur ohne Sperre, Verwerfen nicht waehrend setconfig.
-    const bool bar = (g_page == 1 || g_page == 2) && (g_dirty || locked);
+    const bool bar = BarWanted();
     ShowWindow(Item(IDC_APPLY), bar && g_dirty && !locked ? SW_SHOW : SW_HIDE);
     ShowWindow(Item(IDC_DISCARD), bar && g_dirty && !g_applyPending ? SW_SHOW : SW_HIDE);
     if (g_page == 1) ShowRuleHint();
     // Leistentext gewechselt (Sperrgrund, offene Aenderungen): Leiste so hoch, dass er ganz zu lesen ist.
-    if (g_built && BarHeight(static_cast<int>(g_rcBar.right - g_rcBar.left)) != g_rcBar.bottom - g_rcBar.top) {
+    if (g_built && (bar != g_barShown || BarHeight(static_cast<int>(g_rcBar.right - g_rcBar.left)) != g_rcBar.bottom - g_rcBar.top)) {
         Layout();
         if (g_page == 1 || g_page == 2) GrowToMinHeight();
     }
@@ -1413,6 +1455,8 @@ void UpdateButtons() {
 void UpdateUi() {
     wchar_t s[1200] = L"";
     int info = 0;
+    FlyState fs;
+    BuildFlyState(fs);
     if (!g_haveStatus) {
         info = 2;
         Appendf(s, _countof(s), L"%ls", T(L"Status wird abgefragt …"));
@@ -1421,7 +1465,9 @@ void UpdateUi() {
         Appendf(s, _countof(s), T(L"Der Dienst WG-AutoSwitch ist nicht installiert. Ohne Dienst gibt es keine Automatik."));
     } else if (!g_m.connected) {
         info = 1;
-        Appendf(s, _countof(s), T(L"Dienst nicht erreichbar (gestoppt?). Ereignisanzeige › Anwendung, Quelle WgAutoSwitch."));
+        Appendf(s, _countof(s), L"%ls", ServiceStarting() || g_svcState == SvcState::Starting ? T(L"Dienst startet …")
+                                        : g_svcState == SvcState::Stopped ? T(L"Der Dienst läuft nicht. Die Automatik steht still, Tunnel werden nicht geschaltet.")
+                                        : T(L"Dienst nicht erreichbar. Er läuft, antwortet aber nicht. Details im Protokoll."));
     } else if (!g_m.cfgValid) {
         info = 1;
         Appendf(s, _countof(s), T(L"Konfiguration ungültig: %ls"), g_m.cfgErr);
@@ -1433,12 +1479,16 @@ void UpdateUi() {
     } else if (StrEq(g_m.mode, kModeManual)) {
         info = 2;
         Appendf(s, _countof(s), T(L"Von Hand geschaltet. Beim nächsten Netzwechsel entscheidet wieder die Automatik."));
+    } else if (fs.startErr[0]) {
+        info = 1;
+        StrCopy(s, _countof(s), fs.startErr);
     } else if (g_m.captive) {
         info = 2;
         Appendf(s, _countof(s), T(L"Melde dich im Browser an, danach startet der Tunnel."));
     } else if (g_m.failsafe) {
-        info = 2;
-        Appendf(s, _countof(s), T(L"Zustand unklar – Tunnel zur Sicherheit an."));
+        const bool on = RunningTunnel() != nullptr;
+        info = on ? 2 : 1;
+        Appendf(s, _countof(s), L"%ls", on ? T(L"Zustand unklar – Tunnel zur Sicherheit an.") : T(L"Zustand unklar, und es läuft kein Tunnel. Details im Protokoll."));
     } else if (g_m.conflict) {
         info = 2;
         Appendf(s, _countof(s), T(L"Regelkonflikt zwischen Netzen – der Standardtunnel schützt dich."));
@@ -1449,12 +1499,11 @@ void UpdateUi() {
     GetWindowTextW(Item(IDC_STATUS), old, _countof(old));
     const bool textChanged = wcscmp(old, s) != 0;
     SetTextIfChanged(Item(IDC_STATUS), s);
-    if (info != g_info || (info && textChanged)) { g_info = info; Layout(); }
-
-    FlyState fs;
-    BuildFlyState(fs);
-    wchar_t tt[320];
-    FormatBuf(tt, _countof(tt), L"%ls. %ls", fs.head, fs.reason);
+    g_startFailed = fs.startErr[0] != 0;
+    const bool rowsChanged = SyncTunnelRows(fs);
+    if (info != g_info || (info && textChanged) || rowsChanged) { g_info = info; Layout(); }
+    wchar_t tt[500];
+    FormatBuf(tt, _countof(tt), L"%ls. %ls. %ls", fs.tileHead, fs.tileNet, fs.reason);
     SetTextIfChanged(Item(IDC_TILE), tt);
     InvalidateRect(Item(IDC_TILE), nullptr, FALSE);
 
@@ -1480,6 +1529,7 @@ const wchar_t* OptDesc(int i) {
          : i == 5 ? T(L"Sperrt in fremden Netzen alles ausser dem Tunnel, bis er steht (höchstens 30 Sekunden). Streng: immer, auch wenn er ausfällt.")
                   : T(L"Verhindert Hin- und Herschalten beim Wechsel zwischen Access Points oder beim Andocken.");
 }
+const wchar_t* OptGroupTitle(int g) { return g == 0 ? T(L"Schutz") : T(L"Netzwechsel"); }
 const wchar_t* BackupDesc() {
     return T(L"Regeln, Einstellungen und Tunnel (mit privaten Schlüsseln) in einer passwortgeschützten Datei.");
 }
@@ -1546,25 +1596,33 @@ void FitCombos() {
 // Alle Flaechen und Steuerelemente in Fensterkoordinaten, um g_optScroll nach oben verschoben.
 void LayoutOptions() {
     const int x = g_rcHead.left, w = g_rcHead.right - g_rcHead.left;
-    const int y0 = g_rcHead.bottom + S(10);
+    const int y0 = g_rcHead.bottom + S(6);
     const int bh = g_mm.btnH, fh = g_mm.fieldH;
+    RECT client;
+    GetClientRect(g_main, &client);
+    const int bottom = client.bottom - S(20);
 
     // 1. Flaechen ohne Bildlauf
     int oy = y0;
-    for (int i = 0; i < kOptRows; ++i) {
-        const int dw = OptDescWidth(w, i);
-        const int dh = dw > 0 ? TextHeight(g_fontSmall, dw, OptDesc(i)) : 0;
-        const int rh = S(34) + g_mm.optTitleG + dh + S(12);
-        g_rcOptRows[i] = { x, oy, x + w, oy + (rh > S(68) ? rh : S(68)) };
-        oy = g_rcOptRows[i].bottom;
+    for (int g = 0; g < kOptGroups; ++g) {
+        g_rcOptHead[g] = { x, oy, x + w, oy + g_mm.labelH };
+        oy += g_mm.labelH + S(4);
+        const int cardTop = oy;
+        for (int i : kOptOrder[g]) {
+            const int dw = OptDescWidth(w, i);
+            const int dh = dw > 0 ? TextHeight(g_fontSmall, dw, OptDesc(i)) : 0;
+            const int rh = S(32) + g_mm.optTitleG + dh + S(10);
+            g_rcOptRows[i] = { x, oy, x + w, oy + (rh > S(60) ? rh : S(60)) };
+            oy = g_rcOptRows[i].bottom;
+        }
+        g_rcOptCards[g] = { x, cardTop, x + w, oy };
+        oy += S(14);
     }
-    g_rcOptCard = { x, y0, x + w, oy };
     {
         const int bdw = BackupDescWidth(w);
         const int bdh = bdw > 0 ? TextHeight(g_fontSmall, bdw, BackupDesc()) : 0;
-        const int bh2 = S(34) + g_mm.optTitleG + bdh + S(12);
-        const int by = g_rcOptCard.bottom + S(12);
-        g_rcBackupCard = { x, by, x + w, by + (bh2 > S(68) ? bh2 : S(68)) };
+        const int bh2 = S(32) + g_mm.optTitleG + bdh + S(10);
+        g_rcBackupCard = { x, oy, x + w, oy + (bh2 > S(60) ? bh2 : S(60)) };
     }
     const int hy = g_rcBackupCard.bottom + S(18);
     const int headB = S(32) + g_mm.netHeadG;   // Ueberschrift "Aktuelles Netz" samt Abstand
@@ -1585,7 +1643,7 @@ void LayoutOptions() {
 
     // 2. Sichtbarer Bereich und Bildlauf: die Netzkarten fuellen den Rest bis zur Leiste, sind aber nie
     //    niedriger als eine ganze Karte - reicht der Platz dafuer nicht, rollt die Seite.
-    g_rcOptView = { x, y0, x + w, g_rcBar.top - S(12) };
+    g_rcOptView = { x, y0, x + w, g_barShown ? static_cast<int>(g_rcBar.top) - S(12) : bottom };
     if (g_rcOptView.bottom < g_rcOptView.top) g_rcOptView.bottom = g_rcOptView.top;
     const int netTop = g_rcNetHead.bottom + S(10);
     const int netMin = netTop + g_mm.netCardH;
@@ -1596,7 +1654,7 @@ void LayoutOptions() {
     if (!g_optScroll) g_wheelRem = 0;
     const int dy = -g_optScroll;
     for (RECT& r : g_rcOptRows) OffsetRect(&r, 0, dy);
-    RECT* const moved[] = { &g_rcOptCard, &g_rcBackupCard, &g_rcNetHead, &g_rcNetCard };
+    RECT* const moved[] = { &g_rcOptHead[0], &g_rcOptHead[1], &g_rcOptCards[0], &g_rcOptCards[1], &g_rcBackupCard, &g_rcNetHead, &g_rcNetCard };
     for (RECT* r : moved) OffsetRect(r, 0, dy);
     if (!IsRectEmpty(&g_rcLocBar)) OffsetRect(&g_rcLocBar, 0, dy);
 
@@ -1609,13 +1667,14 @@ void LayoutOptions() {
         g_optInView[k] = py >= g_rcOptView.top && py + ph <= g_rcOptView.bottom;
     };
     auto mid = [](const RECT& r, int h) { return static_cast<int>(r.top) + (static_cast<int>(r.bottom - r.top) - h) / 2; };
-    const int right = x + w - S(18), cb = S(24);
-    place(IDC_NONET, right - cb, mid(g_rcOptRows[0], cb), cb, cb, cb);
-    place(IDC_CAPTIVE, right - cb, mid(g_rcOptRows[1], cb), cb, cb, cb);
+    const int right = x + w - S(18), sww = S(kSwitchW), swh = S(kSwitchH);
+    auto toggle = [&](int id, int row) { place(id, right + S(4) - sww, mid(g_rcOptRows[row], swh), sww, swh, swh); };   // Schalter endet 4 vor dem Rand
+    toggle(IDC_NONET, 0);
+    toggle(IDC_CAPTIVE, 1);
     const int titleH = S(22) + g_mm.optTitleG;
-    place(IDC_DEBLBL, x + S(18), g_rcOptRows[2].top + S(12), OptDescWidth(w, 2), titleH, titleH);   // wie die gezeichneten Titel
+    place(IDC_DEBLBL, x + S(18), g_rcOptRows[2].top + S(10), OptDescWidth(w, 2), titleH, titleH);   // wie die gezeichneten Titel
     place(IDC_DEBOUNCE, right - S(kSecW) - S(8) - S(kDebW), mid(g_rcOptRows[2], fh), S(kDebW), fh, fh);
-    place(IDC_HEALTH, right - cb, mid(g_rcOptRows[3], cb), cb, cb, cb);
+    toggle(IDC_HEALTH, 3);
     place(IDC_FALLBACK, right - S(kFallbackW), mid(g_rcOptRows[4], fh), S(kFallbackW), fh, S(240));
     place(IDC_LEAK, right - S(kLeakComboW), mid(g_rcOptRows[5], fh), S(kLeakComboW), fh, S(240));
     const int btnY = mid(g_rcBackupCard, bh);
@@ -1792,9 +1851,8 @@ void GrowToMinHeight() {
         SetWindowPos(g_main, nullptr, wr.left, top, wr.right - wr.left, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-const wchar_t* TunIntro() {
-    return T(L"Klick auf einen Tunnel zeigt, was du damit tun kannst. Die Automatik schaltet die Tunnel selbst; von Hand verbinden gilt bis zum nächsten Netzwechsel.");
-}
+const wchar_t* TunNote() { return T(L"Von Hand verbinden gilt bis zum nächsten Netzwechsel. Danach entscheidet wieder die Automatik."); }
+bool BarWanted() { return (g_page == 1 || g_page == 2) && (g_dirty || EditLocked()); }
 
 // Leiste unten (Seiten Regeln und Verhalten): Sperrgrund oder Hinweis auf offene Aenderungen.
 const wchar_t* BarText() {
@@ -1820,13 +1878,33 @@ int BarHeight(int w) {
     return h;
 }
 
+// Breite der Knoepfe "Verbinden"/"Trennen" (Karte und Liste gleich)
+int ConnectBtnW() {
+    int w = S(104);
+    const wchar_t* texts[] = { T(L"Verbinden"), T(L"Trennen"), T(L"Schaltet …") };
+    for (const wchar_t* t : texts) w = FitWidth(w, g_font, t, S(24));
+    return w;
+}
+// Textbreite in der Karte des laufenden Tunnels (Kartenbreite w): bis vor die Knoepfe
+int CurTextWidth(int w) { return w - S(22) - S(16) - ConnectBtnW() - S(8) - S(40) - S(16); }
+
+// Knoepfe einer Listenzeile (Rechtecke im Koordinatensystem von item). false: keine (nicht installiert).
+bool TunRowButtons(const RECT& item, const TunInfo& t, RECT& connect, RECT& more) {
+    if (t.state == static_cast<int>(TState::Missing)) return false;
+    const int bh = g_mm.btnH, y = item.top + (item.bottom - item.top - bh) / 2;
+    more = { item.right - S(15) - S(40), y, item.right - S(15), y + bh };
+    connect = { more.left - S(8) - ConnectBtnW(), y, more.left - S(8), y + bh };
+    return true;
+}
+
 void Layout() {
     MeasureMain();
     RECT rc;
     GetClientRect(g_main, &rc);
     const int W = rc.right, H = rc.bottom;
     const int nav = S(kNavW), m = S(12);
-    g_rcTile = { m, S(8), nav - m, S(8) + S(64) };
+    // Statusfeld: Titel, Tunnel und Netz, Grund (bis zwei Zeilen); feste Hoehe, damit die Navigation nicht springt
+    g_rcTile = { m, S(8), nav - m, S(8) + S(24) + FontLineHeight(g_fontBold) + 3 * (FontLineHeight(g_fontSmall) + S(1)) + S(4) };
     Move(IDC_TILE, g_rcTile.left, g_rcTile.top, g_rcTile.right - g_rcTile.left, g_rcTile.bottom - g_rcTile.top);
     const int navIds[] = { IDC_NAV_TUN, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG };
     for (int i = 0; i < 4; ++i) Move(navIds[i], m, g_rcTile.bottom + S(16) + i * S(42), nav - 2 * m, S(38));
@@ -1842,27 +1920,17 @@ void Layout() {
     Move(IDC_APPLY, x + w - S(14) - applyW, barBtnY, applyW, bh);
     Move(IDC_DISCARD, x + w - S(14) - applyW - gap - discardW, barBtnY, discardW, bh);
 
-    const int importW = FitWidth(S(120), g_fontBold, T(L"Importieren"), S(24));
-    const int clipW = FitWidth(S(170), g_font, T(L"Aus Zwischenablage"), S(24));
-    Move(IDC_IMPORT, x + w - importW, top + S(8), importW, bh);
-    Move(IDC_CLIP, x + w - importW - gap - clipW, top + S(8), clipW, bh);
-    const int exportW = FitWidth(S(170), g_font, T(L"Als ZIP exportieren …"), S(24));
-    const int exportX = x + w - importW - gap - clipW - gap - exportW;
-    Move(IDC_EXPORT, exportX, top + S(8), exportW, bh);
-    // Ueberschrift: auf der Tunnelseite nur bis vor die Schaltflaechen - sie fuellt ihr Rechteck beim Zeichnen
-    // und wuerde sonst "Als ZIP exportieren" teilweise uebermalen.
-    int headW = w / 2;
-    if (g_page == 0 && exportX - gap - x < headW) headW = exportX - gap - x > 0 ? exportX - gap - x : 0;
-    Move(IDC_HEAD, x, top, headW, S(48));
-    {
-        const int ih = TextHeight(g_font, w, TunIntro());
-        g_rcIntro = { x, y0, x + w, y0 + (ih > S(40) ? ih : S(40)) };
-    }
-    int ty = g_rcIntro.bottom + S(8);
+    g_barShown = BarWanted();
+    // Knoepfe im Kopf: "Importieren" mit Menue und "..."
+    const int importW = FitWidth(S(130), g_fontBold, T(L"Importieren"), S(46)), moreW = S(40);
+    Move(IDC_TUNMORE, x + w - moreW, top + S(8), moreW, bh);
+    Move(IDC_IMPORT, x + w - moreW - gap - importW, top + S(8), importW, bh);
+    Move(IDC_HEAD, x, top, w / 2, S(48));
+    int ty = y0;
     if (g_info) {
         // Hinweisbalken waechst mit dem Text; Text und Schaltflaeche senkrecht mittig (wie das Symbol)
         int btnW = S(190);
-        const wchar_t* btnTexts[] = { T(L"Dienst installieren …"), T(L"Automatik fortsetzen"), T(L"Zurück zur Automatik") };
+        const wchar_t* btnTexts[] = { T(L"Dienst installieren …"), T(L"Dienst starten"), T(L"Automatik fortsetzen"), T(L"Zurück zur Automatik"), T(L"Jetzt erneut versuchen") };
         for (const wchar_t* t : btnTexts) btnW = FitWidth(btnW, g_font, t, S(24));
         const int tw = w - S(44) - btnW - S(28);
         wchar_t st[1200];
@@ -1879,9 +1947,37 @@ void Layout() {
     } else {
         SetRectEmpty(&g_rcInfo);
     }
-    g_rcTunCard = { x, ty, x + w, H - S(20) };
-    Move(IDC_TUNLIST, x + 1, ty + 1, w - 2, g_rcTunCard.bottom - ty - 2);
-    SetTunRowHeights();
+    if (g_curTun >= 0) {
+        const int cw = CurTextWidth(w);
+        const int whyH = cw > 0 && g_curWhy[0] ? TextHeight(g_fontSmall, cw, g_curWhy) : 0;
+        const int curH = S(14) + g_mm.curNameH + S(2) + whyH + S(10) + g_mm.curDataH + S(14);
+        g_rcCurCard = { x, ty, x + w, ty + curH };
+        const int cm = S(40), cb = ConnectBtnW(), by = ty + (curH - bh) / 2;
+        Move(IDC_CURMORE, x + w - S(16) - cm, by, cm, bh);
+        Move(IDC_CONNECT, x + w - S(16) - cm - gap - cb, by, cb, bh);
+        ty = g_rcCurCard.bottom + S(14);
+    } else {
+        SetRectEmpty(&g_rcCurCard);
+    }
+    if (g_curTun >= 0 && g_tunRows > 0) {
+        g_rcTunLabel = { x, ty, x + w, ty + g_mm.labelH };
+        ty = g_rcTunLabel.bottom + S(4);
+    } else {
+        SetRectEmpty(&g_rcTunLabel);
+    }
+    {   // Liste so hoch wie ihr Inhalt; reicht der Platz nicht, rollt sie. Darunter die Fussnote.
+        const int noteH = TextHeight(g_fontSmall, w, TunNote());
+        const int rowH = g_mm.tunRowH > 255 ? 255 : g_mm.tunRowH;
+        const int room = H - S(20) - noteH - S(10) - ty;
+        const int pad = S(4);   // ueber und unter der Liste: die runden Ecken der Karte bleiben frei
+        int listH = g_tunRows > 0 ? g_tunRows * rowH + 2 * pad : g_m.nTun == 0 ? S(96) : 0;
+        if (listH > room) listH = room > rowH ? room : rowH;
+        g_rcTunCard = { x, ty, x + w, ty + listH };
+        const int ny = listH ? static_cast<int>(g_rcTunCard.bottom) + S(10) : ty;
+        g_rcTunNote = { x, ny, x + w, ny + noteH };
+        SendMessageW(Item(IDC_TUNLIST), LB_SETITEMHEIGHT, 0, rowH);
+        Move(IDC_TUNLIST, x + 1, ty + pad, w - 2, listH > 2 * pad ? listH - 2 * pad : 0);
+    }
 
     {
         const int subW = DefSubWidth(w);
@@ -1893,7 +1989,7 @@ void Layout() {
     const int defY = g_rcDefCard.top + (g_rcDefCard.bottom - g_rcDefCard.top - fh) / 2;
     Move(IDC_DEFAULT, x + w - S(16) - S(190), defY, S(190), S(240));
     Move(IDC_DEFLBL, x + w - S(16) - S(190) - S(10) - S(130), defY, S(130), fh);
-    const int cy = g_rcDefCard.bottom + S(12), ch = g_rcBar.top - S(12) - cy;
+    const int cy = g_rcDefCard.bottom + S(12), ch = (g_barShown ? static_cast<int>(g_rcBar.top) - S(12) : H - S(20)) - cy;
     // Liste mindestens so breit, dass "Neue Regel" (2/5 des freien Platzes) und "Aus aktuellem Netz" (3/5) passen;
     // der Rest bleibt den Feldern (hoechstens die halbe Breite)
     const int arrows = S(20) + 2 * S(34) + S(6) + S(8) + gap;   // Raender, Pfeilknoepfe und Abstaende
@@ -1945,7 +2041,7 @@ void Layout() {
         fy += S(36) + (fh - S(kFieldH));
     }
     const int delY = g_rcDetail.bottom - S(14) - bh;
-    Move(IDC_RDEL, dx - S(8), delY, FitWidth(S(140), g_font, T(L"Regel löschen"), S(24)), bh);
+    Move(IDC_RDEL, dx - S(8), delY, TextWidth(g_font, T(L"Regel löschen")) + S(16), bh);
     const int hintH = delY - S(8) - fy - S(4);
     Move(IDC_F_HINT, dx, fy + S(4), dw, hintH > S(40) ? hintH : S(40));
     {   // Hoehe, die der aktuelle Hinweis braucht (MinClientHeight)
@@ -1958,29 +2054,41 @@ void Layout() {
 
     LayoutOptions();
 
-    const int logOpenW = FitWidth(S(240), g_font, T(L"In der Ereignisanzeige öffnen"), S(24));
-    Move(IDC_LOG_OPEN, x + w - logOpenW, top + S(8), logOpenW, bh);
-    int logH = 4 * FontLineHeight(g_font) + S(28);   // Platz fuer Lesefehler und Eintrag
-    if (logH < S(120)) logH = S(120);
-    g_rcLogCard = { x, H - S(20) - logH, x + w, H - S(20) };
-    Move(IDC_LOG, x, y0, w, g_rcLogCard.top - S(12) - y0);
-    Move(IDC_LOGTEXT, x + S(18), g_rcLogCard.top + S(14), w - S(36), logH - S(28));
-    {
-        HWND lv = Item(IDC_LOG);
-        const int tw = S(150), kw = S(80);
-        LVCOLUMNW c;
-        ZeroMemory(&c, sizeof c);
-        c.mask = LVCF_WIDTH;
-        c.cx = tw;
-        SendMessageW(lv, LVM_SETCOLUMNW, 0, reinterpret_cast<LPARAM>(&c));
-        c.cx = kw;
-        SendMessageW(lv, LVM_SETCOLUMNW, 1, reinterpret_cast<LPARAM>(&c));
-        c.cx = w - tw - kw - GetSystemMetricsForDpi(SM_CXVSCROLL, static_cast<UINT>(g_dpi)) - S(6);
-        SendMessageW(lv, LVM_SETCOLUMNW, 2, reinterpret_cast<LPARAM>(&c));
-    }
+    LayoutLogPage();
 
-    PositionTunActions();
+    UpdateTunActions();
     RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+// Seite Protokoll: Filter, ggf. Hinweis (Lesefehler, keine Eintraege), Liste bis zum unteren Rand.
+void LayoutLogPage() {
+    RECT rc;
+    GetClientRect(g_main, &rc);
+    const int x = g_rcHead.left, w = g_rcHead.right - g_rcHead.left, bh = g_mm.btnH;
+    const int openW = FitWidth(S(240), g_font, T(L"In der Ereignisanzeige öffnen"), S(24));
+    Move(IDC_LOG_OPEN, x + w - openW, g_rcHead.top + S(8), openW, bh);
+    int cx = x, y = g_rcHead.bottom + S(6);
+    const int chipH = FitHeight(S(30), g_fontBold, S(10));
+    const int chips[] = { IDC_LOGF_ALL, IDC_LOGF_SWITCH, IDC_LOGF_ERROR };
+    for (int id : chips) {
+        wchar_t text[64];
+        GetWindowTextW(Item(id), text, _countof(text));
+        const int cw = FitWidth(S(60), g_fontBold, text, S(28));
+        Move(id, cx, y, cw, chipH);
+        cx += cw + S(8);
+    }
+    y += chipH + S(10);
+    const wchar_t* note = LogNote();
+    SetTextIfChanged(Item(IDC_LOGTEXT), note);
+    ShowWindow(Item(IDC_LOGTEXT), g_page == 3 && note[0] ? SW_SHOW : SW_HIDE);
+    if (note[0]) {
+        const int nh = TextHeight(g_font, w, note);
+        Move(IDC_LOGTEXT, x, y, w, nh);
+        y += nh + S(10);
+    }
+    const int h = rc.bottom - S(20) - y;
+    Move(IDC_LOG, x, y, w, h > 0 ? h : 0);
+    LayoutLog();
 }
 
 void PaintNetCards(HDC dc) {
@@ -2052,20 +2160,68 @@ void PaintNoticeBar(HDC dc, const RECT& bar, bool warn) {
     FillDot(dc, cx, warn ? cy + S(4) : cy - S(4), 1, ic);
 }
 
+// Karte des laufenden Tunnels: Name, Grund, Datenmenge; die Knoepfe sind Steuerelemente.
+void PaintCurrentTunnel(HDC dc, const TunInfo& t) {
+    const RECT& c = g_rcCurCard;
+    const bool on = t.state == static_cast<int>(TState::Running);
+    FillRound(dc, c, S(8), fc::Surface, fc::Border);
+    {   // farbiger Rand links, in die runden Ecken eingepasst
+        const int saved = SaveDC(dc);
+        IntersectClipRect(dc, c.left, c.top, c.left + S(4), c.bottom);
+        FillRound(dc, c, S(8), on ? fc::Blue : fc::GrayDot, on ? fc::Blue : fc::GrayDot);
+        RestoreDC(dc, saved);
+    }
+    const int x = c.left + S(22), tw = CurTextWidth(c.right - c.left);
+    int y = c.top + S(14);
+    const wchar_t* state = on ? T(L"verbunden") : StateText(t.state);
+    const int tagW = TagWidth(g_fontSmall, state, S(8)) + S(10);
+    const int nw = TextWidth(g_fontHead, t.name), room = tw - tagW;
+    RECT r = { x, y, x + (nw < room ? nw : room), y + g_mm.curNameH };
+    DrawTextIn(dc, g_fontHead, fc::Text, r, t.name, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTag(dc, g_fontSmall, r.right + S(10), (r.top + r.bottom) / 2 + S(1), state, S(8));
+    y = r.bottom + S(2);
+    if (g_curWhy[0]) {
+        const int h = TextHeight(g_fontSmall, tw, g_curWhy);
+        r = { x, y, x + tw, y + h };
+        DrawTextIn(dc, g_fontSmall, fc::Text2, r, g_curWhy, DT_LEFT | DT_WORDBREAK);
+        y += h;
+    }
+    y += S(10);
+    const int boldH = FitHeight(S(20), g_fontBold, S(2));
+    const wchar_t* labels[] = { T(L"empfangen"), T(L"gesendet") };
+    const ULONG64 bytes[] = { t.rx, t.tx };
+    int cx = x;
+    for (int i = 0; i < 2; ++i) {
+        wchar_t v[32];
+        if (on) FormatBytesUi(bytes[i], v, _countof(v));
+        else StrCopy(v, _countof(v), L"–");
+        const int colW = FitWidth(FitWidth(S(90), g_fontBold, v, 0), g_fontSmall, labels[i], 0);
+        r = { cx, y, cx + colW, y + boldH };
+        DrawTextIn(dc, g_fontBold, fc::Text, r, v, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        r = { cx, y + boldH, cx + colW, y + g_mm.curDataH };
+        DrawTextIn(dc, g_fontSmall, fc::Text2, r, labels[i], DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        cx += colW + S(20);
+    }
+}
+
 void PaintMain(HDC dc, const RECT& client) {
     FillRect(dc, &client, g_brBg);
     RECT r;
     if (g_page == 0) {
-        DrawTextIn(dc, g_font, fc::Text2, g_rcIntro, TunIntro(), DT_LEFT | DT_WORDBREAK);
         if (g_info) PaintNoticeBar(dc, g_rcInfo, g_info == 1);
-        FillRound(dc, g_rcTunCard, S(8), fc::Surface, fc::Border);
+        if (const TunInfo* t = CurTun()) PaintCurrentTunnel(dc, *t);
+        if (!IsRectEmpty(&g_rcTunLabel))
+            DrawTextIn(dc, g_fontBold, fc::Text, g_rcTunLabel, T(L"Weitere Tunnel"), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if (!IsRectEmpty(&g_rcTunCard)) FillRound(dc, g_rcTunCard, S(8), fc::Surface, fc::Border);
         if (g_m.nTun == 0) {
             // Ohne Verbindung zum Dienst sind die Tunnel unbekannt: nicht wie "keine Tunnel" aussehen lassen.
             const wchar_t* empty = !g_haveStatus ? T(L"Status wird abgefragt …")
                                  : !g_m.connected ? T(L"Dienst nicht erreichbar – die installierten Tunnel können gerade nicht angezeigt werden.")
                                  : T(L"Noch kein Tunnel. Importiere eine WireGuard-Konfiguration (.conf) oder füge sie aus der Zwischenablage ein.");
-            r = { g_rcTunCard.left + S(18), g_rcTunCard.top + S(16), g_rcTunCard.right - S(18), g_rcTunCard.top + S(80) };
+            r = { g_rcTunCard.left + S(18), g_rcTunCard.top + S(16), g_rcTunCard.right - S(18), g_rcTunCard.bottom - S(8) };
             DrawTextIn(dc, g_font, fc::Text2, r, empty, DT_LEFT | DT_WORDBREAK);
+        } else {
+            DrawTextIn(dc, g_fontSmall, fc::Text2, g_rcTunNote, TunNote(), DT_LEFT | DT_WORDBREAK);
         }
     } else if (g_page == 1) {
         FillRound(dc, g_rcDefCard, S(8), fc::Surface, fc::Border);
@@ -2098,19 +2254,22 @@ void PaintMain(HDC dc, const RECT& client) {
         // Seite rollt: nur im sichtbaren Bereich zeichnen (Kopf und Leiste bleiben frei)
         const int saved = SaveDC(dc);
         IntersectClipRect(dc, g_rcOptView.left, g_rcOptView.top, g_rcOptView.right, g_rcOptView.bottom);
-        FillRound(dc, g_rcOptCard, S(8), fc::Surface, fc::Border);
-        const int cardW = g_rcOptCard.right - g_rcOptCard.left;
-        for (int i = 0; i < kOptRows; ++i) {
-            const RECT& row = g_rcOptRows[i];
-            const int dw = OptDescWidth(cardW, i);   // Titel und Beschreibung enden vor dem Steuerelement der Zeile
-            if (i > 0) { const RECT line = { row.left + 1, row.top, row.right - 1, row.top + 1 }; FillRectColor(dc, line, fc::Divider); }
-            const int titleB = row.top + S(34) + g_mm.optTitleG;
-            if (const wchar_t* title = OptTitle(i)) {
-                r = { row.left + S(18), row.top + S(12), row.left + S(18) + dw, titleB };
-                DrawTextIn(dc, g_font, fc::Text, r, title, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        for (int g = 0; g < kOptGroups; ++g) {
+            DrawTextIn(dc, g_fontBold, fc::Text, g_rcOptHead[g], OptGroupTitle(g), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            FillRound(dc, g_rcOptCards[g], S(8), fc::Surface, fc::Border);
+            const int cardW = g_rcOptCards[g].right - g_rcOptCards[g].left;
+            for (int i : kOptOrder[g]) {
+                const RECT& row = g_rcOptRows[i];
+                const int dw = OptDescWidth(cardW, i);   // Titel und Beschreibung enden vor dem Steuerelement der Zeile
+                if (i != kOptOrder[g][0]) { const RECT line = { row.left + 1, row.top, row.right - 1, row.top + 1 }; FillRectColor(dc, line, fc::Divider); }
+                const int titleB = row.top + S(32) + g_mm.optTitleG;
+                if (const wchar_t* title = OptTitle(i)) {
+                    r = { row.left + S(18), row.top + S(10), row.left + S(18) + dw, titleB };
+                    DrawTextIn(dc, g_font, fc::Text, r, title, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                }
+                r = { row.left + S(18), titleB, row.left + S(18) + dw, row.bottom - S(4) };
+                DrawTextIn(dc, g_fontSmall, fc::Text2, r, OptDesc(i), DT_LEFT | DT_WORDBREAK);
             }
-            r = { row.left + S(18), titleB, row.left + S(18) + dw, row.bottom - S(4) };
-            DrawTextIn(dc, g_fontSmall, fc::Text2, r, OptDesc(i), DT_LEFT | DT_WORDBREAK);
         }
         {   // "Sekunden" rechts neben dem Feld, auf gleicher Hoehe
             const RECT& row = g_rcOptRows[2];
@@ -2121,8 +2280,8 @@ void PaintMain(HDC dc, const RECT& client) {
 
         FillRound(dc, g_rcBackupCard, S(8), fc::Surface, fc::Border);
         const int bdw = BackupDescWidth(g_rcBackupCard.right - g_rcBackupCard.left);
-        const int bTitleB = g_rcBackupCard.top + S(34) + g_mm.optTitleG;
-        r = { g_rcBackupCard.left + S(18), g_rcBackupCard.top + S(12), g_rcBackupCard.left + S(18) + bdw, bTitleB };
+        const int bTitleB = g_rcBackupCard.top + S(32) + g_mm.optTitleG;
+        r = { g_rcBackupCard.left + S(18), g_rcBackupCard.top + S(10), g_rcBackupCard.left + S(18) + bdw, bTitleB };
         DrawTextIn(dc, g_font, fc::Text, r, T(L"Sicherung"), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         r = { g_rcBackupCard.left + S(18), bTitleB, g_rcBackupCard.left + S(18) + bdw, g_rcBackupCard.bottom - S(4) };
         DrawTextIn(dc, g_fontSmall, fc::Text2, r, BackupDesc(), DT_LEFT | DT_WORDBREAK);
@@ -2142,10 +2301,8 @@ void PaintMain(HDC dc, const RECT& client) {
         }
         PaintNetCards(dc);
         RestoreDC(dc, saved);
-    } else {
-        FillRound(dc, g_rcLogCard, S(8), fc::Surface, fc::Border);
     }
-    if ((g_page == 1 || g_page == 2) && (g_dirty || EditLocked())) {
+    if (g_barShown && BarWanted()) {
         FillRound(dc, g_rcBar, S(6), fc::WarnBg, fc::WarnBorder);
         const wchar_t* text = BarText();
         const int right = g_dirty ? g_rcBar.right - BarTextReserve() : g_rcBar.right - S(16);
@@ -2180,6 +2337,13 @@ void DrawComboItem(const DRAWITEMSTRUCT* d) {
     DrawTextIn(dc, font ? font : g_font, fg, tr, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
+// Zweitrangiger Knopf (Rahmen, normale Schrift)
+void DrawSecondary(HDC dc, const RECT& r, const wchar_t* text, bool hot, bool pressed, bool disabled) {
+    const COLORREF fill = disabled ? fc::Surface : pressed ? fc::Divider : hot ? fc::Pressed : fc::Surface;
+    FillRound(dc, r, S(4), fill, disabled ? fc::Border : Blend(fc::Border, fc::Text2, 45));
+    DrawTextIn(dc, g_font, disabled ? fc::Text2 : fc::Text, r, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
 void DrawMainItem(const DRAWITEMSTRUCT* d) {
     if (d->CtlType == ODT_COMBOBOX) { DrawComboItem(d); return; }
     HDC dc = d->hDC;
@@ -2196,11 +2360,17 @@ void DrawMainItem(const DRAWITEMSTRUCT* d) {
         BuildFlyState(fs);
         FillRound(dc, r, S(8), fs.card, fs.card);
         const COLORREF fg = CardFg(fs.card);
-        DrawShield(dc, r.left + S(12), r.top + S(20), S(24), fg);
-        RECT tr = { r.left + S(46), r.top + S(10), r.right - S(10), r.top + S(34) };
-        DrawTextIn(dc, g_fontBold, fg, tr, fs.head, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        tr = { r.left + S(46), r.top + S(34), r.right - S(10), r.bottom - S(8) };
-        DrawTextIn(dc, g_fontSmall, fg, tr, fs.netRule[0] ? fs.netRule : fs.netTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        const int lh = FontLineHeight(g_fontSmall) + S(1);
+        RECT tr = { r.left + S(14), r.top + S(12), r.right - S(12), r.top + S(12) + FontLineHeight(g_fontBold) };
+        DrawTextIn(dc, g_fontBold, fg, tr, fs.tileHead, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        tr.top = tr.bottom + S(4);
+        if (fs.tileNet[0]) {
+            tr.bottom = tr.top + lh;
+            DrawTextIn(dc, g_fontSmall, fg, tr, fs.tileNet, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            tr.top = tr.bottom;
+        }
+        tr.bottom = r.bottom - S(8);
+        DrawTextIn(dc, g_fontSmall, fg, tr, fs.tileWhy, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         return;
     }
     if (id == IDC_HEAD) {
@@ -2210,6 +2380,7 @@ void DrawMainItem(const DRAWITEMSTRUCT* d) {
         DrawTextIn(dc, g_fontTitle, fc::Text, r, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         return;
     }
+    if (id == IDC_LOG) { DrawLogItem(d); return; }
     if (id == IDC_RULES || id == IDC_TUNLIST) {
         const int i = static_cast<int>(d->itemID);
         const bool selected = (d->itemState & ODS_SELECTED) != 0;
@@ -2229,37 +2400,41 @@ void DrawMainItem(const DRAWITEMSTRUCT* d) {
             tr = { r.left + S(14), nameB, r.right - S(10), r.bottom - S(6) };
             DrawTextIn(dc, g_fontSmall, active || selected ? fc::Blue : fc::Text2, tr, sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else {
-            FillRectColor(dc, r, selected || hotItem ? fc::Bg : fc::Surface);
-            if (i < 0 || i >= g_m.nTun) return;
-            const TunInfo& t = g_m.tun[i];
-            const bool on = t.state == static_cast<int>(TState::Running);
-            const int rowB = r.top + g_mm.tunRowH;
-            const int nameB = r.top + S(30) + g_mm.tunNameG;
-            const int midY = (r.top + rowB) / 2;
-            FillDot(dc, r.left + S(20), midY, S(5), on ? fc::Blue : fc::GrayDot);
+            const COLORREF rowBg = hotItem ? Blend(fc::Surface, fc::Bg, 60) : fc::Surface;
+            FillRectColor(dc, r, rowBg);
+            const TunInfo* tp = RowTun(i);
+            if (!tp) return;
+            const TunInfo& t = *tp;
+            const int nameB = r.top + S(31) + g_mm.tunNameG, midY = (r.top + r.bottom) / 2;
+            FillDot(dc, r.left + S(20), midY, S(4), fc::GrayDot);
+            RECT cb, mb;
+            const bool buttons = TunRowButtons(r, t, cb, mb);
+            const int right = buttons ? cb.left - S(12) : r.right - S(16);
             wchar_t use[256];
             TunnelUsage(t, use, _countof(use));
-            const int rightW = on ? S(260) : S(120);
-            RECT tr = { r.left + S(38), r.top + S(10), r.right - rightW, nameB };
+            const wchar_t* tag = IsDefaultTunnel(t) ? T(L"Standard") : IsFallbackTunnel(t) ? T(L"Ersatztunnel") : nullptr;
+            RECT tr = { r.left + S(38), r.top + S(11), right - (tag ? TagWidth(g_fontSmall, tag, S(8)) + S(8) : 0), nameB };
             DrawTextIn(dc, g_fontBold, fc::Text, tr, t.name, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            tr = { r.left + S(38), nameB, r.right - rightW, rowB - S(8) };
-            DrawTextIn(dc, g_fontSmall, fc::Text2, tr, use, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            if (on) {
-                wchar_t rx[32], tx[32], l1[64], l2[64];
-                FormatBytesUi(t.rx, rx, _countof(rx));
-                FormatBytesUi(t.tx, tx, _countof(tx));
-                FormatBuf(l1, _countof(l1), T(L"%ls empfangen"), rx);
-                FormatBuf(l2, _countof(l2), T(L"%ls gesendet"), tx);
-                RECT a = { r.right - S(260), r.top + S(10), r.right - S(110), nameB };
-                DrawTextIn(dc, g_fontSmall, fc::Text2, a, l1, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-                a = { r.right - S(260), nameB, r.right - S(110), rowB - S(8) };
-                DrawTextIn(dc, g_fontSmall, fc::Text2, a, l2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            if (tag) {
+                const int nw = TextWidth(g_fontBold, t.name), room = tr.right - tr.left;
+                DrawTag(dc, g_fontSmall, tr.left + (nw < room ? nw : room) + S(8), (tr.top + tr.bottom) / 2 + S(1), tag, S(8));
             }
-            if (on || t.state != static_cast<int>(TState::Stopped)) {
-                RECT sr = { r.right - S(110), r.top, r.right - S(16), rowB };
-                DrawTextIn(dc, on ? g_fontBold : g_fontSmall, on ? fc::Blue : fc::Text2, sr, on ? T(L"verbunden") : StateText(t.state),
-                           DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            tr = { r.left + S(38), nameB, right, r.bottom - S(8) };
+            const bool stopped = t.state == static_cast<int>(TState::Stopped) || t.state == static_cast<int>(TState::Missing);
+            DrawTextIn(dc, g_fontSmall, fc::Text2, tr, stopped ? use : StateText(t.state), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if (buttons) {
+                const TunPart hotPart = hotItem ? g_tunHot : TunPart::None;
+                const TunPart down = i == g_tunDownRow ? g_tunDown : TunPart::None;
+                const bool running = t.state == static_cast<int>(TState::Running);
+                DrawSecondary(dc, cb, running ? T(L"Trennen") : T(L"Verbinden"), hotPart == TunPart::Connect, down == TunPart::Connect,
+                              g_cmdBusy || !g_m.connected);
+                if (hotPart == TunPart::More || down == TunPart::More) FillRound(dc, mb, S(4), fc::Pressed, fc::Pressed);
+                DrawDots(dc, mb, S(1) > 1 ? S(1) : 1, fc::Text);
             }
+        }
+        if (id == IDC_TUNLIST && i == g_tunRows - 1) {   // letzte Zeile: die Karte hat dort ihren Rand
+            if (focus) FocusRing(dc, r, S(2), S(2), S(4));
+            return;
         }
         const RECT line = { r.left, r.bottom - 1, r.right, r.bottom };
         FillRectColor(dc, line, fc::Divider);
@@ -2288,18 +2463,140 @@ void DrawMainItem(const DRAWITEMSTRUCT* d) {
     }
     COLORREF behind = fc::Bg;
     if (id == IDC_APPLY) behind = fc::WarnBg;
-    else if (id == IDC_RDEL) behind = fc::Surface;
+    else if (id == IDC_RDEL || id == IDC_CONNECT || id == IDC_CURMORE) behind = fc::Surface;
     FillRectColor(dc, r, behind);
-    const bool primary = id == IDC_IMPORT || id == IDC_APPLY || id == IDC_CONNECT;
+    if (id == IDC_CONNECT) {
+        DrawSecondary(dc, r, text, hot, pressed, disabled);
+        if (focus) FocusRing(dc, r, 0, S(2), S(4));
+        return;
+    }
+    if (id == IDC_TUNMORE || id == IDC_CURMORE) {   // "..."; der Fenstertext nennt die Funktion
+        if (id == IDC_TUNMORE) DrawSecondary(dc, r, L"", hot, pressed, disabled);
+        else if (hot || pressed) FillRound(dc, r, S(4), fc::Pressed, fc::Pressed);
+        DrawDots(dc, r, S(1) > 1 ? S(1) : 1, disabled ? fc::Text2 : fc::Text);
+        if (focus) FocusRing(dc, r, 0, S(2), S(4));
+        return;
+    }
+    const bool primary = id == IDC_IMPORT || id == IDC_APPLY;
     if (primary) {
         const COLORREF fill = disabled ? fc::Divider : pressed ? fc::Text2 : hot ? Blend(fc::Blue, fc::Text, 18) : fc::Blue;
         FillRound(dc, r, S(4), fill, fill);
-        DrawTextIn(dc, g_fontBold, disabled ? fc::Text2 : CardFg(fc::Blue), r, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        const COLORREF fg = disabled ? fc::Text2 : CardFg(fc::Blue);
+        RECT tr = r;
+        if (id == IDC_IMPORT) {   // oeffnet ein Menue: Pfeil nach unten
+            tr.right -= S(20);
+            const RECT ar = { r.right - S(30), r.top, r.right - S(8), r.bottom };
+            DrawTextIn(dc, g_fontIcon, fg, ar, L"\xE70D", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        DrawTextIn(dc, g_fontBold, fg, tr, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     } else {
         if (hot || pressed) FillRound(dc, r, S(4), fc::Pressed, fc::Pressed);
-        DrawTextIn(dc, g_font, disabled ? fc::Text2 : fc::Danger, r, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        const RECT tr = { r.left + S(8), r.top, r.right, r.bottom };   // buendig mit den Beschriftungen darueber
+        DrawTextIn(dc, g_font, disabled ? fc::Text2 : fc::Danger, tr, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
     if (focus) FocusRing(dc, r, 0, S(2), S(4));
+}
+
+// Knopf der Listenzeile unter pt (Client-Koordinaten der Liste); row = Zeile oder -1.
+TunPart TunHit(HWND lb, POINT pt, int& row) {
+    row = -1;
+    const LRESULT hit = SendMessageW(lb, LB_ITEMFROMPOINT, 0, MAKELPARAM(pt.x, pt.y));
+    if (HIWORD(hit)) return TunPart::None;
+    const int i = LOWORD(hit);
+    const TunInfo* t = RowTun(i);
+    RECT r, cb, mb;
+    if (!t || SendMessageW(lb, LB_GETITEMRECT, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(&r)) == LB_ERR || !PtInRect(&r, pt))
+        return TunPart::None;
+    row = i;
+    if (!TunRowButtons(r, *t, cb, mb)) return TunPart::None;
+    return PtInRect(&cb, pt) ? TunPart::Connect : PtInRect(&mb, pt) ? TunPart::More : TunPart::None;
+}
+
+// Tunnelliste: Knoepfe in den Zeilen. Tastatur: Eingabe verbindet, Kontextmenuetaste oeffnet "...".
+LRESULT CALLBACK TunListProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    const POINT pt = { static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+    int row = -1;
+    switch (msg) {
+    case WM_MOUSEMOVE: {
+        const LRESULT r = DefSubclassProc(h, msg, wp, lp);   // zuerst: Zeile unter der Maus (ListSubclass)
+        const TunPart part = TunHit(h, pt, row);
+        if (part != g_tunHot) { g_tunHot = part; InvalidateRect(h, nullptr, FALSE); }
+        return r;
+    }
+    case WM_MOUSELEAVE:
+        g_tunHot = TunPart::None;
+        break;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
+        const TunPart part = TunHit(h, pt, row);
+        if (part == TunPart::None) break;
+        SetFocus(h);
+        SendMessageW(h, LB_SETCURSEL, static_cast<WPARAM>(row), 0);
+        g_tunDown = part;
+        g_tunDownRow = row;
+        SetCapture(h);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (g_tunDown == TunPart::None) break;
+        const TunPart down = g_tunDown;
+        const int downRow = g_tunDownRow;
+        ReleaseCapture();   // setzt g_tunDown zurueck (WM_CAPTURECHANGED)
+        if (TunHit(h, pt, row) != down || row != downRow) return 0;
+        const TunInfo* t = RowTun(row);
+        if (!t) return 0;
+        if (down == TunPart::Connect) {
+            OnTunnelRow(t);
+        } else {
+            RECT r, cb, mb;
+            SendMessageW(h, LB_GETITEMRECT, static_cast<WPARAM>(row), reinterpret_cast<LPARAM>(&r));
+            if (TunRowButtons(r, *t, cb, mb)) {
+                MapWindowPoints(h, nullptr, reinterpret_cast<POINT*>(&mb), 2);
+                TunnelMenu(t, &mb, nullptr);
+            }
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (g_tunDown != TunPart::None) { g_tunDown = TunPart::None; g_tunDownRow = -1; InvalidateRect(h, nullptr, FALSE); }
+        break;
+    case WM_CONTEXTMENU: {
+        RECT r;
+        if (lp == -1) {   // Tastatur: ausgewaehlte Zeile
+            row = TunSel();
+            const TunInfo* t = RowTun(row);
+            if (!t || SendMessageW(h, LB_GETITEMRECT, static_cast<WPARAM>(row), reinterpret_cast<LPARAM>(&r)) == LB_ERR) return 0;
+            MapWindowPoints(h, nullptr, reinterpret_cast<POINT*>(&r), 2);
+            const POINT at = { r.left + S(38), r.bottom - S(8) };
+            TunnelMenu(t, nullptr, &at);
+        } else {
+            POINT c = pt;
+            ScreenToClient(h, &c);
+            TunHit(h, c, row);
+            if (const TunInfo* t = RowTun(row)) {
+                SendMessageW(h, LB_SETCURSEL, static_cast<WPARAM>(row), 0);
+                TunnelMenu(t, nullptr, &pt);
+            }
+        }
+        return 0;
+    }
+    case WM_GETDLGCODE:
+        if (wp == VK_RETURN) return DLGC_WANTMESSAGE | DefSubclassProc(h, msg, wp, lp);
+        break;
+    case WM_KEYDOWN:
+        if (wp == VK_RETURN) {
+            if (!(lp & (1 << 30))) OnTunnelRow(RowTun(TunSel()));   // nicht bei gehaltener Taste
+            return 0;
+        }
+        break;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(h, TunListProc, id);
+        break;
+    default:
+        break;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
 }
 
 void CreateMainControls() {
@@ -2312,17 +2609,14 @@ void CreateMainControls() {
     Ctl(g_main, WC_BUTTONW, T(L"Protokoll"), BS_OWNERDRAW | WS_TABSTOP, IDC_NAV_LOG);
     Ctl(g_main, L"STATIC", T(L"Tunnel"), SS_OWNERDRAW, IDC_HEAD);
 
-    Ctl(g_main, WC_BUTTONW, T(L"Aus Zwischenablage"), BS_PUSHBUTTON | WS_TABSTOP, IDC_CLIP);
-    Ctl(g_main, WC_BUTTONW, T(L"Als ZIP exportieren …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_EXPORT);
     Ctl(g_main, WC_BUTTONW, T(L"Importieren"), BS_OWNERDRAW | WS_TABSTOP, IDC_IMPORT);
+    Ctl(g_main, WC_BUTTONW, T(L"Weitere Aktionen"), BS_OWNERDRAW | WS_TABSTOP, IDC_TUNMORE);
     Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_STATUS);
     Ctl(g_main, WC_BUTTONW, T(L"Dienst installieren …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_INSTALL);
     Ctl(g_main, WC_BUTTONW, T(L"Automatik fortsetzen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_AUTO);
-    Ctl(g_main, WC_LISTBOXW, L"", LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP | WS_CLIPSIBLINGS, IDC_TUNLIST);
-    Ctl(g_main, WC_BUTTONW, T(L"Verbinden"), BS_OWNERDRAW | WS_TABSTOP, IDC_CONNECT);
-    Ctl(g_main, WC_BUTTONW, T(L"Bearbeiten"), BS_PUSHBUTTON | WS_TABSTOP, IDC_EDIT);
-    Ctl(g_main, WC_BUTTONW, T(L"Entfernen"), BS_OWNERDRAW | WS_TABSTOP, IDC_REMOVE);
-    for (int id : kTunActIds) SetWindowPos(Item(id), HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    Ctl(g_main, WC_BUTTONW, T(L"Trennen"), BS_OWNERDRAW | WS_TABSTOP, IDC_CONNECT);
+    Ctl(g_main, WC_BUTTONW, T(L"Weitere Aktionen für diesen Tunnel"), BS_OWNERDRAW | WS_TABSTOP, IDC_CURMORE);
+    Ctl(g_main, WC_LISTBOXW, L"", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP, IDC_TUNLIST);
 
     // Auswahllisten selbst gezeichnet (DrawComboItem), Hoehe wie die Eingabefelder (FitCombo in Layout)
     const DWORD comboStyle = CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL;
@@ -2358,14 +2652,15 @@ void CreateMainControls() {
     Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_F_HINT);
     Ctl(g_main, WC_BUTTONW, T(L"Regel löschen"), BS_OWNERDRAW | WS_TABSTOP, IDC_RDEL);
 
-    Ctl(g_main, WC_BUTTONW, T(L"Ohne Netz Tunnel an"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_NONET);
+    // Reihenfolge wie angezeigt (kOptOrder): sie bestimmt die Tabulatorfolge
+    Ctl(g_main, WC_COMBOBOXW, L"", comboStyle, IDC_LEAK);
+    Ctl(g_main, WC_BUTTONW, T(L"Tunnel überwachen und bei Ausfall neu starten"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_HEALTH);
+    Ctl(g_main, WC_COMBOBOXW, L"", comboStyle, IDC_FALLBACK);
     Ctl(g_main, WC_BUTTONW, T(L"Captive Portal abwarten (max. 5 Min.)"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_CAPTIVE);
     Ctl(g_main, L"STATIC", T(L"Wartezeit nach Netzwechsel"), SS_LEFT | labelStyle, IDC_DEBLBL);
     Ctl(g_main, WC_EDITW, L"", ES_AUTOHSCROLL | ES_RIGHT | WS_TABSTOP, IDC_DEBOUNCE, WS_EX_CLIENTEDGE);
     SendMessageW(Item(IDC_DEBOUNCE), EM_SETLIMITTEXT, 6, 0);
-    Ctl(g_main, WC_BUTTONW, T(L"Tunnel überwachen und bei Ausfall neu starten"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_HEALTH);
-    Ctl(g_main, WC_COMBOBOXW, L"", comboStyle, IDC_FALLBACK);
-    Ctl(g_main, WC_COMBOBOXW, L"", comboStyle, IDC_LEAK);
+    Ctl(g_main, WC_BUTTONW, T(L"Ohne Netz Tunnel an"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_NONET);
     Ctl(g_main, WC_BUTTONW, T(L"Sichern …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_BACKUP);
     Ctl(g_main, WC_BUTTONW, T(L"Wiederherstellen …"), BS_PUSHBUTTON | WS_TABSTOP, IDC_RESTORE);
     Ctl(g_main, L"STATIC", LocationHintText(), SS_LEFT | SS_NOPREFIX, IDC_LOCTEXT);
@@ -2373,20 +2668,20 @@ void CreateMainControls() {
     ShowWindow(Ctl(g_main, WC_SCROLLBARW, L"", SBS_VERT, IDC_OPTSCROLL), SW_HIDE);   // Bildlauf Verhalten
 
     Ctl(g_main, WC_BUTTONW, T(L"In der Ereignisanzeige öffnen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_LOG_OPEN);
-    const DWORD lvStyle = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP;
-    HWND lv = Ctl(g_main, WC_LISTVIEWW, L"", lvStyle, IDC_LOG, WS_EX_CLIENTEDGE);
-    SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
-    {
-        const wchar_t* const logCols[] = { T(L"Zeit"), T(L"Art"), T(L"Meldung") };
-        const int logW[] = { 150, 80, 500 };
-        SetColumns(lv, logCols, logW, 3);
-    }
-    Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_LOGTEXT);
+    // Filter: Optionsfelder (Pfeiltasten, Bildschirmleser), gezeichnet als Knoepfe (DrawChip)
+    const DWORD chip = BS_AUTORADIOBUTTON | BS_PUSHLIKE;
+    Ctl(g_main, WC_BUTTONW, T(L"Alle"), chip | WS_GROUP | WS_TABSTOP, IDC_LOGF_ALL);
+    Ctl(g_main, WC_BUTTONW, T(L"Tunnelwechsel"), chip, IDC_LOGF_SWITCH);
+    Ctl(g_main, WC_BUTTONW, T(L"Fehler und Warnungen"), chip, IDC_LOGF_ERROR);
+    SendMessageW(Item(IDC_LOGF_ALL), BM_SETCHECK, BST_CHECKED, 0);
+    Ctl(g_main, L"STATIC", L"", SS_LEFT | SS_NOPREFIX | WS_GROUP, IDC_LOGTEXT);
+    Ctl(g_main, WC_LISTBOXW, L"", LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP, IDC_LOG);
+    SetWindowSubclass(Item(IDC_LOG), LogListProc, 5, 0);
 
     Ctl(g_main, WC_BUTTONW, T(L"Verwerfen"), BS_PUSHBUTTON | WS_TABSTOP, IDC_DISCARD);
     Ctl(g_main, WC_BUTTONW, T(L"Übernehmen"), BS_OWNERDRAW | WS_TABSTOP, IDC_APPLY);
 
-    const int hover[] = { IDC_NAV_TUN, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG, IDC_IMPORT, IDC_CONNECT, IDC_REMOVE, IDC_RDEL, IDC_APPLY };
+    const int hover[] = { IDC_NAV_TUN, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG, IDC_IMPORT, IDC_TUNMORE, IDC_CONNECT, IDC_CURMORE, IDC_RDEL, IDC_APPLY };
     for (int id : hover) SetWindowSubclass(Item(id), HoverSubclass, 1, 0);
     // Einzeilige Felder sind hoeher als eine Textzeile: Text senkrecht mittig.
     const int centered[] = { IDC_F_NAME, IDC_F_SSID, IDC_F_BSSID, IDC_F_MAC, IDC_F_DNS, IDC_DEBOUNCE };
@@ -2399,7 +2694,9 @@ void CreateMainControls() {
         SetWindowPos(e, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
     SetWindowSubclass(Item(IDC_TUNLIST), ListSubclass, 2, 0);
+    SetWindowSubclass(Item(IDC_TUNLIST), TunListProc, 4, 0);
     SetWindowSubclass(Item(IDC_RULES), ListSubclass, 2, 0);
+    SetWindowSubclass(Item(IDC_LOG), ListSubclass, 2, 0);
     SyncMacFont(IDC_F_BSSID);
     SyncMacFont(IDC_F_MAC);
     g_built = true;
@@ -2740,10 +3037,60 @@ void StartZipExport() {
     if (RunWgasElevated(g_main, params, Op::Export, dir)) UpdateButtons();
 }
 
+// Klappmenue unter einem Knopf (items: hoechstens zwei Eintraege, nullptr = keiner). Rueckgabe: 1, 2 oder 0.
+struct MenuItems { const wchar_t* a; const wchar_t* b; };
+int PopupAt(HMENU menu, const RECT* button, const POINT* at) {
+    const int x = button ? button->right : at->x, y = button ? button->bottom + S(2) : at->y;
+    SetForegroundWindow(g_main);
+    g_inMenu = true;
+    const int pick = static_cast<int>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTBUTTON | TPM_TOPALIGN |
+                                                       (button ? TPM_RIGHTALIGN : TPM_LEFTALIGN), x, y, g_main, nullptr));
+    g_inMenu = false;
+    DestroyMenu(menu);
+    return pick;
+}
+int ButtonMenu(int id, MenuItems items, bool disabled) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return 0;
+    const UINT gray = disabled ? static_cast<UINT>(MF_GRAYED) : 0u;
+    AppendMenuW(menu, MF_STRING | gray, 1, items.a);
+    if (items.b) AppendMenuW(menu, MF_STRING | gray, 2, items.b);
+    RECT r;
+    GetWindowRect(Item(id), &r);
+    return PopupAt(menu, &r, nullptr);
+}
+
+// "Verbinden" bzw. "Trennen" einer Listenzeile
+void OnTunnelRow(const TunInfo* t) {
+    if (!t || !g_m.connected || t->state == static_cast<int>(TState::Missing)) return;
+    if (t->state == static_cast<int>(TState::Running)) { SendCommand(L"disconnect"); return; }
+    wchar_t req[64];
+    FormatBuf(req, _countof(req), L"connect\t%ls", t->name);
+    SendCommand(req);
+}
+
+// "..." eines Tunnels: Bearbeiten, Entfernen. button: unter dem Knopf; sonst at (Bildschirmkoordinaten).
+void TunnelMenu(const TunInfo* t, const RECT* button, const POINT* at) {
+    if (!t || t->state == static_cast<int>(TState::Missing)) return;
+    wchar_t name[kNameLen], params[kNameLen + 32];
+    StrCopy(name, kNameLen, t->name);   // g_m kann sich aendern, solange das Menue offen ist
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING | (OpRunning(Op::Editor) || OpRunning(Op::Remove) ? MF_GRAYED : 0), 1, T(L"Bearbeiten …"));
+    AppendMenuW(menu, MF_STRING | (OpRunning(Op::Remove) ? MF_GRAYED : 0), 2, T(L"Entfernen …"));
+    const int pick = PopupAt(menu, button, at);
+    if (pick == 1) {
+        if (FormatExact(params, _countof(params), L"--edit %ls", name) && RunSelfElevated(g_main, params)) UpdateButtons();
+    } else if (pick == 2) {
+        wchar_t q[200];
+        FormatBuf(q, _countof(q), T(L"Tunnel «%ls» wirklich entfernen? Die Konfiguration mit dem privaten Schlüssel wird gelöscht."), name);
+        if (MessageBoxW(g_main, q, kTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES &&
+            FormatExact(params, _countof(params), L"remove %ls", name) && RunWgasElevated(g_main, params, Op::Remove))
+            UpdateButtons();
+    }
+}
+
 void OnCommand(int id) {
-    const int t = TunSel();
-    const TunInfo* tun = (t >= 0 && t < g_m.nTun) ? &g_m.tun[t] : nullptr;
-    wchar_t req[64], params[MAX_PATH + 64];
     switch (id) {
     case IDC_NAV_TUN:
     case IDC_NAV_RULES:
@@ -2755,71 +3102,36 @@ void OnCommand(int id) {
         OpenExternal(L"eventvwr.exe", L"/c:Application", T(L"Die Ereignisanzeige"));
         break;
     case IDC_INSTALL:
-        if (RunWgasElevated(g_main, L"install", Op::Install)) UpdateButtons();
+        if (g_m.installed) StartService();
+        else InstallService();
         break;
     case IDC_LOCATION:
         OpenLocationSettings();
         break;
     case IDC_CONNECT:
-        if (tun && tun->state == static_cast<int>(TState::Running)) SendCommand(L"disconnect");
-        else if (tun) { FormatBuf(req, _countof(req), L"connect\t%ls", tun->name); SendCommand(req); }
+        SendCommand(L"disconnect");
         break;
     case IDC_AUTO:
         SendCommand(StrEq(g_m.mode, kModePaused) ? L"resume" : L"auto");
         break;
     case IDC_IMPORT: {
-        wchar_t file[MAX_PATH] = L"";
-        wchar_t filter[256];
-        {
-            wchar_t* p = filter;
-            const wchar_t* end = filter + _countof(filter) - 1;
-            auto addPart = [&](const wchar_t* s) {
-                while (*s && p < end) *p++ = *s++;
-                if (p < end) *p++ = 0;
-            };
-            addPart(T(L"WireGuard-Konfiguration (*.conf)"));
-            addPart(L"*.conf");
-            addPart(T(L"Alle Dateien"));
-            addPart(L"*.*");
-            *p = 0;
-        }
-        OPENFILENAMEW ofn;
-        ZeroMemory(&ofn, sizeof ofn);
-        ofn.lStructSize = sizeof ofn;
-        ofn.hwndOwner = g_main;
-        ofn.lpstrFilter = filter;
-        ofn.lpstrFile = file;
-        ofn.nMaxFile = MAX_PATH;
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if (GetOpenFileNameW(&ofn) && FormatExact(params, _countof(params), L"--new \"%ls\"", file) &&
-            RunSelfElevated(g_main, params))
-            UpdateButtons();
+        const int pick = ButtonMenu(IDC_IMPORT, { T(L"Aus Datei …"), T(L"Aus Zwischenablage") }, OpRunning(Op::Editor));
+        if (pick == 1) ImportTunnel();
+        else if (pick == 2 && RunSelfElevated(g_main, L"--clip")) UpdateButtons();
         break;
     }
-    case IDC_EXPORT:
-        StartZipExport();
+    case IDC_TUNMORE:
+        if (ButtonMenu(IDC_TUNMORE, { T(L"Als ZIP exportieren …"), nullptr }, BackupRunning()) == 1) StartZipExport();
         break;
-    case IDC_CLIP:
-        if (RunSelfElevated(g_main, L"--clip")) UpdateButtons();
+    case IDC_CURMORE: {
+        RECT r;
+        GetWindowRect(Item(IDC_CURMORE), &r);
+        TunnelMenu(CurTun(), &r, nullptr);
         break;
+    }
     case IDC_BACKUP:
     case IDC_RESTORE:
         StartBackupRestore(id == IDC_BACKUP);
-        break;
-    case IDC_EDIT:
-        if (tun && FormatExact(params, _countof(params), L"--edit %ls", tun->name) && RunSelfElevated(g_main, params))
-            UpdateButtons();
-        break;
-    case IDC_REMOVE:
-        if (tun) {
-            wchar_t q[200];
-            FormatBuf(q, _countof(q), T(L"Tunnel «%ls» wirklich entfernen? Die Konfiguration mit dem privaten Schlüssel wird gelöscht."), tun->name);
-            if (MessageBoxW(g_main, q, kTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES &&
-                FormatExact(params, _countof(params), L"remove %ls", tun->name) &&
-                RunWgasElevated(g_main, params, Op::Remove)) {
-                UpdateButtons();
-            }
-        }
         break;
     case IDC_TRUST: {
         if (EditLocked()) { if (g_page != 1) ShowPage(1); MessageBeep(MB_ICONWARNING); break; }
@@ -2887,13 +3199,12 @@ void OnMainCommand(WPARAM wp, LPARAM lp) {
         if (code == LBN_SELCHANGE) OnRuleSelChange();
         return;
     case IDC_TUNLIST:
-        if (code == LBN_SELCHANGE) {
-            SetTunRowHeights();
-            PositionTunActions();
-            InvalidateRect(Item(IDC_TUNLIST), nullptr, FALSE);
-        } else if (code == LBN_DBLCLK) {
-            OnCommand(IDC_CONNECT);
-        }
+        if (code == LBN_DBLCLK) OnTunnelRow(RowTun(TunSel()));
+        return;
+    case IDC_LOG:   // Tastatur und Doppelklick: LogListProc
+        return;
+    case IDC_LOGF_ALL: case IDC_LOGF_SWITCH: case IDC_LOGF_ERROR:
+        if (code == BN_CLICKED) SetLogFilter(id);
         return;
     case IDC_F_NAME: case IDC_F_SSID: case IDC_F_BSSID: case IDC_F_MAC: case IDC_F_DNS:
         if (code == EN_CHANGE) {
@@ -2982,6 +3293,7 @@ void OnStatusResult(StatusResult* r) {
     }
     g_busyCount = 0;
     g_m = r->m;   // bei einem Fehler: Live-Daten verworfen (keine veralteten Tunnel, Netze, Regeln)
+    g_svcState = r->svc;
     HeapFree(GetProcessHeap(), 0, r);
     g_haveStatus = true;
     // Portal-Anmeldung: Restzeit lokal herunterzaehlen (der Dienst meldet nur bei Zustandswechseln).
@@ -2992,6 +3304,16 @@ void OnStatusResult(StatusResult* r) {
         g_portalDeadline = 0;
         KillTimer(g_main, TIMER_PORTAL);
     }
+    // Naechster Startversuch: ebenso lokal herunterzaehlen
+    if (g_m.connected && g_m.startErr && g_m.startRetry > 0) {
+        g_retryDeadline = GetTickCount64() + static_cast<ULONGLONG>(g_m.startRetry) * 1000ull;
+        SetTimer(g_main, TIMER_RETRY, 1000, nullptr);
+    } else {
+        g_retryDeadline = 0;
+        KillTimer(g_main, TIMER_RETRY);
+    }
+    if (g_m.connected || g_svcState == SvcState::Missing) g_startPolls = 0;
+    else if (g_startPolls > 0) --g_startPolls;
     if (g_m.connected) {
         g_haveLastCfg = g_m.cfgValid;   // Notbetrieb (ungueltige config.ini) nie als "zuletzt bekannt" zeigen
         if (g_m.cfgValid) g_lastCfg = g_m.cfg;
@@ -3005,7 +3327,7 @@ void OnStatusResult(StatusResult* r) {
         if (!g_stateEv[0]) g_stateEv[0] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent);
         if (!g_stateEv[1]) g_stateEv[1] = OpenEventW(SYNCHRONIZE, FALSE, kStateEvent1);
     }
-    if (!g_m.connected || !g_stateEv[0] || !g_stateEv[1]) SetTimer(g_main, TIMER_RECONNECT, 30000, nullptr);
+    if (!g_m.connected || !g_stateEv[0] || !g_stateEv[1]) SetTimer(g_main, TIMER_RECONNECT, g_startPolls > 0 ? 1000 : 30000, nullptr);
     else KillTimer(g_main, TIMER_RECONNECT);
     // Standorthinweis: erst, wenn SSID und BSSID 10 s lang fehlen (nicht beim Verbinden oder Roaming)
     const ULONGLONG nowMs = GetTickCount64();
@@ -3107,6 +3429,16 @@ void OnElevatedFinished(Pending* p) {
             MB_ICONINFORMATION);
     }
     if (op == Op::Backup || op == Op::Restore || op == Op::Export) g_backupFile[0] = 0;
+    if (op == Op::StartSvc) {   // sc.exe start: Rueckgabewert ist der Win32-Fehler; danach auf die erste Antwort warten
+        if (code == 0 || code == ERROR_SERVICE_ALREADY_RUNNING) {
+            g_startPolls = 20;
+        } else {
+            wchar_t why[300], text[400];
+            ErrorText(code, why, _countof(why));
+            FormatBuf(text, _countof(text), T(L"Der Dienst konnte nicht gestartet werden: %ls"), why);
+            Msg(g_main, text, MB_ICONERROR);
+        }
+    }
     if (code == 0 && op == Op::Update) {
         RestartGui(g_paths.guiExe);
         return;
@@ -3288,6 +3620,8 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return reinterpret_cast<LRESULT>(OnCard(id) ? g_brSurface : g_brBg);
     }
     case WM_CTLCOLORLISTBOX:
+        if (reinterpret_cast<HWND>(lp) == Item(IDC_LOG)) return reinterpret_cast<LRESULT>(g_brBg);
+        [[fallthrough]];
     case WM_CTLCOLOREDIT: {
         HDC dc = reinterpret_cast<HDC>(wp);
         SetTextColor(dc, fc::Text);
@@ -3299,7 +3633,8 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (mi->CtlType == ODT_COMBOBOX)   // Feld (-1): vorlaeufig (Rahmen ueblich 6), FitCombo misst nach
             mi->itemHeight = static_cast<UINT>(mi->itemID == static_cast<UINT>(-1) ? g_mm.fieldH - 6 : g_mm.comboItemH);
         else if (mi->CtlID == IDC_RULES) mi->itemHeight = static_cast<UINT>(g_mm.ruleRowH);
-        else if (mi->CtlID == IDC_TUNLIST) mi->itemHeight = static_cast<UINT>(g_mm.tunRowH);
+        else if (mi->CtlID == IDC_TUNLIST) mi->itemHeight = static_cast<UINT>(g_mm.tunRowH > 255 ? 255 : g_mm.tunRowH);
+        else if (mi->CtlID == IDC_LOG) mi->itemHeight = static_cast<UINT>(S(40));   // LayoutLog setzt die Hoehe je Zeile
         return TRUE;
     }
     case WM_DRAWITEM:
@@ -3308,11 +3643,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NOTIFY: {
         const NMHDR* nm = reinterpret_cast<const NMHDR*>(lp);
         if (nm->code == NM_CUSTOMDRAW && (nm->idFrom == IDC_NONET || nm->idFrom == IDC_CAPTIVE || nm->idFrom == IDC_HEALTH))
-            return DrawCheckbox(reinterpret_cast<const NMCUSTOMDRAW*>(lp));
-        if (nm->code == LVN_ITEMCHANGED) {
-            if (nm->idFrom == IDC_LOG) ShowLogDetail();
-            else UpdateButtons();
-        }
+            return DrawToggle(reinterpret_cast<const NMCUSTOMDRAW*>(lp));
+        if (nm->code == NM_CUSTOMDRAW && nm->idFrom >= IDC_LOGF_ALL && nm->idFrom <= IDC_LOGF_ERROR)
+            return DrawChip(reinterpret_cast<const NMCUSTOMDRAW*>(lp));
         return 0;
     }
     case WM_TIMER:
@@ -3321,6 +3654,11 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == TIMER_PENDING) OnPendingTimer();
         else if (wp == TIMER_ORPHAN) DeleteOrphanTmp();
         else if (wp == TIMER_SWITCHNOTE) OnSwitchNoteTimer();
+        else if (wp == TIMER_RETRY) {    // Zeit bis zum naechsten Startversuch; abgelaufen: Stand abfragen
+            if (!g_retryDeadline) KillTimer(hwnd, TIMER_RETRY);
+            else if (RetryLeft() == 0) Refresh();
+            FlyoutUpdate();
+        }
         else if (wp == TIMER_PORTAL) {   // Countdown im Flyout; abgelaufen: Ende beim Dienst abfragen
             if (!PortalLoginActive()) KillTimer(hwnd, TIMER_PORTAL);
             else if (PortalLoginLeft() == 0) Refresh();
@@ -3449,7 +3787,7 @@ int RunMain(bool startHidden) {
     CreateFonts();
     CreateMainControls();
     {   // Startgroesse auf die Arbeitsflaeche begrenzen und das Fenster darin zentrieren
-        int w = S(1060), h = S(740);
+        int w = S(1060), h = S(800);
         MONITORINFO mi;
         ZeroMemory(&mi, sizeof mi);
         mi.cbSize = sizeof mi;
@@ -3615,6 +3953,64 @@ const TunInfo* FindTun(const wchar_t* name) {
 bool CommandBusy() { return g_cmdBusy; }
 bool StatusKnown() { return g_haveStatus; }
 
+SvcState ServiceState() { return g_svcState; }
+bool ServiceStarting() { return OpRunning(Op::StartSvc) || g_startPolls > 0; }
+
+// Dienst per UAC starten: sc.exe aus dem Systemordner (Bestandteil von Windows, das UAC-Fenster zeigt Microsoft).
+void StartService() {
+    if (OpRunning(Op::StartSvc)) return;
+    wchar_t sys[MAX_PATH], exe[MAX_PATH], params[64];
+    const UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+    if (!n || n >= MAX_PATH || !FormatExact(exe, _countof(exe), L"%ls\\sc.exe", sys)) return;
+    FormatBuf(params, _countof(params), L"start %ls", kSvcName);
+    if (RunElevated(g_main, exe, params, SW_HIDE, Op::StartSvc)) {
+        if (MainVisible()) UpdateUi();
+        FlyoutUpdate();
+    }
+}
+
+void InstallService() {
+    if (OpRunning(Op::Install)) return;
+    if (RunWgasElevated(g_main, L"install", Op::Install)) UpdateButtons();
+}
+
+void ImportTunnel() {
+    if (OpRunning(Op::Editor)) { MessageBeep(MB_ICONWARNING); return; }
+    wchar_t file[MAX_PATH] = L"", params[MAX_PATH + 64];
+    wchar_t filter[256];
+    {
+        wchar_t* p = filter;
+        const wchar_t* end = filter + _countof(filter) - 1;
+        auto addPart = [&](const wchar_t* s) {
+            while (*s && p < end) *p++ = *s++;
+            if (p < end) *p++ = 0;
+        };
+        addPart(T(L"WireGuard-Konfiguration (*.conf)"));
+        addPart(L"*.conf");
+        addPart(T(L"Alle Dateien"));
+        addPart(L"*.*");
+        *p = 0;
+    }
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g_main;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&ofn) && FormatExact(params, _countof(params), L"--new \"%ls\"", file) && RunSelfElevated(g_main, params))
+        UpdateButtons();
+}
+
+void OpenWifiList() { OpenExternal(L"ms-availablenetworks:", nullptr, T(L"Die WLAN-Liste")); }
+
+int RetryLeft() {
+    if (!g_m.connected || !g_retryDeadline) return 0;
+    const ULONGLONG now = GetTickCount64();
+    return now >= g_retryDeadline ? 0 : static_cast<int>((g_retryDeadline - now + 999ull) / 1000ull);
+}
+
 bool LocationHintActive() { return g_locHint; }
 
 const wchar_t* LocationHintText() {
@@ -3682,31 +4078,6 @@ void SetTextIfChanged(HWND h, const wchar_t* text) {
     if (wcscmp(cur, text) != 0) SetWindowTextW(h, text);
 }
 
-int SelectedIndex(int id) {
-    return static_cast<int>(SendMessageW(Item(id), LVM_GETNEXTITEM, static_cast<WPARAM>(-1), LVNI_SELECTED));
-}
-
-void SetCell(HWND lv, int row, int col, const wchar_t* text) {
-    LVITEMW it;
-    ZeroMemory(&it, sizeof it);
-    it.iSubItem = col;
-    it.pszText = const_cast<LPWSTR>(text);
-    SendMessageW(lv, LVM_SETITEMTEXTW, static_cast<WPARAM>(row), reinterpret_cast<LPARAM>(&it));
-}
-
-void EnsureRows(HWND lv, int n) {
-    int have = static_cast<int>(SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0));
-    while (have > n) SendMessageW(lv, LVM_DELETEITEM, static_cast<WPARAM>(--have), 0);
-    while (have < n) {
-        LVITEMW it;
-        ZeroMemory(&it, sizeof it);
-        it.mask = LVIF_TEXT;
-        it.iItem = have++;
-        it.pszText = const_cast<LPWSTR>(L"");
-        SendMessageW(lv, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&it));
-    }
-}
-
 const wchar_t* StateText(int s) {
     switch (static_cast<TState>(s)) {
     case TState::Running:      return T(L"● verbunden");
@@ -3719,16 +4090,14 @@ const wchar_t* StateText(int s) {
 }
 
 bool OnCard(int id) {
-    if (id == IDC_DEFLBL || id == IDC_DEFAULT || id == IDC_F_HINT || id == IDC_LOGTEXT) return true;
+    if (id == IDC_DEFLBL || id == IDC_DEFAULT || id == IDC_F_HINT) return true;
     for (int k : kDetailIds) if (k == id) return true;
     for (int k : kOptIds) if (k == id) return true;
     for (int k : kBackupIds) if (k == id) return true;
     return false;
 }
 
-void OnListScrolled(HWND list) {
-    if (list == Item(IDC_TUNLIST)) PositionTunActions();
-}
+void LogPageChanged() { LayoutLogPage(); }
 
 void Refresh() {
     // Hoechstens eine Abfrage gleichzeitig; ein Anstoss waehrend der Abfrage wird vorgemerkt und
@@ -3804,7 +4173,10 @@ void TrayMenu(HWND owner, const POINT* at) {
         AppendMenuW(menu, MF_POPUP | busy, reinterpret_cast<UINT_PTR>(pause), T(L"Automatik pausieren"));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     } else {
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, T(L"Dienst nicht erreichbar"));
+        if (g_m.installed && g_svcState == SvcState::Stopped)
+            AppendMenuW(menu, MF_STRING | (ServiceStarting() ? MF_GRAYED : 0), ID_TRAY_STARTSVC, T(L"Dienst starten"));
+        else
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, T(L"Dienst nicht erreichbar"));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         DestroyMenu(pause);
         pause = nullptr;
@@ -3877,6 +4249,7 @@ void OnTrayCommand(UINT id) {
     case ID_TRAY_DISCONNECT:     SendCommand(L"disconnect"); break;
     case ID_TRAY_PORTAL:         if (PortalLoginActive()) StopPortalLogin(); else StartPortalLogin(); break;
     case ID_TRAY_AUTO:           SendCommand(L"auto"); break;
+    case ID_TRAY_STARTSVC:       StartService(); break;
     case ID_TRAY_RESUME:         SendCommand(L"resume"); break;
     case ID_TRAY_PAUSE15:        SendCommand(L"pause\t15"); break;
     case ID_TRAY_PAUSE60:        SendCommand(L"pause\t60"); break;
@@ -3916,7 +4289,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     INITCOMMONCONTROLSEX icc;
     icc.dwSize = sizeof icc;
-    icc.dwICC = ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES;
+    icc.dwICC = ICC_STANDARD_CLASSES;
     InitCommonControlsEx(&icc);
     if (!InitPaths() || !RegisterClasses()) return 1;
     InitLanguage(false);

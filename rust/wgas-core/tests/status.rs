@@ -62,11 +62,12 @@ fn status_reset_between_calls() {
     parse(
         "V\t3\nSEQ\t9\nSVC\tpaused\t123\twg-x\nCFG\t1\tkaputt\nTARGET\twg-home\t1\t1\t1\nSNAP\t0\nPORTAL\t1\n\
          CAPTIVETO\t1\nTUNOK\t0\nPLOGIN\t120\nPLEND\t7\t4\nHEALTH\t9\t4\twg-home\nFALLBACK\t1\twg-home\n\
-         GUARD\t1\t2\t5\t1\t1\nCONN\t4\nWHY\tx\nVER\t1.9.1\nOPT\t3000\t1\t1\twg-home\nOPT2\t0\twg-b\n\
+         GUARD\t1\t2\t5\t1\t1\nSTART\t11001\t25\nCONN\t4\nWHY\tx\nVER\t1.9.1\nOPT\t3000\t1\t1\twg-home\nOPT2\t0\twg-b\n\
          IF\t1\tLAN\t\t\t\t\t\nTUN\ta\t3\t1\t1\nRULE\tr\t1\t\t\t\t\twg-c\n",
         &mut m,
     );
     assert!(m.proto_newer && m.guard_known && m.fallback_active && m.n_if == 1 && m.n_tun == 1);
+    assert_eq!((m.start_err, m.start_retry), (11001, 25));
     parse("CONN\t2\n", &mut m);
     assert!(!m.proto_newer && m.proto_major == 0);
     assert_eq!(m.state_seq, 9); // SEQ bleibt (Ping-Pong-Zaehler), wie in 1.9
@@ -74,6 +75,7 @@ fn status_reset_between_calls() {
     assert!(!m.cfg_valid && wstr(&m.cfg_err).is_empty() && wstr(&m.target).is_empty());
     assert!(!m.captive && !m.failsafe && !m.conflict && m.snap_ok && !m.portal && !m.captive_expired && m.tun_list_ok);
     assert_eq!((m.portal_login_left, m.portal_end_seq, m.portal_end_reason), (0, 0, 0));
+    assert_eq!((m.start_err, m.start_retry), (0, 0));
     assert_eq!((m.health_seq, m.health_event), (0, 0));
     assert!(wstr(&m.health_tunnel).is_empty() && !m.fallback_active && wstr(&m.fallback_from).is_empty());
     assert!(!m.guard_known && !m.guard_active && !m.guard_failed && m.guard_seq == 0 && m.guard_event == 0);
@@ -210,5 +212,5 @@ fn ffi_parse_and_layout() {
     }
     let l = status_layout();
     assert_eq!(l.size[0] as usize, core::mem::size_of::<TunInfo>());
-    assert_eq!(l.offset[44] as usize, core::mem::offset_of!(StatusModel, state_seq));
+    assert_eq!(l.offset[46] as usize, core::mem::offset_of!(StatusModel, state_seq));
 }

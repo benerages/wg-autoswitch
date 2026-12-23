@@ -36,7 +36,8 @@ enum : UINT {
 };
 enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_RECONNECT = 2, TIMER_UPDATE = 3, TIMER_PENDING = 4, TIMER_ORPHAN = 5,
                    TIMER_PORTAL = 6,     // Sekundentakt fuer den Countdown der Portal-Anmeldung
-                   TIMER_SWITCHNOTE = 7 };   // Hinweis bei Tunnelwechsel: Entprellung
+                   TIMER_SWITCHNOTE = 7,     // Hinweis bei Tunnelwechsel: Entprellung
+                   TIMER_RETRY = 8 };        // Sekundentakt: Zeit bis zum naechsten Startversuch
 inline constexpr UINT kNinBalloonUserClick = WM_USER + 5;   // NIN_BALLOONUSERCLICK
 inline constexpr int  kFlyMaxTun           = 6;
 
@@ -57,6 +58,9 @@ enum : int {
     IDC_NAV_TUN = 500, IDC_NAV_RULES, IDC_NAV_OPTS, IDC_NAV_LOG, IDC_DISCARD, IDC_LOG, IDC_LOGTEXT, IDC_LOG_OPEN,
     IDC_TILE, IDC_HEAD,
     IDC_OPTSCROLL,   // Verhalten: senkrechte Bildlaufleiste, nur wenn der Inhalt nicht passt
+    IDC_TUNMORE,     // Tunnel: "..." im Kopf (Als ZIP exportieren)
+    IDC_CURMORE,     // Tunnel: "..." in der Karte des laufenden Tunnels
+    IDC_LOGF_ALL, IDC_LOGF_SWITCH, IDC_LOGF_ERROR,   // Protokoll: Filter
 };
 
 enum : UINT {
@@ -66,6 +70,7 @@ enum : UINT {
     ID_TRAY_THEME_AUTO, ID_TRAY_THEME_LIGHT, ID_TRAY_THEME_DARK,
     ID_TRAY_PORTAL,   // Portal-Anmeldung starten bzw. beenden
     ID_TRAY_NOTIFY_SWITCH,   // Benachrichtigung bei Tunnelwechsel an/aus
+    ID_TRAY_STARTSVC,        // Dienst starten (UAC)
     ID_TRAY_TUNNEL0 = 1100,
 };
 
@@ -83,16 +88,19 @@ extern COLORREF WarnBg, WarnBorder, WarnText, Danger;
 // =====================================================================================
 
 // Hauptschaltflaeche des Flyouts
-enum class FlyAction : int { None, Disconnect, Connect, Resume, Auto, OpenMain, PortalStart, PortalStop };
+enum class FlyAction : int { None, Disconnect, Connect, Resume, Auto, OpenMain, PortalStart, PortalStop,
+                             Retry, StartService, InstallService, Import, Wifi };
 
 struct FlyState {
     COLORREF card;
     wchar_t  head[96];
-    wchar_t  reason[200];
+    wchar_t  reason[360];
     wchar_t  stats[64];          // leer = keine Zeile
     wchar_t  action[64];
     FlyAction actionCmd;
     bool     actionOutline;      // Schutz abschalten: nur als Umriss, sichere Aktionen gefuellt
+    bool     actionShield;       // braucht Administratorrechte: Schild vor der Beschriftung
+    bool     actionOff;          // Knopf gesperrt (Aktion laeuft schon)
     wchar_t  connectName[kNameLen];
     wchar_t  netTitle[160];      // Netzname
     wchar_t  netSub[160];        // "WLAN, Internet verfuegbar"
@@ -100,12 +108,20 @@ struct FlyState {
     int      nTun;
     wchar_t  tunName[kFlyMaxTun][kNameLen];   // Tunnelname (nicht Listenposition: g_m kann sich aendern)
     int      tunState[kFlyMaxTun];
+    bool     tunDefault[kFlyMaxTun];          // Standardtunnel
     int      moreTun;            // weitere Tunnel, die nicht mehr in die Liste passen
     bool     showPause;
+    bool     portalPrompt;       // Karte fordert zur Portal-Anmeldung auf
     bool     busy;               // ein Befehl an den Dienst laeuft: Schaltknoepfe gesperrt
     bool     trustOk;            // "Als vertraut speichern" moeglich
     bool     locHint;            // Standorthinweis in der Netzkarte
     bool     portalLink;         // Link "Im Portal anmelden" in der Netzkarte (fremdes Netz, Tunnel vorgesehen)
+    // Hauptfenster: Statusfeld links (Titel, Tunnel und Netz, kurzer Grund) und Karte des laufenden Tunnels
+    wchar_t  tileHead[96];
+    wchar_t  tileNet[200];
+    wchar_t  tileWhy[120];
+    wchar_t  runWhy[360];
+    wchar_t  startErr[300];      // Tunnel startet nicht: Ursache ohne Restzeit, "" = keiner
 };
 
 extern StatusModel     g_m;
@@ -116,7 +132,7 @@ extern HWND            g_main;
 extern HWND            g_flyout;
 extern int             g_dpi;
 extern HFONT           g_font, g_mono;
-extern HFONT           g_fontBold, g_fontHead, g_fontSmall, g_fontTitle;
+extern HFONT           g_fontBold, g_fontHead, g_fontSmall, g_fontTitle, g_fontIcon;
 extern HBRUSH          g_brBg, g_brSurface, g_brWarn, g_brInfo;
 extern HICON           g_icons[4];
 extern NOTIFYICONDATAW g_nid;
@@ -142,7 +158,8 @@ HICON    TrayIcon(int i);    // g_icons[i] oder ein Systemsymbol, falls die Erze
 BOOL CALLBACK SetFontProc(HWND h, LPARAM font);
 BOOL CALLBACK ThemeChildProc(HWND h, LPARAM);
 void     ApplyTheme();
-LRESULT  DrawCheckbox(const NMCUSTOMDRAW* cd);
+LRESULT  DrawToggle(const NMCUSTOMDRAW* cd);   // Kontrollkaestchen als Schalter
+LRESULT  DrawChip(const NMCUSTOMDRAW* cd);     // Optionsfeld als Filterknopf
 
 void FillRound(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border);
 void FillDot(HDC dc, int cx, int cy, int radius, COLORREF c);
@@ -156,6 +173,10 @@ int  FitHeight(int px, HFONT f, int padPx);
 int  TextWidth(HFONT f, const wchar_t* s);
 int  FitWidth(int px, HFONT f, const wchar_t* s, int padPx);
 void FocusRing(HDC dc, RECT r, int inset, int thick, int radius);
+// Kleines Schild ("Standard") links ab x, senkrecht mittig um cy. Rueckgabe: Breite.
+int  TagWidth(HFONT f, const wchar_t* s, int pad);
+int  DrawTag(HDC dc, HFONT f, int x, int cy, const wchar_t* s, int pad, COLORREF fill = fc::BlueSoft);
+void DrawDots(HDC dc, const RECT& r, int radius, COLORREF c);   // "..." mittig in r
 void DrawShield(HDC dc, int x, int y, int size, COLORREF c);
 void DrawNavIcon(HDC dc, int page, int cx, int cy, COLORREF c, COLORREF bg);
 
@@ -182,8 +203,12 @@ bool AskBackupPassword(HWND owner, PwMode mode, wchar_t* out, int cap);
 // gui_eventlog.cpp - Ereignisprotokoll des Dienstes
 // =====================================================================================
 
-void ShowLogDetail();
 void FillLog(bool force);
+void LayoutLog();                                // Breite oder Schrift geaendert: Zeilenhoehen neu
+void SetLogFilter(int id);                       // IDC_LOGF_ALL, _SWITCH, _ERROR
+void DrawLogItem(const DRAWITEMSTRUCT* d);
+const wchar_t* LogNote();                        // Hinweis ueber der Liste (Lesefehler, keine Eintraege), "" = keiner
+LRESULT CALLBACK LogListProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR);
 void FreeEventLog();
 
 // =====================================================================================
@@ -222,6 +247,15 @@ void  FormatTimeUi(ULONGLONG fileTime, wchar_t* out, size_t cap);
 const TunInfo* FindTun(const wchar_t* name);
 bool  CommandBusy();
 bool  StatusKnown();      // mindestens eine Statusabfrage ist abgeschlossen
+// Zustand des Dienstes laut Dienstverwaltung bei der letzten Abfrage (nur ohne Verbindung von Belang)
+enum class SvcState { Missing, Stopped, Starting, Running };
+SvcState ServiceState();
+bool  ServiceStarting();  // "Dienst starten" laeuft (UAC-Aktion oder Warten auf die erste Antwort)
+void  StartService();
+void  InstallService();
+void  ImportTunnel();     // Dateiauswahl, dann Editor per UAC
+void  OpenWifiList();     // WLAN-Liste von Windows
+int   RetryLeft();        // Sekunden bis zum naechsten Startversuch des Dienstes, 0 = keiner geplant
 // Portal-Anmeldung (nur der Browser hat Netzzugang, Tunnel aus): aktiv laut Dienst; Restzeit in Sekunden,
 // lokal heruntergezaehlt seit der letzten Statusabfrage. Start/Stopp laufen ueber den Befehls-Thread.
 bool  PortalLoginActive();
@@ -235,12 +269,9 @@ bool  LocationHintActive();
 const wchar_t* LocationHintText();
 void  OpenLocationSettings();   // ms-settings:privacy-location
 void  SetTextIfChanged(HWND h, const wchar_t* text);
-int   SelectedIndex(int id);
-void  SetCell(HWND lv, int row, int col, const wchar_t* text);
-void  EnsureRows(HWND lv, int n);
 const wchar_t* StateText(int s);
 bool  OnCard(int id);
-void  OnListScrolled(HWND list);
+void  LogPageChanged();   // Protokoll: Hinweis ueber der Liste geaendert, neu anordnen
 void  Refresh();          // fordert asynchron einen neuen Status an (Ergebnis: WM_APP_STATUS)
 void  SendCommand(const wchar_t* req);
 void  ShowMain();

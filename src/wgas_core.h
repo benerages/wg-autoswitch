@@ -69,7 +69,7 @@ void wgas_parse_status(const wchar_t* rsp, SizeT_wgas len, wgas::StatusModel* m)
 // size[] = TunInfo, StatusModel; offset[] = alle Felder von TunInfo, dann von StatusModel (Reihenfolge in common.h).
 struct WgasStatusLayout {
     unsigned size[2];
-    unsigned offset[45];
+    unsigned offset[47];
 };
 void wgas_status_layout(WgasStatusLayout* out);
 }  // extern "C"

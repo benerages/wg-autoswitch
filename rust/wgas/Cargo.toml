@@ -1,6 +1,6 @@
 [package]
 name = "wgas"
-version = "2.1.0"
+version = "2.2.0"
 description = "WG-AutoSwitch: Dienst und Kommandozeile (wgas.exe)"
 publish = false
 edition.workspace = true

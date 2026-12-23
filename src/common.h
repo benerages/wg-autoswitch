@@ -358,6 +358,8 @@ struct StatusModel {
     bool      guardFailed;      // Sperre waere noetig, liess sich aber nicht setzen (GUARD, 5. Feld)
     unsigned  guardSeq;         // zaehlt Ereignisse des Schutzes (GUARD)
     int       guardEvent;       // GuardEvent; 0 solange guardSeq == 0
+    unsigned  startErr;         // Soll-Tunnel liess sich nicht starten: Fehlercode, 0 = keiner (START)
+    int       startRetry;       // Sekunden bis zum naechsten Versuch, 0 = erst beim naechsten Netzwechsel (START)
     int       conn;
     wchar_t   why[768];
     int       nIf;
@@ -369,6 +371,13 @@ struct StatusModel {
     wchar_t   svcVersion[16];
     ULONGLONG stateSeq;     // Ping-Pong-Zaehler fuer Global\WgAutoSwitchState[1]
 };
+
+// ------------------------------------------------------------------ Protokollseite
+// Laenge des ersten Satzes eines Protokolltexts (bis und mit Punkt). Punkte in Anfuehrungszeichen (Netz- und
+// Tunnelnamen), nach Ziffern und in Abkuerzungen vor Kleinbuchstaben oder Ziffern beenden keinen Satz.
+int  LogHeadLen(const wchar_t* text);
+// Eintrag meldet, dass ein Tunnel ein- oder ausgeschaltet wurde (deutsch oder englisch: Sprache des Dienstes).
+bool LogIsSwitch(const wchar_t* text);
 
 // ------------------------------------------------------------------ Portal-Anmeldung: Browser
 // Nur diese Browser (Dateiname) werden fuer die Portal-Anmeldung freigegeben.

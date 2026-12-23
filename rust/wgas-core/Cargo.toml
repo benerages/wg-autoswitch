@@ -1,6 +1,6 @@
 [package]
 name = "wgas-core"
-version = "2.1.0"
+version = "2.2.0"
 description = "Windows-unabhaengige Entscheidungslogik und Parser von WG-AutoSwitch"
 publish = false
 edition.workspace = true

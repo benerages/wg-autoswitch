@@ -1703,4 +1703,58 @@ bool LaunchPortalBrowser(const wchar_t* path, DWORD& err) {
     return true;
 }
 
+// ------------------------------------------------------------------ Protokollseite
+
+int LogHeadLen(const wchar_t* text) {
+    bool quoted = false;
+    int i = 0;
+    for (; text[i]; ++i) {
+        const wchar_t c = text[i];
+        if (c == L'\r' || c == L'\n') return i;
+        if (c == L'"') quoted = !quoted;
+        else if (c == L'«') quoted = true;
+        else if (c == L'»') quoted = false;
+        if (c != L'.' || quoted || text[i + 1] != L' ') continue;
+        const wchar_t before = i > 0 ? text[i - 1] : L' ', after = text[i + 2];
+        const bool time = i >= 3 && text[i - 3] == L':';   // "... bis 14:30. Benutzer"
+        if (before >= L'0' && before <= L'9' && !time) continue;
+        if (after >= L'0' && after <= L'9') continue;
+        if (iswlower(after)) continue;
+        return i + 1;
+    }
+    return i;
+}
+
+namespace {
+// Passt text zur Vorlage fmt (Platzhalter %... = beliebiger Text)? Geprueft wird der Anfang der Vorlage bis und
+// mit dem ersten festen Textteil nach dem ersten Platzhalter; der Rest (Grund, Benutzer, Dauer) ist egal.
+bool MatchesTemplate(const wchar_t* text, const wchar_t* fmt) {
+    int i = 0;
+    for (; fmt[i] && fmt[i] != L'%'; ++i)
+        if (text[i] != fmt[i]) return false;
+    if (!fmt[i]) return true;
+    int j = i + 1;
+    while (fmt[j] && !iswalpha(fmt[j])) ++j;
+    while (fmt[j] == L'l') ++j;          // Laengenangabe: %ls, %lu, %llu
+    if (fmt[j]) ++j;                     // Typzeichen
+    wchar_t part[64];
+    int n = 0;
+    while (fmt[j] && fmt[j] != L'%' && n < static_cast<int>(_countof(part)) - 1) part[n++] = fmt[j++];
+    part[n] = 0;
+    return n == 0 || wcsstr(text + i, part) != nullptr;
+}
+} // namespace
+
+bool LogIsSwitch(const wchar_t* text) {
+    static const wchar_t* const kKeys[] = {
+        L"Tunnel «%ls» eingeschaltet. %ls Schaltdauer: %llu ms.",
+        L"Tunnel «%ls» ausgeschaltet. %ls",
+        L"Manuell verbunden: «%ls» (gilt bis zum nächsten Netzwechsel). Benutzer: %ls",
+        L"Manuell getrennt (gilt bis zum nächsten Netzwechsel). Benutzer: %ls",
+    };
+    for (const wchar_t* key : kKeys)
+        if (MatchesTemplate(text, TextIn(Lang::De, key)) || MatchesTemplate(text, TextIn(Lang::En, key))) return true;
+    return false;
+}
+
 } // namespace wgas

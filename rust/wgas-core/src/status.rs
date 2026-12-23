@@ -63,6 +63,8 @@ pub struct StatusModel {
     pub guard_failed: bool,
     pub guard_seq: u32,
     pub guard_event: i32,
+    pub start_err: u32,
+    pub start_retry: i32,
     pub conn: i32,
     pub why: [WChar; 768],
     pub n_if: i32,
@@ -217,6 +219,8 @@ fn reset(m: &mut StatusModel) {
     m.guard_failed = false;
     m.guard_seq = 0;
     m.guard_event = 0;
+    m.start_err = 0; // START fehlt ohne Startfehler und bei aelteren Diensten
+    m.start_retry = 0;
     m.snap_ok = true; // aeltere Dienste senden SNAP/TUNOK nicht
     m.tun_list_ok = true;
     m.conn = 0;
@@ -289,6 +293,9 @@ pub fn parse_status(rsp: &[WChar], m: &mut StatusModel) {
             m.guard_seq = wcstoul(f.next());
             m.guard_event = wtoi(f.next());
             m.guard_failed = f.flag(); // fehlt bei aelteren Diensten: 0
+        } else if is(w!("START")) {
+            m.start_err = wcstoul(f.next());
+            m.start_retry = wtoi(f.next()).max(0);
         } else if is(w!("FALLBACK")) {
             m.fallback_active = f.flag();
             str_copy(&mut m.fallback_from, f.next());
