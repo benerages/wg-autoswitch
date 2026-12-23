@@ -453,6 +453,33 @@ static void TestParseStatusSwitchNote() {
     CHECK(SwitchNoteReason(m.cfg, m.ifRule, m.nIf, m.target, k) == SwitchReason::OffNoNetwork);
 }
 
+// Protokollseite: erster Satz (fett) und Eintraege "Tunnelwechsel" in beiden Sprachen.
+static void TestLogText() {
+    auto head = [](const wchar_t* text, const wchar_t* want) {
+        const int n = LogHeadLen(text);
+        return n == StrLen(want) && wcsncmp(text, want, static_cast<size_t>(n)) == 0;
+    };
+    CHECK(head(L"Tunnel «wg-sg» eingeschaltet. WLAN «GastB50»: Regel GastB50. Schaltdauer: 5300 ms.", L"Tunnel «wg-sg» eingeschaltet."));
+    CHECK(head(L"Tunnel \"a. B\" switched on. X", L"Tunnel \"a. B\" switched on."));   // Punkt in Anfuehrungszeichen
+    CHECK(head(L"WLAN «Cafe Nr. Zwei» gefunden. Rest", L"WLAN «Cafe Nr. Zwei» gefunden."));
+    CHECK(head(L"Wartet max. 5 Min. auf den 24. Dezember.", L"Wartet max. 5 Min. auf den 24. Dezember."));   // Abkuerzungen, Datum
+    CHECK(head(L"Ohne Punkt", L"Ohne Punkt"));
+    CHECK(head(L"Automatik pausiert bis 14:30. Benutzer: x", L"Automatik pausiert bis 14:30."));
+    CHECK(head(L"Zeile eins\r\nZeile zwei", L"Zeile eins"));
+    CHECK(head(L"Offen «ohne Ende. Rest", L"Offen «ohne Ende. Rest"));
+    CHECK(LogHeadLen(L"") == 0);
+
+    CHECK(LogIsSwitch(L"Tunnel «wg-sg» eingeschaltet. WLAN «x»: unbekanntes Netz. Schaltdauer: 12 ms."));
+    CHECK(LogIsSwitch(L"Tunnel «wg-sg» ausgeschaltet. (manuell)"));
+    CHECK(LogIsSwitch(L"Tunnel \"wg-sg\" switched off. (manual)"));
+    CHECK(LogIsSwitch(L"Manuell verbunden: «a» (gilt bis zum nächsten Netzwechsel). Benutzer: PC\\x"));
+    CHECK(LogIsSwitch(L"Manuell getrennt (gilt bis zum nächsten Netzwechsel). Benutzer: PC\\x"));
+    CHECK(!LogIsSwitch(L"Tunnel «wg-sg» konnte nicht gestartet werden (Fehler 11001). Neue Versuche nach 30 s, 2 min, 10 min. x"));
+    CHECK(!LogIsSwitch(L"Tunnel «wg-sg» antwortet wieder."));
+    CHECK(!LogIsSwitch(L"Pause beendet."));
+    CHECK(!LogIsSwitch(L""));
+}
+
 // GUARD <aktiv> <modus> <seq> <ereignis>.
 static void TestParseStatusGuard() {
     wchar_t buf[512];
@@ -1641,6 +1668,7 @@ int main() {
     TestParseStatusPortalLogin();
     TestParseStatusHealth();
     TestParseStatusGuard();
+    TestLogText();
     TestParseStatusVersionAndRanges();
     TestParseStatusSwitchNote();
     TestReleaseJsonValid();

@@ -372,6 +372,13 @@ struct StatusModel {
     ULONGLONG stateSeq;     // Ping-Pong-Zaehler fuer Global\WgAutoSwitchState[1]
 };
 
+// ------------------------------------------------------------------ Protokollseite
+// Laenge des ersten Satzes eines Protokolltexts (bis und mit Punkt). Punkte in Anfuehrungszeichen (Netz- und
+// Tunnelnamen), nach Ziffern und in Abkuerzungen vor Kleinbuchstaben oder Ziffern beenden keinen Satz.
+int  LogHeadLen(const wchar_t* text);
+// Eintrag meldet, dass ein Tunnel ein- oder ausgeschaltet wurde (deutsch oder englisch: Sprache des Dienstes).
+bool LogIsSwitch(const wchar_t* text);
+
 // ------------------------------------------------------------------ Portal-Anmeldung: Browser
 // Nur diese Browser (Dateiname) werden fuer die Portal-Anmeldung freigegeben.
 enum class PortalBrowser { Unknown, Edge, Chromium, Firefox };

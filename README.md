@@ -67,7 +67,7 @@ winget install benerages.WgAutoSwitch
 
 **First steps**
 
-1. Open the window (tray flyout › *Manage rules and tunnels*), page **Tunnels**: choose **Import** (a `.conf` file, e.g. from the OPNsense *Peer generator*) or **From clipboard**.
+1. Open the window (tray flyout › *Manage rules and tunnels*), page **Tunnels**: choose **Import** (a `.conf` file, e.g. from the OPNsense *Peer generator*) or **Import** › **From clipboard**.
 2. At home: tray flyout › **Save as trusted** (or page **Rules** › **From current network**), then **Apply**.
 
 That is all. From now on the tunnel follows the network.
@@ -90,7 +90,11 @@ The names of networks and tunnels, the DNS suffix and the gateway MAC in the scr
 
 <img src="docs/images/window-behaviour.png" alt="Behaviour page: options for captive portals, wait time, tunnel monitoring, fallback tunnel and leak protection, and the backup buttons" />
 
-**Tray flyout** – left-click the tray icon: one status card that says why the tunnel is on or off, with exactly one main action, then the current network, your tunnels and pause.
+**Log** – what the service did and why, grouped by day; filter by tunnel changes or by errors and warnings.
+
+<img src="docs/images/window-log.png" alt="Log page: entries grouped by day with filters for tunnel changes and errors" />
+
+**Tray flyout** – left-click the tray icon: one status card that says why the tunnel is on or off, with exactly one button that helps in that situation (sign in to a portal, choose a Wi-Fi network, import a tunnel, start the service, try again …), then the current network, your tunnels and pause.
 
 <p>
   <img src="docs/images/flyout-trusted.png" width="300" alt="Tray flyout on a trusted network: no tunnel needed, with the button Connect anyway" />
@@ -118,8 +122,8 @@ The names of networks and tunnels, the DNS suffix and the gateway MAC in the scr
 - **Backup and restore** of rules, settings and tunnels in one password-protected file (AES-256-GCM), for a new PC or a fresh Windows
 
 **Tray and window**
-- Tray flyout that says in one sentence why the tunnel is on or off, with one main action
-- Window laid out like Windows 11 Settings: *Tunnels*, *Rules*, *Behaviour* and *Log*
+- Tray flyout that says in one sentence why the tunnel is on or off, or what went wrong and when the next attempt follows, with the one button that helps
+- Window laid out like Windows 11 Settings: *Tunnels*, *Rules*, *Behaviour* and *Log* (grouped by day, with filters)
 - Light and dark design, English and German, both following Windows or set by hand
 - Notifications when the tunnel changes, with the reason (can be turned off)
 

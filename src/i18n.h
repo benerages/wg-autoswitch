@@ -22,6 +22,7 @@ const wchar_t* LanguageOverride();
 bool SetLanguageOverride(const wchar_t* code);
 
 const wchar_t* T(const wchar_t* key);
+const wchar_t* TextIn(Lang lang, const wchar_t* key);   // Text in einer bestimmten Sprache (Protokoll: Sprache des Dienstes)
 
 } // namespace wgas
 

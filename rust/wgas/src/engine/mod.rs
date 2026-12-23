@@ -390,8 +390,7 @@ impl Engine {
 
     /// Startfehler des Soll-Tunnels und Sekunden bis zum naechsten Versuch (0 = keiner geplant); START im Status.
     pub fn start_error(&self, now_ms: u64) -> Option<(u32, u64)> {
-        (self.st.start_err != 0)
-            .then(|| (self.st.start_err, self.st.retry_at.saturating_sub(now_ms).div_ceil(1000)))
+        (self.st.start_err != 0).then(|| (self.st.start_err, self.st.retry_at.saturating_sub(now_ms).div_ceil(1000)))
     }
 
     /// Name des Tunnels `idx` der Konfiguration ("" ausserhalb).

@@ -1,6 +1,6 @@
 [package]
 name = "wgas-tunnel"
-version = "2.1.0"
+version = "2.2.0"
 description = "WG-AutoSwitch: hostet einen WireGuard-Tunnel als Windows-Dienst (wgas-tunnel.exe)"
 publish = false
 edition.workspace = true

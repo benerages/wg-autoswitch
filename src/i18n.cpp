@@ -44,14 +44,16 @@ bool SetLanguageOverride(const wchar_t* code) {
 }
 
 // Lineare Suche ueber die ganze Tabelle, aufgerufen nur bei Ereignissen und Anzeige - kein Hotpath.
-const wchar_t* T(const wchar_t* key) {
+const wchar_t* TextIn(Lang lang, const wchar_t* key) {
     for (const TrEntry& e : kTrTable) {
         if (StrEq(e.key, key)) {
-            if (g_lang == Lang::En) return e.en;
+            if (lang == Lang::En) return e.en;
             return e.de ? e.de : e.key;
         }
     }
     return key;
 }
+
+const wchar_t* T(const wchar_t* key) { return TextIn(g_lang, key); }
 
 } // namespace wgas

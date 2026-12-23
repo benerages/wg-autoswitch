@@ -10,7 +10,7 @@ param(
     [Parameter(Mandatory)] [ValidateSet('x64', 'arm64')] [string] $Arch,
     [string] $DistDir = 'dist',
     [string] $LogDir = 'msi-logs',
-    [string[]] $Versions = @('1.7.2', '1.9.2', '1.10.0', '2.0.0')
+    [string[]] $Versions = @('1.7.2', '1.9.2', '1.10.0', '2.0.0', '2.1.0')
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Nur in GitHub Actions: installiert und entfernt WG-AutoSwitch.' }
