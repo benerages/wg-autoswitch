@@ -56,8 +56,6 @@ WireGuard is included; you do not need the WireGuard app. If you use it, keep it
 winget install benerages.WgAutoSwitch
 ```
 
-> The winget package is waiting for review by Microsoft. Until it is listed, use the installer below.
-
 **With the installer**
 
 1. Download the installer for your device from the [latest release](https://github.com/benerages/wg-autoswitch/releases/latest):
