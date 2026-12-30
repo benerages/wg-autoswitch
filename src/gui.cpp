@@ -3753,6 +3753,9 @@ bool RegisterClasses() {
     wc.lpfnWndProc = MainProc;
     wc.hInstance = g_inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    // Grosses Symbol fuer Taskleiste und Alt+Tab; das kleine der Titelleiste setzt UpdateTray je nach Zustand.
+    wc.hIcon = static_cast<HICON>(LoadImageW(g_inst, MAKEINTRESOURCEW(kAppIcon), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+                                             GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
     wc.hbrBackground = nullptr;
     wc.lpszClassName = kMainClass;
     if (!RegisterClassExW(&wc)) return false;

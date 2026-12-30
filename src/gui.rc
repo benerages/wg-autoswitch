@@ -1,6 +1,9 @@
-// gui.rc - Versionsinfo fuer wgas-gui.exe
+// gui.rc - Symbol und Versionsinfo fuer wgas-gui.exe
 #include <winver.h>
 #include "version.h"
+
+// kAppIcon (gui_internal.h); kleinste Nummer = Symbol der EXE. Erzeugt von packaging/make_icon.py.
+1 ICON "app.ico"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION     WGAS_VERSION_MAJOR,WGAS_VERSION_MINOR,WGAS_VERSION_PATCH,0
