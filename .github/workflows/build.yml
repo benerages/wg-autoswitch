@@ -171,6 +171,14 @@ jobs:
         timeout-minutes: 15
         run: ./tests/tunnel/Test-Own.ps1 -BinDir build/x64 -Peer build/peer/x64/peer.exe
 
+      # Symbol fuer Taskleiste, Startmenue und Explorer (ARM64: nur die Datei, hier nicht startbar).
+      - name: Test app icon
+        id: t_icon
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./tests/gui/Test-Icon.ps1 -BinDir build/x64 -FilesOnly build/arm64
+
       - name: Upload screenshots
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -416,7 +424,7 @@ jobs:
           STEPS: ${{ toJSON(steps) }}
         run: |
           $steps = $env:STEPS | ConvertFrom-Json
-          $bad = foreach ($id in 't_host', 't_own', 't_cli', 't_service', 't_msi', 't_upgrades', 't_package', 't_takeover') {
+          $bad = foreach ($id in 't_host', 't_own', 't_icon', 't_cli', 't_service', 't_msi', 't_upgrades', 't_package', 't_takeover') {
             $o = "$($steps.$id.outcome)"
             Write-Host "$id $o"
             if ($o -ne 'success') { $id }

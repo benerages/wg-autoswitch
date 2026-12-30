@@ -24,6 +24,7 @@ inline constexpr wchar_t kFormClass[]   = L"WgAutoSwitchForm";
 inline constexpr wchar_t kFlyoutClass[] = L"WgAutoSwitchFlyout";
 inline constexpr wchar_t kGuiMutex[]    = L"Local\\WgAutoSwitchGui";   // eine Oberflaeche je Sitzung
 inline constexpr wchar_t kTitle[]       = L"WG-AutoSwitch";
+inline constexpr WORD    kAppIcon       = 1;   // Symbol in gui.rc
 
 enum : UINT {
     WM_APP_TRAY = WM_APP + 1,
